@@ -1,6 +1,6 @@
 use super::expr::{Expr, Parameter};
 use super::name::{Identifier, QualifiedName};
-use super::types::{Type, TypeParameter};
+use super::types::{ContractRef, Type, TypeParameter};
 
 /// The contents of a module, with items in source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +30,14 @@ pub enum ModuleItem {
         name: Identifier,
         parameters: Option<Vec<TypeParameter>>,
         result: Type,
+    },
+    /// A contract implementation, such as `impl Panel: drawingOf`.
+    Impl {
+        parameters: Option<Vec<TypeParameter>>,
+        target: Type,
+        contract: ContractRef,
+        /// An omitted body declares an implementation provided externally.
+        body: Option<Expr>,
     },
 }
 

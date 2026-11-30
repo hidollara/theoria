@@ -62,7 +62,7 @@ fn named_type(ty: Rule<Type>) -> Rule<NamedType> {
         .map(|(name, arguments)| NamedType { name, arguments })
 }
 
-fn contract_ref() -> Rule<ContractRef> {
+pub(super) fn contract_ref() -> Rule<ContractRef> {
     sequence![qualified_name(), optional(type_arguments(ty()))]
         .map(|(name, arguments)| ContractRef { name, arguments })
 }

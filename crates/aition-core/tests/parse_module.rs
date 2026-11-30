@@ -65,6 +65,72 @@ fn empty_input_returns_an_empty_module() {
 }
 
 #[test]
+fn implementations_preserve_contract_arguments_and_optional_bodies() {
+    let source = Source(
+        "impl Image: drawingOf\nimpl Panel: gfx.eq<Point> = panelEquals\nimpl<T: drawingOf> Layer<T>: gfx.drawingOf = [layer] (layer.canvas)",
+    );
+    source.assert_items(vec![
+        ModuleItem::Impl {
+            parameters: None,
+            target: source.ty(5, "Image"),
+            contract: ContractRef {
+                name: source.qualified_name(12, "drawingOf"),
+                arguments: None,
+            },
+            body: None,
+        },
+        ModuleItem::Impl {
+            parameters: None,
+            target: source.ty(27, "Panel"),
+            contract: ContractRef {
+                name: source.qualified_name(34, "gfx.eq"),
+                arguments: Some(vec![source.ty(41, "Point")]),
+            },
+            body: Some(source.name(50, "panelEquals")),
+        },
+        ModuleItem::Impl {
+            parameters: Some(vec![TypeParameter {
+                name: source.id(67, "T"),
+                bounds: vec![ContractRef {
+                    name: source.qualified_name(70, "drawingOf"),
+                    arguments: None,
+                }],
+            }]),
+            target: source.applied(81, "Layer", vec![source.ty(87, "T")]),
+            contract: ContractRef {
+                name: source.qualified_name(91, "gfx.drawingOf"),
+                arguments: None,
+            },
+            body: Some(Expr::Lambda(Lambda {
+                parameters: vec![Parameter {
+                    name: source.id(108, "layer"),
+                    ty: None,
+                }],
+                body: Body {
+                    result: Box::new(Expr::Member {
+                        base: Box::new(source.name(116, "layer")),
+                        name: source.id(122, "canvas"),
+                    }),
+                    bindings: None,
+                },
+            })),
+        },
+    ]);
+}
+
+#[test]
+fn implementation_equal_sign_requires_a_body() {
+    let source = Source("impl Panel: drawingOf =");
+    let error = parse_from_str(source.0).unwrap_err();
+    assert!(matches!(
+        error,
+        ParseError::Unexpected { expected, cursor }
+            if expected == "an identifier, a string literal, (, [, *, <, or ?"
+                && cursor == source.cursor(source.0.len())
+    ));
+}
+
+#[test]
 fn contracts_keep_type_parameters_and_result_types() {
     let source =
         Source("contract drawingOf: gfx.Canvas\nmodule compare { contract eq<Rhs>: [Rhs](Bool) }");

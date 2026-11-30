@@ -1,7 +1,7 @@
 use super::expr::{expr, parameter};
 use super::identifier::{identifier, qualified_name};
 use super::rule::{Rule, choice, keyword, list, optional, recursive, repeated, sequence, symbol};
-use super::types::{ty, type_parameter};
+use super::types::{contract_ref, ty, type_parameter};
 use super::util::delimited;
 use crate::ito::lexer::Symbol;
 use crate::syntax::{BindingBody, Module, ModuleItem, TypeBody, TypeMember, TypeParameter};
@@ -13,6 +13,7 @@ pub(super) fn body() -> Rule<Module> {
             alias(),
             type_item(),
             contract(),
+            implementation(),
             binding(),
         ]))
         .map(|items| Module { items })
@@ -65,6 +66,25 @@ fn contract() -> Rule<ModuleItem> {
         parameters,
         result,
     })
+}
+
+fn implementation() -> Rule<ModuleItem> {
+    sequence![
+        keyword("impl"),
+        optional(type_parameters()),
+        ty(),
+        symbol(Symbol::Colon),
+        contract_ref(),
+        optional(sequence![symbol(Symbol::Equal), expr()]),
+    ]
+    .map(
+        |(_, parameters, target, _, contract, body)| ModuleItem::Impl {
+            parameters,
+            target,
+            contract,
+            body: body.map(|(_, expr)| expr),
+        },
+    )
 }
 
 fn type_parameters() -> Rule<Vec<TypeParameter>> {
