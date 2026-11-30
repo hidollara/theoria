@@ -36,7 +36,7 @@ pub struct Body {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lambda {
     pub parameters: Vec<Parameter>,
-    pub body: Body,
+    pub body: Box<Expr>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

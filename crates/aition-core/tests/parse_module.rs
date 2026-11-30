@@ -67,7 +67,7 @@ fn empty_input_returns_an_empty_module() {
 #[test]
 fn implementations_preserve_contract_arguments_and_optional_bodies() {
     let source = Source(
-        "impl Image: drawingOf\nimpl Panel: gfx.eq<Point> = panelEquals\nimpl<T: drawingOf> Layer<T>: gfx.drawingOf = [layer] (layer.canvas)",
+        "impl Image: drawingOf\nimpl Panel: gfx.eq<Point> = panelEquals\nimpl<T: drawingOf> Layer<T>: gfx.drawingOf = [layer] layer.canvas",
     );
     source.assert_items(vec![
         ModuleItem::Impl {
@@ -106,13 +106,10 @@ fn implementations_preserve_contract_arguments_and_optional_bodies() {
                     name: source.id(108, "layer"),
                     ty: None,
                 }],
-                body: Body {
-                    result: Box::new(Expr::Member {
-                        base: Box::new(source.name(116, "layer")),
-                        name: source.id(122, "canvas"),
-                    }),
-                    bindings: None,
-                },
+                body: Box::new(Expr::Member {
+                    base: Box::new(source.name(115, "layer")),
+                    name: source.id(121, "canvas"),
+                }),
             })),
         },
     ]);
@@ -151,7 +148,7 @@ fn contracts_keep_type_parameters_and_result_types() {
                     }]),
                     result: Type::Function {
                         parameters: vec![source.ty(67, "Rhs")],
-                        result: Box::new(source.ty(72, "Bool")),
+                        result: Box::new(Type::Group(Box::new(source.ty(72, "Bool")))),
                     },
                 }],
             },
@@ -287,7 +284,7 @@ fn type_definitions_keep_constructor_parameters_and_local_bindings() {
 #[test]
 fn function_types_can_appear_in_constructors_and_members() {
     let source = Source(
-        "type Pipeline: [[Input, Context,](Output | Failure)] { next: []([Output](Result)) }",
+        "type Pipeline: [[Input, Context,] Output | Failure] { next: [] [Output] Result, either: ([A] B) | C }",
     );
     source.assert_items(vec![ModuleItem::Type {
         name: source.id(5, "Pipeline"),
@@ -300,23 +297,35 @@ fn function_types_can_appear_in_constructors_and_members() {
                     source.ty(43, "Failure"),
                 ])),
             }]),
-            members: vec![TypeMember {
-                name: source.id(55, "next"),
-                ty: Type::Function {
-                    parameters: vec![],
-                    result: Box::new(Type::Function {
-                        parameters: vec![source.ty(65, "Output")],
-                        result: Box::new(source.ty(73, "Result")),
-                    }),
+            members: vec![
+                TypeMember {
+                    name: source.id(54, "next"),
+                    ty: Type::Function {
+                        parameters: vec![],
+                        result: Box::new(Type::Function {
+                            parameters: vec![source.ty(64, "Output")],
+                            result: Box::new(source.ty(72, "Result")),
+                        }),
+                    },
                 },
-            }],
+                TypeMember {
+                    name: source.id(80, "either"),
+                    ty: Type::Union(vec![
+                        Type::Group(Box::new(Type::Function {
+                            parameters: vec![source.ty(90, "A")],
+                            result: Box::new(source.ty(93, "B")),
+                        })),
+                        source.ty(98, "C"),
+                    ]),
+                },
+            ],
         },
     }]);
 }
 
 #[test]
 fn binding_declarations_and_definitions_keep_module_order() {
-    let source = Source("type A: {}\nmake: [A](A)\nempty: [](A)\nvalue = make");
+    let source = Source("type A: {}\nmake: [A] A\nempty: [] A\nvalue = make");
     source.assert_items(vec![
         ModuleItem::Type {
             name: source.id(5, "A"),
@@ -334,15 +343,15 @@ fn binding_declarations_and_definitions_keep_module_order() {
             }),
         },
         ModuleItem::Binding {
-            name: source.id(24, "empty"),
+            name: source.id(23, "empty"),
             body: BindingBody::Declaration(Type::Function {
                 parameters: vec![],
-                result: Box::new(source.ty(34, "A")),
+                result: Box::new(source.ty(33, "A")),
             }),
         },
         ModuleItem::Binding {
-            name: source.id(37, "value"),
-            body: BindingBody::Definition(source.name(45, "make")),
+            name: source.id(35, "value"),
+            body: BindingBody::Definition(source.name(43, "make")),
         },
     ]);
 }
@@ -571,6 +580,36 @@ fn unfinished_expressions_report_the_missing_part() {
 }
 
 #[test]
+fn lambdas_read_full_result_expressions_and_can_be_grouped_before_a_call() {
+    let source = Source("f = ([x] [y] f(y): R)(a)");
+    source.assert_items(vec![ModuleItem::Binding {
+        name: source.id(0, "f"),
+        body: BindingBody::Definition(call(
+            Expr::Body(Body {
+                result: Box::new(Expr::Lambda(Lambda {
+                    parameters: vec![Parameter {
+                        name: source.id(6, "x"),
+                        ty: None,
+                    }],
+                    body: Box::new(Expr::Lambda(Lambda {
+                        parameters: vec![Parameter {
+                            name: source.id(10, "y"),
+                            ty: None,
+                        }],
+                        body: Box::new(Expr::Ascribed {
+                            expr: Box::new(call(source.name(13, "f"), vec![source.name(15, "y")])),
+                            ty: source.ty(19, "R"),
+                        }),
+                    })),
+                })),
+                bindings: None,
+            }),
+            vec![source.name(22, "a")],
+        )),
+    }]);
+}
+
+#[test]
 fn branching_keeps_lambdas_local_bindings_and_annotated_literals() {
     let source = Source(r#"x = ?(a,b)[[p: Panel, q] (out) { out = *(p, q, "幅\n":Text,) },]"#);
     source.assert_items(vec![ModuleItem::Binding {
@@ -588,7 +627,7 @@ fn branching_keeps_lambdas_local_bindings_and_annotated_literals() {
                         ty: None,
                     },
                 ],
-                body: Body {
+                body: Box::new(Expr::Body(Body {
                     result: Box::new(source.name(26, "out")),
                     bindings: Some(vec![(
                         source.id(33, "out"),
@@ -601,7 +640,7 @@ fn branching_keeps_lambdas_local_bindings_and_annotated_literals() {
                             },
                         ]),
                     )]),
-                },
+                })),
             }],
         }),
     }]);

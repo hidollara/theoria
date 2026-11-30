@@ -25,7 +25,7 @@ pub enum ModuleItem {
         parameters: Option<Vec<TypeParameter>>,
         body: TypeBody,
     },
-    /// A contract such as `contract eq<Rhs>: [Rhs](Bool)`.
+    /// A contract such as `contract eq<Rhs>: [Rhs] Bool`.
     Contract {
         name: Identifier,
         parameters: Option<Vec<TypeParameter>>,

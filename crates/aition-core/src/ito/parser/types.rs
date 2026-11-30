@@ -35,7 +35,7 @@ fn term(ty: Rule<Type>) -> Rule<Type> {
 }
 
 fn function_type(ty: Rule<Type>) -> Rule<Type> {
-    use Symbol::{CloseBracket, CloseParen, Comma, OpenBracket, OpenParen};
+    use Symbol::{CloseBracket, Comma, OpenBracket};
 
     sequence![
         list(
@@ -44,7 +44,7 @@ fn function_type(ty: Rule<Type>) -> Rule<Type> {
             symbol(Comma),
             symbol(CloseBracket)
         ),
-        delimited(symbol(OpenParen), ty, symbol(CloseParen)),
+        ty,
     ]
     .map(|(parameters, result)| Type::Function {
         parameters,

@@ -7,7 +7,7 @@ pub enum Type {
     Array(Box<Type>),
     /// An explicitly parenthesized type.
     Group(Box<Type>),
-    /// A function type, written `[A, B](Result)`.
+    /// A function type, written `[A, B] Result`.
     Function {
         parameters: Vec<Type>,
         result: Box<Type>,

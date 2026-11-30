@@ -116,7 +116,10 @@ fn lambda(expr: Rule<Expr>) -> Rule<Lambda> {
         symbol(Comma),
         symbol(CloseBracket),
     );
-    sequence![parameters, body(expr)].map(|(parameters, body)| Lambda { parameters, body })
+    sequence![parameters, expr].map(|(parameters, body)| Lambda {
+        parameters,
+        body: Box::new(body),
+    })
 }
 
 pub(super) fn parameter() -> Rule<Parameter> {
