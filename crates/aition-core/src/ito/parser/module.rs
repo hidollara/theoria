@@ -1,10 +1,10 @@
-use super::expr::{expr, parameter};
+use super::expr::{binding_definition, expr, parameter};
 use super::identifier::{identifier, qualified_name};
 use super::rule::{Rule, choice, keyword, list, optional, recursive, repeated, sequence, symbol};
-use super::types::{contract_ref, ty, type_parameter};
+use super::types::{contract_ref, ty, type_arguments, type_parameters};
 use super::util::delimited;
 use crate::ito::lexer::Symbol;
-use crate::syntax::{BindingBody, Module, ModuleItem, TypeBody, TypeMember, TypeParameter};
+use crate::syntax::{BindingBody, Module, ModuleItem, TypeBody, TypeMember};
 
 pub(super) fn body() -> Rule<Module> {
     recursive(|body| {
@@ -33,10 +33,19 @@ fn alias() -> Rule<ModuleItem> {
     sequence![
         keyword("alias"),
         identifier(),
+        optional(type_parameters()),
         symbol(Symbol::Equal),
-        qualified_name()
+        qualified_name(),
+        optional(type_arguments(ty())),
     ]
-    .map(|(_, name, _, target)| ModuleItem::Alias { name, target })
+    .map(
+        |(_, name, parameters, _, target, type_arguments)| ModuleItem::Alias {
+            name,
+            parameters,
+            target,
+            type_arguments,
+        },
+    )
 }
 
 fn type_item() -> Rule<ModuleItem> {
@@ -87,15 +96,6 @@ fn implementation() -> Rule<ModuleItem> {
     )
 }
 
-fn type_parameters() -> Rule<Vec<TypeParameter>> {
-    list(
-        symbol(Symbol::OpenAngle),
-        type_parameter(),
-        symbol(Symbol::Comma),
-        symbol(Symbol::CloseAngle),
-    )
-}
-
 fn type_declaration() -> Rule<TypeBody> {
     use Symbol::{CloseBrace, CloseBracket, Colon, Comma, OpenBrace, OpenBracket};
 
@@ -107,18 +107,29 @@ fn type_declaration() -> Rule<TypeBody> {
     );
     let members = list(
         symbol(OpenBrace),
-        sequence![identifier(), symbol(Colon), ty()],
+        type_member(),
         symbol(Comma),
         symbol(CloseBrace),
     );
     sequence![symbol(Colon), optional(constructor), members].map(|(_, constructor, members)| {
         TypeBody::Declaration {
             constructor,
-            members: members
-                .into_iter()
-                .map(|(name, _, ty)| TypeMember { name, ty })
-                .collect(),
+            members,
         }
+    })
+}
+
+fn type_member() -> Rule<TypeMember> {
+    sequence![
+        identifier(),
+        optional(type_parameters()),
+        symbol(Symbol::Colon),
+        ty(),
+    ]
+    .map(|(name, parameters, _, ty)| TypeMember {
+        name,
+        parameters,
+        ty,
     })
 }
 
@@ -133,9 +144,7 @@ fn type_definition() -> Rule<TypeBody> {
     );
     let bindings = delimited(
         symbol(OpenBrace),
-        repeated(
-            sequence![identifier(), symbol(Equal), expr()].map(|(name, _, expr)| (name, expr)),
-        ),
+        repeated(binding_definition(expr())),
         symbol(CloseBrace),
     );
     sequence![symbol(Equal), constructor, bindings].map(|(_, constructor, bindings)| {
@@ -151,8 +160,16 @@ fn binding() -> Rule<ModuleItem> {
         sequence![symbol(Symbol::Colon), ty()].map(|(_, ty)| BindingBody::Declaration(ty));
     let definition =
         sequence![symbol(Symbol::Equal), expr()].map(|(_, expr)| BindingBody::Definition(expr));
-    sequence![identifier(), choice([declaration, definition])]
-        .map(|(name, body)| ModuleItem::Binding { name, body })
+    sequence![
+        identifier(),
+        optional(type_parameters()),
+        choice([declaration, definition]),
+    ]
+    .map(|(name, parameters, body)| ModuleItem::Binding {
+        name,
+        parameters,
+        body,
+    })
 }
 
 #[cfg(test)]

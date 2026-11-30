@@ -1,4 +1,4 @@
-use super::expr::{Expr, Parameter};
+use super::expr::{BindingDefinition, Expr, Parameter};
 use super::name::{Identifier, QualifiedName};
 use super::types::{ContractRef, Type, TypeParameter};
 
@@ -15,10 +15,16 @@ pub enum ModuleItem {
     /// An alias, such as `alias Card = panels.Panel`.
     Alias {
         name: Identifier,
+        parameters: Option<Vec<TypeParameter>>,
         target: QualifiedName,
+        type_arguments: Option<Vec<Type>>,
     },
     /// A module-level binding declaration or definition.
-    Binding { name: Identifier, body: BindingBody },
+    Binding {
+        name: Identifier,
+        parameters: Option<Vec<TypeParameter>>,
+        body: BindingBody,
+    },
     /// A type declaration or definition.
     Type {
         name: Identifier,
@@ -50,7 +56,7 @@ pub enum TypeBody {
     },
     Definition {
         constructor: Vec<Parameter>,
-        bindings: Vec<(Identifier, Expr)>,
+        bindings: Vec<BindingDefinition>,
     },
 }
 
@@ -63,5 +69,6 @@ pub enum BindingBody {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TypeMember {
     pub name: Identifier,
+    pub parameters: Option<Vec<TypeParameter>>,
     pub ty: Type,
 }

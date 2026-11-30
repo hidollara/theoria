@@ -52,7 +52,7 @@ fn function_type(ty: Rule<Type>) -> Rule<Type> {
     })
 }
 
-fn type_arguments(ty: Rule<Type>) -> Rule<Vec<Type>> {
+pub(super) fn type_arguments(ty: Rule<Type>) -> Rule<Vec<Type>> {
     use Symbol::{CloseAngle, Comma, OpenAngle};
     list(symbol(OpenAngle), ty, symbol(Comma), symbol(CloseAngle))
 }
@@ -67,7 +67,16 @@ pub(super) fn contract_ref() -> Rule<ContractRef> {
         .map(|(name, arguments)| ContractRef { name, arguments })
 }
 
-pub(super) fn type_parameter() -> Rule<TypeParameter> {
+pub(super) fn type_parameters() -> Rule<Vec<TypeParameter>> {
+    list(
+        symbol(Symbol::OpenAngle),
+        type_parameter(),
+        symbol(Symbol::Comma),
+        symbol(Symbol::CloseAngle),
+    )
+}
+
+fn type_parameter() -> Rule<TypeParameter> {
     let bounds = sequence![
         symbol(Symbol::Colon),
         separated(contract_ref(), symbol(Symbol::Ampersand)),

@@ -1,5 +1,5 @@
 use super::name::{Identifier, QualifiedName};
-use super::types::Type;
+use super::types::{Type, TypeParameter};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
@@ -8,6 +8,10 @@ pub enum Expr {
     Member {
         base: Box<Expr>,
         name: Identifier,
+    },
+    TypeApplication {
+        base: Box<Expr>,
+        arguments: Vec<Type>,
     },
     Call {
         callee: Box<Expr>,
@@ -30,7 +34,14 @@ pub enum Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Body {
     pub result: Box<Expr>,
-    pub bindings: Option<Vec<(Identifier, Expr)>>,
+    pub bindings: Option<Vec<BindingDefinition>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BindingDefinition {
+    pub name: Identifier,
+    pub parameters: Option<Vec<TypeParameter>>,
+    pub expr: Expr,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

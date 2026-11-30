@@ -5,13 +5,14 @@ use self::literal::literal;
 use self::tag::tag;
 use super::identifier::identifier;
 use super::rule::{Rule, choice, list, optional, recursive, repeated, sequence, symbol};
-use super::types::ty;
+use super::types::{ty, type_arguments, type_parameters};
 use super::util::delimited;
 use crate::ito::lexer::Symbol::*;
-use crate::syntax::{Body, Expr, Identifier, Lambda, Parameter};
+use crate::syntax::{BindingDefinition, Body, Expr, Identifier, Lambda, Parameter, Type};
 
 enum Operation {
     Member(Identifier),
+    TypeApplication(Vec<Type>),
     Call(Vec<Expr>),
 }
 
@@ -19,7 +20,11 @@ pub(super) fn expr() -> Rule<Expr> {
     recursive(|expr| {
         sequence![
             term(expr.clone()),
-            repeated(choice([member(), call(expr)])),
+            repeated(choice([
+                member(),
+                type_arguments(ty()).map(Operation::TypeApplication),
+                call(expr),
+            ])),
             optional(sequence![symbol(Colon), ty()]),
         ]
         .map(|(term, operations, annotation)| {
@@ -27,6 +32,10 @@ pub(super) fn expr() -> Rule<Expr> {
                 Operation::Member(name) => Expr::Member {
                     base: Box::new(base),
                     name,
+                },
+                Operation::TypeApplication(arguments) => Expr::TypeApplication {
+                    base: Box::new(base),
+                    arguments,
                 },
                 Operation::Call(arguments) => Expr::Call {
                     callee: Box::new(base),
@@ -95,17 +104,29 @@ fn call(expr: Rule<Expr>) -> Rule<Operation> {
 }
 
 fn body(expr: Rule<Expr>) -> Rule<Body> {
-    let binding =
-        sequence![identifier(), symbol(Equal), expr.clone()].map(|(name, _, expr)| (name, expr));
     let bindings = optional(delimited(
         symbol(OpenBrace),
-        repeated(binding),
+        repeated(binding_definition(expr.clone())),
         symbol(CloseBrace),
     ));
     let result = delimited(symbol(OpenParen), expr, symbol(CloseParen));
     sequence![result, bindings].map(|(result, bindings)| Body {
         result: Box::new(result),
         bindings,
+    })
+}
+
+pub(super) fn binding_definition(expr: Rule<Expr>) -> Rule<BindingDefinition> {
+    sequence![
+        identifier(),
+        optional(type_parameters()),
+        symbol(Equal),
+        expr
+    ]
+    .map(|(name, parameters, _, expr)| BindingDefinition {
+        name,
+        parameters,
+        expr,
     })
 }
 

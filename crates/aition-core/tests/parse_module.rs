@@ -2,8 +2,9 @@ use aition_core::{
     input::Cursor,
     ito::{LexError, ParseError, parse, parse_from_str},
     syntax::{
-        BindingBody, Body, ContractRef, Expr, Identifier, Lambda, Module, ModuleItem, NamedType,
-        Parameter, QualifiedName, Tag, TagArgument, Type, TypeBody, TypeMember, TypeParameter,
+        BindingBody, BindingDefinition, Body, ContractRef, Expr, Identifier, Lambda, Module,
+        ModuleItem, NamedType, Parameter, QualifiedName, Tag, TagArgument, Type, TypeBody,
+        TypeMember, TypeParameter,
     },
 };
 use std::io::{BufReader, ErrorKind};
@@ -62,6 +63,57 @@ impl Source<'_> {
 #[test]
 fn empty_input_returns_an_empty_module() {
     Source("").assert_items(vec![]);
+}
+
+#[test]
+fn bindings_keep_type_parameters_in_declarations_and_definitions() {
+    let source =
+        Source("map<T, U>: [*T, [T] U] *U\ndraw<T: drawingOf> = [item: T] drawingOf(item)");
+    source.assert_items(vec![
+        ModuleItem::Binding {
+            name: source.id(0, "map"),
+            parameters: Some(vec![
+                TypeParameter {
+                    name: source.id(4, "T"),
+                    bounds: vec![],
+                },
+                TypeParameter {
+                    name: source.id(7, "U"),
+                    bounds: vec![],
+                },
+            ]),
+            body: BindingBody::Declaration(Type::Function {
+                parameters: vec![
+                    Type::Array(Box::new(source.ty(13, "T"))),
+                    Type::Function {
+                        parameters: vec![source.ty(17, "T")],
+                        result: Box::new(source.ty(20, "U")),
+                    },
+                ],
+                result: Box::new(Type::Array(Box::new(source.ty(24, "U")))),
+            }),
+        },
+        ModuleItem::Binding {
+            name: source.id(26, "draw"),
+            parameters: Some(vec![TypeParameter {
+                name: source.id(31, "T"),
+                bounds: vec![ContractRef {
+                    name: source.qualified_name(34, "drawingOf"),
+                    arguments: None,
+                }],
+            }]),
+            body: BindingBody::Definition(Expr::Lambda(Lambda {
+                parameters: vec![Parameter {
+                    name: source.id(48, "item"),
+                    ty: Some(source.ty(54, "T")),
+                }],
+                body: Box::new(call(
+                    source.name(57, "drawingOf"),
+                    vec![source.name(67, "item")],
+                )),
+            })),
+        },
+    ]);
 }
 
 #[test]
@@ -157,6 +209,28 @@ fn contracts_keep_type_parameters_and_result_types() {
 }
 
 #[test]
+fn aliases_preserve_type_parameters_and_applied_type_arguments() {
+    let source = Source("alias PairOf<T> = tuples.Pair<T, T>\nalias eqPoint = compare.eq<Point>");
+    source.assert_items(vec![
+        ModuleItem::Alias {
+            name: source.id(6, "PairOf"),
+            parameters: Some(vec![TypeParameter {
+                name: source.id(13, "T"),
+                bounds: vec![],
+            }]),
+            target: source.qualified_name(18, "tuples.Pair"),
+            type_arguments: Some(vec![source.ty(30, "T"), source.ty(33, "T")]),
+        },
+        ModuleItem::Alias {
+            name: source.id(42, "eqPoint"),
+            parameters: None,
+            target: source.qualified_name(52, "compare.eq"),
+            type_arguments: Some(vec![source.ty(63, "Point")]),
+        },
+    ]);
+}
+
+#[test]
 fn aliases_preserve_local_names_and_qualified_targets() {
     let source =
         Source("module ui { alias Card = panels.Panel }\nalias Controls = ui\ncard = <ui.Card/>");
@@ -166,16 +240,21 @@ fn aliases_preserve_local_names_and_qualified_targets() {
             body: Module {
                 items: vec![ModuleItem::Alias {
                     name: source.id(18, "Card"),
+                    parameters: None,
                     target: source.qualified_name(25, "panels.Panel"),
+                    type_arguments: None,
                 }],
             },
         },
         ModuleItem::Alias {
             name: source.id(46, "Controls"),
+            parameters: None,
             target: source.qualified_name(57, "ui"),
+            type_arguments: None,
         },
         ModuleItem::Binding {
             name: source.id(60, "card"),
+            parameters: None,
             body: BindingBody::Definition(Expr::Tag(Tag {
                 name: source.qualified_name(68, "ui.Card"),
                 arguments: vec![],
@@ -226,11 +305,75 @@ fn inline_modules_preserve_nesting_and_leave_following_items_at_root() {
         },
         ModuleItem::Binding {
             name: source.id(65, "panel"),
+            parameters: None,
             body: BindingBody::Definition(Expr::Tag(Tag {
                 name: source.qualified_name(74, "ui.controls.Panel"),
                 arguments: vec![],
                 children: None,
             })),
+        },
+    ]);
+}
+
+#[test]
+fn type_members_can_declare_their_own_type_parameters() {
+    let source = Source(
+        "type Box<T>: { map<U>: [[T] U] U }\ntype Ribbon<T> = [value: T] { map<U> = [f: [T] U] f(value) }",
+    );
+    source.assert_items(vec![
+        ModuleItem::Type {
+            name: source.id(5, "Box"),
+            parameters: Some(vec![TypeParameter {
+                name: source.id(9, "T"),
+                bounds: vec![],
+            }]),
+            body: TypeBody::Declaration {
+                constructor: None,
+                members: vec![TypeMember {
+                    name: source.id(15, "map"),
+                    parameters: Some(vec![TypeParameter {
+                        name: source.id(19, "U"),
+                        bounds: vec![],
+                    }]),
+                    ty: Type::Function {
+                        parameters: vec![Type::Function {
+                            parameters: vec![source.ty(25, "T")],
+                            result: Box::new(source.ty(28, "U")),
+                        }],
+                        result: Box::new(source.ty(31, "U")),
+                    },
+                }],
+            },
+        },
+        ModuleItem::Type {
+            name: source.id(40, "Ribbon"),
+            parameters: Some(vec![TypeParameter {
+                name: source.id(47, "T"),
+                bounds: vec![],
+            }]),
+            body: TypeBody::Definition {
+                constructor: vec![Parameter {
+                    name: source.id(53, "value"),
+                    ty: Some(source.ty(60, "T")),
+                }],
+                bindings: vec![BindingDefinition {
+                    name: source.id(65, "map"),
+                    parameters: Some(vec![TypeParameter {
+                        name: source.id(69, "U"),
+                        bounds: vec![],
+                    }]),
+                    expr: Expr::Lambda(Lambda {
+                        parameters: vec![Parameter {
+                            name: source.id(75, "f"),
+                            ty: Some(Type::Function {
+                                parameters: vec![source.ty(79, "T")],
+                                result: Box::new(source.ty(82, "U")),
+                            }),
+                        }],
+                        body: Box::new(call(source.name(85, "f"), vec![source.name(87, "value")])),
+                    }),
+                }],
+            },
         },
     ]);
 }
@@ -253,20 +396,22 @@ fn type_definitions_keep_constructor_parameters_and_local_bindings() {
                     ty: Some(source.ty(24, "Width")),
                 }],
                 bindings: vec![
-                    (
-                        source.id(38, "base"),
-                        Expr::Call {
+                    BindingDefinition {
+                        name: source.id(38, "base"),
+                        parameters: None,
+                        expr: Expr::Call {
                             callee: Box::new(source.name(45, "compute")),
                             arguments: vec![source.name(53, "width")],
                         },
-                    ),
-                    (
-                        source.id(64, "drawing"),
-                        Expr::Call {
+                    },
+                    BindingDefinition {
+                        name: source.id(64, "drawing"),
+                        parameters: None,
+                        expr: Expr::Call {
                             callee: Box::new(source.name(74, "render")),
                             arguments: vec![source.name(81, "base")],
                         },
-                    ),
+                    },
                 ],
             },
         },
@@ -300,6 +445,7 @@ fn function_types_can_appear_in_constructors_and_members() {
             members: vec![
                 TypeMember {
                     name: source.id(54, "next"),
+                    parameters: None,
                     ty: Type::Function {
                         parameters: vec![],
                         result: Box::new(Type::Function {
@@ -310,6 +456,7 @@ fn function_types_can_appear_in_constructors_and_members() {
                 },
                 TypeMember {
                     name: source.id(80, "either"),
+                    parameters: None,
                     ty: Type::Union(vec![
                         Type::Group(Box::new(Type::Function {
                             parameters: vec![source.ty(90, "A")],
@@ -337,6 +484,7 @@ fn binding_declarations_and_definitions_keep_module_order() {
         },
         ModuleItem::Binding {
             name: source.id(11, "make"),
+            parameters: None,
             body: BindingBody::Declaration(Type::Function {
                 parameters: vec![source.ty(18, "A")],
                 result: Box::new(source.ty(21, "A")),
@@ -344,6 +492,7 @@ fn binding_declarations_and_definitions_keep_module_order() {
         },
         ModuleItem::Binding {
             name: source.id(23, "empty"),
+            parameters: None,
             body: BindingBody::Declaration(Type::Function {
                 parameters: vec![],
                 result: Box::new(source.ty(33, "A")),
@@ -351,6 +500,7 @@ fn binding_declarations_and_definitions_keep_module_order() {
         },
         ModuleItem::Binding {
             name: source.id(35, "value"),
+            parameters: None,
             body: BindingBody::Definition(source.name(43, "make")),
         },
     ]);
@@ -395,10 +545,12 @@ fn constructor_and_member_lists_keep_their_order_and_source() {
                 members: vec![
                     TypeMember {
                         name: s.id(45, "width"),
+                        parameters: None,
                         ty: s.ty(52, "ui.layout.Width"),
                     },
                     TypeMember {
                         name: s.id(69, "height"),
+                        parameters: None,
                         ty: s.ty(77, "Height"),
                     },
                 ],
@@ -469,6 +621,7 @@ fn type_parameters_keep_bounds_and_type_arguments_in_order() {
             constructor: Some(vec![s.ty(36, "T"), s.ty(39, "U")]),
             members: vec![TypeMember {
                 name: s.id(44, "values"),
+                parameters: None,
                 ty: s.applied(52, "ui.List", vec![pair]),
             }],
         },
@@ -488,6 +641,7 @@ fn union_types_keep_their_alternatives_in_constructor_and_member_positions() {
             ]),
             members: vec![TypeMember {
                 name: s.id(28, "width"),
+                parameters: None,
                 ty: Type::Union(vec![s.ty(35, "D"), s.ty(39, "E")]),
             }],
         },
@@ -509,6 +663,7 @@ fn array_prefix_binds_more_tightly_than_union_unless_grouped() {
             constructor: Some(vec![Type::Union(vec![array, s.ty(18, "B")])]),
             members: vec![TypeMember {
                 name: s.id(23, "children"),
+                parameters: None,
                 ty: Type::Array(Box::new(inner)),
             }],
         },
@@ -550,11 +705,61 @@ fn a_binding_chains_calls_and_members_in_source_order() {
         },
         ModuleItem::Binding {
             name: s.id(16, "drawing"),
+            parameters: None,
             body: BindingBody::Definition(call(canvas, vec![])),
         },
         ModuleItem::Binding {
             name: s.id(69, "copy"),
+            parameters: None,
             body: BindingBody::Definition(s.name(76, "drawing")),
+        },
+    ]);
+}
+
+#[test]
+fn type_applications_compose_with_members_and_calls() {
+    let source = Source(
+        "x = pkg.make<Panel>()(p).view\ny = measure<A | B, Point>(p)\nz = ops.sizeOf<Panel>",
+    );
+    source.assert_items(vec![
+        ModuleItem::Binding {
+            name: source.id(0, "x"),
+            parameters: None,
+            body: BindingBody::Definition(member(
+                call(
+                    call(
+                        Expr::TypeApplication {
+                            base: Box::new(member(source.name(4, "pkg"), source.id(8, "make"))),
+                            arguments: vec![source.ty(13, "Panel")],
+                        },
+                        vec![],
+                    ),
+                    vec![source.name(22, "p")],
+                ),
+                source.id(25, "view"),
+            )),
+        },
+        ModuleItem::Binding {
+            name: source.id(30, "y"),
+            parameters: None,
+            body: BindingBody::Definition(call(
+                Expr::TypeApplication {
+                    base: Box::new(source.name(34, "measure")),
+                    arguments: vec![
+                        Type::Union(vec![source.ty(42, "A"), source.ty(46, "B")]),
+                        source.ty(49, "Point"),
+                    ],
+                },
+                vec![source.name(56, "p")],
+            )),
+        },
+        ModuleItem::Binding {
+            name: source.id(59, "z"),
+            parameters: None,
+            body: BindingBody::Definition(Expr::TypeApplication {
+                base: Box::new(member(source.name(63, "ops"), source.id(67, "sizeOf"))),
+                arguments: vec![source.ty(74, "Panel")],
+            }),
         },
     ]);
 }
@@ -565,6 +770,7 @@ fn unfinished_expressions_report_the_missing_part() {
     for (text, expected, offset) in [
         ("x =", expression_start, 3),
         ("x = f.", "an identifier", 6),
+        ("x = f<A", ">", 7),
         ("x = f(a", ")", 7),
         ("x = f(,)", expression_start, 6),
         ("x = f(a,,b)", expression_start, 8),
@@ -584,6 +790,7 @@ fn lambdas_read_full_result_expressions_and_can_be_grouped_before_a_call() {
     let source = Source("f = ([x] [y] f(y): R)(a)");
     source.assert_items(vec![ModuleItem::Binding {
         name: source.id(0, "f"),
+        parameters: None,
         body: BindingBody::Definition(call(
             Expr::Body(Body {
                 result: Box::new(Expr::Lambda(Lambda {
@@ -610,10 +817,43 @@ fn lambdas_read_full_result_expressions_and_can_be_grouped_before_a_call() {
 }
 
 #[test]
+fn body_bindings_can_declare_their_own_type_parameters() {
+    let source = Source("result = (helper<Width>(w)) { helper<T> = [x: T] x }");
+    source.assert_items(vec![ModuleItem::Binding {
+        name: source.id(0, "result"),
+        parameters: None,
+        body: BindingBody::Definition(Expr::Body(Body {
+            result: Box::new(call(
+                Expr::TypeApplication {
+                    base: Box::new(source.name(10, "helper")),
+                    arguments: vec![source.ty(17, "Width")],
+                },
+                vec![source.name(24, "w")],
+            )),
+            bindings: Some(vec![BindingDefinition {
+                name: source.id(30, "helper"),
+                parameters: Some(vec![TypeParameter {
+                    name: source.id(37, "T"),
+                    bounds: vec![],
+                }]),
+                expr: Expr::Lambda(Lambda {
+                    parameters: vec![Parameter {
+                        name: source.id(43, "x"),
+                        ty: Some(source.ty(46, "T")),
+                    }],
+                    body: Box::new(source.name(49, "x")),
+                }),
+            }]),
+        })),
+    }]);
+}
+
+#[test]
 fn branching_keeps_lambdas_local_bindings_and_annotated_literals() {
     let source = Source(r#"x = ?(a,b)[[p: Panel, q] (out) { out = *(p, q, "幅\n":Text,) },]"#);
     source.assert_items(vec![ModuleItem::Binding {
         name: source.id(0, "x"),
+        parameters: None,
         body: BindingBody::Definition(Expr::Match {
             arguments: vec![source.name(6, "a"), source.name(8, "b")],
             branches: vec![Lambda {
@@ -629,9 +869,10 @@ fn branching_keeps_lambdas_local_bindings_and_annotated_literals() {
                 ],
                 body: Box::new(Expr::Body(Body {
                     result: Box::new(source.name(26, "out")),
-                    bindings: Some(vec![(
-                        source.id(33, "out"),
-                        Expr::Array(vec![
+                    bindings: Some(vec![BindingDefinition {
+                        name: source.id(33, "out"),
+                        parameters: None,
+                        expr: Expr::Array(vec![
                             source.name(41, "p"),
                             source.name(44, "q"),
                             Expr::Ascribed {
@@ -639,7 +880,7 @@ fn branching_keeps_lambdas_local_bindings_and_annotated_literals() {
                                 ty: source.ty(source.0.find("Text").unwrap(), "Text"),
                             },
                         ]),
-                    )]),
+                    }]),
                 })),
             }],
         }),
@@ -651,6 +892,7 @@ fn tag_children_keep_adjacent_bodies_separate() {
     let source = Source(r#"x = <ui.Row width=("1":Width)>(a)(b)<Leaf/>"text"</ui.Row>"#);
     source.assert_items(vec![ModuleItem::Binding {
         name: source.id(0, "x"),
+        parameters: None,
         body: BindingBody::Definition(Expr::Tag(Tag {
             name: source.qualified_name(5, "ui.Row"),
             arguments: vec![TagArgument {
@@ -688,6 +930,7 @@ fn a_type_annotation_applies_to_the_call_before_member_access() {
     let source = Source("x = (f(): A | B).member");
     source.assert_items(vec![ModuleItem::Binding {
         name: source.id(0, "x"),
+        parameters: None,
         body: BindingBody::Definition(Expr::Member {
             base: Box::new(Expr::Body(Body {
                 result: Box::new(Expr::Ascribed {
