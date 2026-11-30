@@ -1,3 +1,4 @@
+use super::attribute::Attributed;
 use super::expr::{BindingDefinition, Expr, Parameter};
 use super::name::{Identifier, QualifiedName};
 use super::types::{ContractRef, Type, TypeParameter};
@@ -5,7 +6,7 @@ use super::types::{ContractRef, Type, TypeParameter};
 /// The contents of a module, with items in source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Module {
-    pub items: Vec<ModuleItem>,
+    pub items: Vec<Attributed<ModuleItem>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,12 +52,12 @@ pub enum ModuleItem {
 pub enum TypeBody {
     Declaration {
         /// An explicit `[]` declares a zero-argument constructor.
-        constructor: Option<Vec<Type>>,
-        members: Vec<TypeMember>,
+        constructor: Option<Vec<Attributed<Type>>>,
+        members: Vec<Attributed<TypeMember>>,
     },
     Definition {
-        constructor: Vec<Parameter>,
-        bindings: Vec<BindingDefinition>,
+        constructor: Vec<Attributed<Parameter>>,
+        bindings: Vec<Attributed<BindingDefinition>>,
     },
 }
 

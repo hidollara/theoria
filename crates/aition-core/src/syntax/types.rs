@@ -1,3 +1,4 @@
+use super::attribute::Attributed;
 use super::name::{Identifier, QualifiedName};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9,7 +10,7 @@ pub enum Type {
     Group(Box<Type>),
     /// A function type, written `[A, B] Result`.
     Function {
-        parameters: Vec<Type>,
+        parameters: Vec<Attributed<Type>>,
         result: Box<Type>,
     },
     /// Alternatives in source order, including repetitions.

@@ -1,3 +1,4 @@
+use super::attribute::Attributed;
 use super::name::{Identifier, QualifiedName};
 use super::types::{Type, TypeParameter};
 
@@ -34,7 +35,7 @@ pub enum Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Body {
     pub result: Box<Expr>,
-    pub bindings: Option<Vec<BindingDefinition>>,
+    pub bindings: Option<Vec<Attributed<BindingDefinition>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -46,7 +47,7 @@ pub struct BindingDefinition {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lambda {
-    pub parameters: Vec<Parameter>,
+    pub parameters: Vec<Attributed<Parameter>>,
     pub body: Box<Expr>,
 }
 

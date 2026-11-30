@@ -1,10 +1,10 @@
-mod literal;
 mod tag;
 
-use self::literal::literal;
 use self::tag::tag;
+use super::attribute::attributed;
 use super::identifier::identifier;
 use super::rule::{Rule, choice, list, optional, recursive, repeated, sequence, symbol};
+use super::string::string;
 use super::types::{ty, type_arguments, type_parameters};
 use super::util::delimited;
 use crate::ito::lexer::Symbol::*;
@@ -65,6 +65,10 @@ fn term(expr: Rule<Expr>) -> Rule<Expr> {
     ])
 }
 
+fn literal() -> Rule<Expr> {
+    string().map(Expr::Literal)
+}
+
 fn array(expr: Rule<Expr>) -> Rule<Expr> {
     sequence![
         symbol(Asterisk),
@@ -106,7 +110,7 @@ fn call(expr: Rule<Expr>) -> Rule<Operation> {
 fn body(expr: Rule<Expr>) -> Rule<Body> {
     let bindings = optional(delimited(
         symbol(OpenBrace),
-        repeated(binding_definition(expr.clone())),
+        repeated(attributed(binding_definition(expr.clone()))),
         symbol(CloseBrace),
     ));
     let result = delimited(symbol(OpenParen), expr, symbol(CloseParen));
@@ -133,7 +137,7 @@ pub(super) fn binding_definition(expr: Rule<Expr>) -> Rule<BindingDefinition> {
 fn lambda(expr: Rule<Expr>) -> Rule<Lambda> {
     let parameters = list(
         symbol(OpenBracket),
-        parameter(),
+        attributed(parameter()),
         symbol(Comma),
         symbol(CloseBracket),
     );

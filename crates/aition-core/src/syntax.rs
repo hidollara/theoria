@@ -1,10 +1,12 @@
 //! Data structures representing Aition source syntax.
 
+mod attribute;
 mod expr;
 mod module;
 mod name;
 mod types;
 
+pub use self::attribute::{Attribute, AttributeArg, Attributed};
 pub use self::expr::{BindingDefinition, Body, Expr, Lambda, Parameter, Tag, TagArgument};
 pub use self::module::{BindingBody, Module, ModuleItem, TypeBody, TypeMember};
 pub use self::name::{Identifier, InvalidIdentifier, QualifiedName};

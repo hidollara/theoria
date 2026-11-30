@@ -1,10 +1,12 @@
 //! Parsing tokens into syntax, without name resolution or type checking.
 
+mod attribute;
 mod error;
 mod expr;
 mod identifier;
 mod module;
 mod rule;
+mod string;
 mod types;
 mod util;
 

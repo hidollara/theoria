@@ -1,3 +1,4 @@
+use super::attribute::attributed;
 use super::identifier::{identifier, qualified_name};
 use super::rule::{Rule, choice, list, optional, recursive, repeated, sequence, symbol};
 use super::util::{delimited, separated};
@@ -40,7 +41,7 @@ fn function_type(ty: Rule<Type>) -> Rule<Type> {
     sequence![
         list(
             symbol(OpenBracket),
-            ty.clone(),
+            attributed(ty.clone()),
             symbol(Comma),
             symbol(CloseBracket)
         ),

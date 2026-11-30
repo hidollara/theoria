@@ -1,8 +1,7 @@
 use super::super::error::ParseError;
 use super::super::identifier::{identifier, qualified_name};
 use super::super::rule::{Rule, adjacent, choice, recursive, repeated, sequence, symbol};
-use super::body;
-use super::literal::literal;
+use super::{body, literal};
 use crate::ito::Cursor;
 use crate::ito::lexer::Symbol::{CloseAngle, Equal, OpenAngle, Slash};
 use crate::syntax::{Expr, Identifier, QualifiedName, Tag, TagArgument};

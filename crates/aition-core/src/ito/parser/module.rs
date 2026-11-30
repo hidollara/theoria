@@ -1,3 +1,4 @@
+use super::attribute::attributed;
 use super::expr::{binding_definition, expr, parameter};
 use super::identifier::{identifier, qualified_name};
 use super::rule::{Rule, choice, keyword, list, optional, recursive, repeated, sequence, symbol};
@@ -8,14 +9,14 @@ use crate::syntax::{BindingBody, Module, ModuleItem, TypeBody, TypeMember};
 
 pub(super) fn body() -> Rule<Module> {
     recursive(|body| {
-        repeated(choice([
+        repeated(attributed(choice([
             module_definition(body),
             alias(),
             type_item(),
             contract(),
             implementation(),
             binding(),
-        ]))
+        ])))
         .map(|items| Module { items })
     })
 }
@@ -101,13 +102,13 @@ fn type_declaration() -> Rule<TypeBody> {
 
     let constructor = list(
         symbol(OpenBracket),
-        ty(),
+        attributed(ty()),
         symbol(Comma),
         symbol(CloseBracket),
     );
     let members = list(
         symbol(OpenBrace),
-        type_member(),
+        attributed(type_member()),
         symbol(Comma),
         symbol(CloseBrace),
     );
@@ -138,13 +139,13 @@ fn type_definition() -> Rule<TypeBody> {
 
     let constructor = list(
         symbol(OpenBracket),
-        parameter(),
+        attributed(parameter()),
         symbol(Comma),
         symbol(CloseBracket),
     );
     let bindings = delimited(
         symbol(OpenBrace),
-        repeated(binding_definition(expr())),
+        repeated(attributed(binding_definition(expr()))),
         symbol(CloseBrace),
     );
     sequence![symbol(Equal), constructor, bindings].map(|(_, constructor, bindings)| {
@@ -179,7 +180,7 @@ mod tests {
     use crate::ito::Cursor;
     use crate::ito::lexer::{Lexer, Symbol};
     use crate::ito::parser::rule::{sequence, symbol};
-    use crate::syntax::{Identifier, Module, ModuleItem, TypeBody};
+    use crate::syntax::{Attributed, Identifier, Module, ModuleItem, TypeBody};
 
     #[test]
     fn empty_body_leaves_the_closing_brace_unread() {
@@ -230,14 +231,17 @@ mod tests {
             parsed,
             (
                 Module {
-                    items: vec![ModuleItem::Type {
-                        name: Identifier::new("Canvas")
-                            .unwrap()
-                            .with_cursor(Cursor::default().advanced("type ".chars())),
-                        parameters: None,
-                        body: TypeBody::Declaration {
-                            constructor: None,
-                            members: vec![],
+                    items: vec![Attributed {
+                        attributes: vec![],
+                        item: ModuleItem::Type {
+                            name: Identifier::new("Canvas")
+                                .unwrap()
+                                .with_cursor(Cursor::default().advanced("type ".chars())),
+                            parameters: None,
+                            body: TypeBody::Declaration {
+                                constructor: None,
+                                members: vec![],
+                            },
                         },
                     }],
                 },
