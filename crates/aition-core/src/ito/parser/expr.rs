@@ -11,8 +11,7 @@ use crate::ito::lexer::Symbol::*;
 use crate::syntax::{BindingDefinition, Body, Expr, Identifier, Lambda, Parameter, Type};
 
 enum Operation {
-    Member(Identifier),
-    TypeApplication(Vec<Type>),
+    Member(Identifier, Option<Vec<Type>>),
     Call(Vec<Expr>),
 }
 
@@ -20,23 +19,18 @@ pub(super) fn expr() -> Rule<Expr> {
     recursive(|expr| {
         sequence![
             term(expr.clone()),
-            repeated(choice([
-                member(),
-                type_arguments(ty()).map(Operation::TypeApplication),
-                call(expr),
-            ])),
+            repeated(choice([member(), call(expr)])),
             optional(sequence![symbol(Colon), ty()]),
         ]
         .map(|(term, operations, annotation)| {
             let expr = operations.into_iter().fold(term, |base, op| match op {
-                Operation::Member(name) => Expr::Member {
-                    base: Box::new(base),
-                    name,
-                },
-                Operation::TypeApplication(arguments) => Expr::TypeApplication {
-                    base: Box::new(base),
+                Operation::Member(name, arguments) => with_type_arguments(
+                    Expr::Member {
+                        base: Box::new(base),
+                        name,
+                    },
                     arguments,
-                },
+                ),
                 Operation::Call(arguments) => Expr::Call {
                     callee: Box::new(base),
                     arguments,
@@ -55,7 +49,7 @@ pub(super) fn expr() -> Rule<Expr> {
 
 fn term(expr: Rule<Expr>) -> Rule<Expr> {
     choice([
-        identifier().map(Expr::Name),
+        name(),
         literal(),
         body(expr.clone()).map(Expr::Body),
         lambda(expr.clone()).map(Expr::Lambda),
@@ -63,6 +57,21 @@ fn term(expr: Rule<Expr>) -> Rule<Expr> {
         tag(expr.clone()),
         type_match(expr),
     ])
+}
+
+fn name() -> Rule<Expr> {
+    sequence![identifier(), optional(type_arguments(ty()))]
+        .map(|(name, arguments)| with_type_arguments(Expr::Name(name), arguments))
+}
+
+fn with_type_arguments(base: Expr, arguments: Option<Vec<Type>>) -> Expr {
+    match arguments {
+        Some(arguments) => Expr::TypeApplication {
+            base: Box::new(base),
+            arguments,
+        },
+        None => base,
+    }
 }
 
 fn literal() -> Rule<Expr> {
@@ -100,7 +109,8 @@ fn type_match(expr: Rule<Expr>) -> Rule<Expr> {
 }
 
 fn member() -> Rule<Operation> {
-    sequence![symbol(Dot), identifier()].map(|(_, name)| Operation::Member(name))
+    sequence![symbol(Dot), identifier(), optional(type_arguments(ty()))]
+        .map(|(_, name, arguments)| Operation::Member(name, arguments))
 }
 
 fn call(expr: Rule<Expr>) -> Rule<Operation> {

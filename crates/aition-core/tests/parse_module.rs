@@ -852,7 +852,7 @@ fn a_binding_chains_calls_and_members_in_source_order() {
 #[test]
 fn type_applications_compose_with_members_and_calls() {
     let source = Source(
-        "x = pkg.make<Panel>()(p).view\ny = measure<A | B, Point>(p)\nz = ops.sizeOf<Panel>",
+        "x = pkg.make<Panel>()(p).view\ny = measure<A | B, Point>(p)\nz = ops.make<Panel>(p).sizeOf<Width>",
     );
     source.assert_items(vec![
         ModuleItem::Binding {
@@ -890,11 +890,36 @@ fn type_applications_compose_with_members_and_calls() {
             name: source.id(59, "z"),
             parameters: None,
             body: BindingBody::Definition(Expr::TypeApplication {
-                base: Box::new(member(source.name(63, "ops"), source.id(67, "sizeOf"))),
-                arguments: vec![source.ty(74, "Panel")],
+                base: Box::new(member(
+                    call(
+                        Expr::TypeApplication {
+                            base: Box::new(member(source.name(63, "ops"), source.id(67, "make"))),
+                            arguments: vec![source.ty(72, "Panel")],
+                        },
+                        vec![source.name(79, "p")],
+                    ),
+                    source.id(82, "sizeOf"),
+                )),
+                arguments: vec![source.ty(89, "Width")],
             }),
         },
     ]);
+}
+
+#[test]
+fn type_arguments_can_only_follow_a_name_or_member_once() {
+    for text in [
+        "x = make<Panel><Color>",
+        "x = pkg.make<Panel><Color>",
+        "x = make(p)<Color>",
+        "x = (make)<Color>",
+    ] {
+        assert!(
+            matches!(parse_from_str(text), Err(ParseError::Unexpected { cursor, .. })
+                if cursor.offset == text.rfind('<').unwrap()),
+            "{text}"
+        );
+    }
 }
 
 #[test]
