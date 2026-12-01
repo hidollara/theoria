@@ -1,4 +1,4 @@
-//! Data structures representing Aition source syntax.
+//! Data structures representing Oria source syntax.
 
 mod attribute;
 mod expr;
