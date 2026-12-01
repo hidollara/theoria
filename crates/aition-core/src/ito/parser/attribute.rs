@@ -1,7 +1,6 @@
 use super::identifier::identifier;
 use super::rule::{Rule, adjacent, choice, optional, repeated, sequence, symbol};
-use super::string::string;
-use super::util::delimited;
+use super::util::{delimited, string};
 use crate::ito::lexer::Symbol;
 use crate::syntax::{Attribute, AttributeArg, Attributed};
 

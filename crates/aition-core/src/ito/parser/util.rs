@@ -1,4 +1,6 @@
-use super::rule::{Rule, repeated, sequence};
+use super::error::ParseError;
+use super::rule::{Rule, quoted_text, repeated, sequence};
+use crate::ito::Cursor;
 
 pub(super) fn delimited<A: 'static, T: 'static, B: 'static>(
     open: Rule<A>,
@@ -12,6 +14,35 @@ pub(super) fn delimited<A: 'static, T: 'static, B: 'static>(
 pub(super) fn separated<T: 'static, S: 'static>(item: Rule<T>, separator: Rule<S>) -> Rule<Vec<T>> {
     let rest = repeated(sequence![separator, item.clone()].map(|(_, value)| value));
     sequence![item, rest].map(|(first, rest)| std::iter::once(first).chain(rest).collect())
+}
+
+pub(super) fn string() -> Rule<Box<str>> {
+    quoted_text().try_map(|(text, cursor)| decode_string(&text, cursor))
+}
+
+fn decode_string(text: &str, start: Cursor) -> Result<Box<str>, ParseError> {
+    let mut decoded = String::with_capacity(text.len());
+    let mut chars = text.char_indices();
+    while let Some((offset, ch)) = chars.next() {
+        decoded.push(if ch == '\\' {
+            match chars.next().map(|(_, ch)| ch) {
+                Some('"') => '"',
+                Some('\\') => '\\',
+                Some('n') => '\n',
+                Some('r') => '\r',
+                Some('t') => '\t',
+                _ => {
+                    return Err(ParseError::expected(
+                        "a valid string escape",
+                        start.advanced(text[..offset].chars()),
+                    ));
+                }
+            }
+        } else {
+            ch
+        });
+    }
+    Ok(decoded.into_boxed_str())
 }
 
 #[cfg(test)]

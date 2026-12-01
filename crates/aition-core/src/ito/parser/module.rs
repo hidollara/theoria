@@ -5,7 +5,20 @@ use super::rule::{Rule, choice, keyword, list, optional, recursive, repeated, se
 use super::types::{contract_ref, ty, type_arguments, type_parameters};
 use super::util::delimited;
 use crate::ito::lexer::Symbol;
-use crate::syntax::{BindingBody, Module, ModuleItem, TypeBody, TypeMember};
+use crate::syntax::{
+    Attributed, BindingBody, BindingDefinition, Module, ModuleItem, Parameter, Type, TypeMember,
+};
+
+enum TypeBody {
+    Declaration {
+        constructor: Option<Vec<Attributed<Type>>>,
+        members: Vec<Attributed<TypeMember>>,
+    },
+    Definition {
+        constructor: Vec<Attributed<Parameter>>,
+        bindings: Vec<Attributed<BindingDefinition>>,
+    },
+}
 
 pub(super) fn body() -> Rule<Module> {
     recursive(|body| {
@@ -63,10 +76,25 @@ fn type_item() -> Rule<ModuleItem> {
         optional(type_parameters()),
         choice([type_declaration(), type_definition()]),
     ]
-    .map(|(_, name, parameters, body)| ModuleItem::Type {
-        name,
-        parameters,
-        body,
+    .map(|(_, name, parameters, body)| match body {
+        TypeBody::Declaration {
+            constructor,
+            members,
+        } => ModuleItem::TypeDeclaration {
+            name,
+            parameters,
+            constructor,
+            members,
+        },
+        TypeBody::Definition {
+            constructor,
+            bindings,
+        } => ModuleItem::TypeDefinition {
+            name,
+            parameters,
+            constructor,
+            bindings,
+        },
     })
 }
 
@@ -187,7 +215,7 @@ mod tests {
     use crate::ito::Cursor;
     use crate::ito::lexer::{Lexer, Symbol};
     use crate::ito::parser::rule::{sequence, symbol};
-    use crate::syntax::{Attributed, Identifier, Module, ModuleItem, TypeBody};
+    use crate::syntax::{Attributed, Identifier, Module, ModuleItem};
 
     #[test]
     fn empty_body_leaves_the_closing_brace_unread() {
@@ -240,15 +268,13 @@ mod tests {
                 Module {
                     items: vec![Attributed {
                         attributes: vec![],
-                        item: ModuleItem::Type {
+                        item: ModuleItem::TypeDeclaration {
                             name: Identifier::new("Canvas")
                                 .unwrap()
                                 .with_cursor(Cursor::default().advanced("type ".chars())),
                             parameters: None,
-                            body: TypeBody::Declaration {
-                                constructor: None,
-                                members: vec![],
-                            },
+                            constructor: None,
+                            members: vec![],
                         },
                     }],
                 },

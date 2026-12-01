@@ -6,8 +6,6 @@ use std::{
     str::{self, Chars},
 };
 
-pub use crate::ito::Cursor;
-
 /// Reads UTF-8 characters and captures runs of matching text.
 pub(super) trait Input<'source> {
     /// Inspect the next character without consuming it or accumulating text.

@@ -28,11 +28,18 @@ pub enum ModuleItem {
         parameters: Option<Vec<TypeParameter>>,
         body: BindingBody,
     },
-    /// A type declaration or definition.
-    Type {
+    TypeDeclaration {
         name: Identifier,
         parameters: Option<Vec<TypeParameter>>,
-        body: TypeBody,
+        /// An explicit `[]` declares a zero-argument constructor.
+        constructor: Option<Vec<Attributed<Type>>>,
+        members: Vec<Attributed<TypeMember>>,
+    },
+    TypeDefinition {
+        name: Identifier,
+        parameters: Option<Vec<TypeParameter>>,
+        constructor: Vec<Attributed<Parameter>>,
+        bindings: Vec<Attributed<BindingDefinition>>,
     },
     /// A contract such as `contract eq<Rhs>: [Rhs] Bool`.
     Contract {
@@ -47,19 +54,6 @@ pub enum ModuleItem {
         contract: ContractRef,
         /// An omitted body declares an implementation provided externally.
         body: Option<Expr>,
-    },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TypeBody {
-    Declaration {
-        /// An explicit `[]` declares a zero-argument constructor.
-        constructor: Option<Vec<Attributed<Type>>>,
-        members: Vec<Attributed<TypeMember>>,
-    },
-    Definition {
-        constructor: Vec<Attributed<Parameter>>,
-        bindings: Vec<Attributed<BindingDefinition>>,
     },
 }
 

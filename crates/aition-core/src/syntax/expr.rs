@@ -5,14 +5,10 @@ use super::types::{Type, TypeParameter};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
     Literal(Box<str>),
-    Name(Identifier),
+    Name(NameReference),
     Member {
         base: Box<Expr>,
-        name: Identifier,
-    },
-    TypeApplication {
-        base: Box<Expr>,
-        arguments: Vec<Type>,
+        name: NameReference,
     },
     Call {
         callee: Box<Expr>,
@@ -30,6 +26,12 @@ pub enum Expr {
         arguments: Vec<Expr>,
         branches: Vec<Lambda>,
     },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NameReference {
+    pub name: Identifier,
+    pub type_arguments: Option<Vec<Type>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
