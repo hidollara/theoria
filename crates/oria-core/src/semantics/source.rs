@@ -1,4 +1,4 @@
-use super::ResolveError;
+use super::{CheckError, ResolveError};
 use crate::{Cursor, ParseError, parse, syntax};
 use std::{
     collections::HashMap,
@@ -23,6 +23,10 @@ pub enum LibraryError {
         path: PathBuf,
         cause: ResolveError,
     },
+    Check {
+        path: PathBuf,
+        cause: Box<CheckError>,
+    },
     Import {
         path: PathBuf,
         cursor: Option<Cursor>,
@@ -36,6 +40,7 @@ impl fmt::Display for LibraryError {
             Self::Io { path, cause } => write!(f, "{}: {cause}", path.display()),
             Self::Parse { path, cause } => write!(f, "{}: {cause}", path.display()),
             Self::Resolve { path, cause } => write!(f, "{}: {cause}", path.display()),
+            Self::Check { path, cause } => write!(f, "{}: {cause}", path.display()),
             Self::Import { path, message, .. } => write!(f, "{}: {message}", path.display()),
         }
     }
@@ -47,6 +52,7 @@ impl Error for LibraryError {
             Self::Io { cause, .. } => Some(cause),
             Self::Parse { cause, .. } => Some(cause),
             Self::Resolve { cause, .. } => Some(cause),
+            Self::Check { cause, .. } => Some(cause.as_ref()),
             Self::Import { .. } => None,
         }
     }
@@ -188,7 +194,10 @@ fn read(path: PathBuf) -> Result<Source, LibraryError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::semantics::{BindingType, Type, TypeTarget, resolve_library_binding_types};
+    use crate::semantics::{
+        BindingType, CheckedBindingBody, ExprKind, Type, TypeTarget, check_library,
+        resolve_library_binding_types,
+    };
     use std::{
         env, fs,
         sync::atomic::{AtomicUsize, Ordering},
@@ -285,6 +294,73 @@ mod tests {
                 cursor: Some(Cursor::default().advanced(prefix.chars())),
             }
         );
+    }
+
+    #[test]
+    fn an_imported_value_keeps_the_type_inferred_in_its_definition() {
+        let files = Files::new();
+        files.write(
+            "main.ito",
+            r#"
+            @import("./controls.ito") module controls
+            type Width: {}
+            value = controls.width
+            copied = controls.identity<controls.Width>(value)
+            "#,
+        );
+        files.write(
+            "controls.ito",
+            "@export type Width: {}\nraw: Width\n@export width = raw: Width\n@export identity<T>: [T] T",
+        );
+        let lib = check_library(&files.0, Path::new("main.ito")).unwrap();
+        let main = &lib.files[0].module;
+        let controls = &lib.files[1].module;
+        let imported = controls.bindings[1];
+        let value = lib.binding(main.bindings[0]).unwrap();
+        let CheckedBindingBody::Definition(value) = &value.body else {
+            panic!("expected a checked definition");
+        };
+        assert_eq!(value.kind, ExprKind::Reference(imported));
+        assert_eq!(&value.ty, lib.binding(imported).unwrap().ty());
+        assert_eq!(&value.ty, lib.binding(main.bindings[1]).unwrap().ty());
+        let Type::Named {
+            target: TypeTarget::Declaration(id),
+            ..
+        } = value.ty
+        else {
+            panic!("expected a named type");
+        };
+        assert_eq!(id, crate::semantics::TypeId(1));
+    }
+
+    #[test]
+    fn an_imported_value_must_be_exported() {
+        let files = Files::new();
+        let text = "@import(\"./controls.ito\") module controls\nvalue = controls.";
+        files.write("main.ito", &format!("{text}width"));
+        files.write("controls.ito", "type Width: {}\nwidth: Width");
+        let error = check_library(&files.0, Path::new("main.ito")).unwrap_err();
+        assert!(matches!(error, LibraryError::Resolve {
+            path,
+            cause: ResolveError::PrivateName { name, cursor: Some(cursor) },
+        } if path.ends_with("main.ito") && name.as_ref() == "width" && cursor.offset == text.len()));
+    }
+
+    #[test]
+    fn a_caller_does_not_provide_the_type_of_an_imported_definition() {
+        let files = Files::new();
+        files.write(
+            "main.ito",
+            "@import(\"./controls.ito\") module controls\nvalue = controls.width: *controls.Width",
+        );
+        let text = "@export type Width: {}\n@export ";
+        files.write("controls.ito", &format!("{text}width = *()"));
+        let error = check_library(&files.0, Path::new("main.ito")).unwrap_err();
+        assert!(matches!(error, LibraryError::Check {
+            path,
+            cause,
+        } if path.ends_with("controls.ito")
+            && matches!(*cause, CheckError::CannotInferArrayElement { cursor: Some(cursor) } if cursor.offset == text.len())));
     }
 
     #[test]

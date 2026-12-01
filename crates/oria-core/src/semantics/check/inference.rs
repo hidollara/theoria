@@ -32,7 +32,7 @@ impl ParameterRequirements {
     }
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_> {
     pub(super) fn check_lambda_body(
         &mut self,
         lambda: &syntax::Lambda,

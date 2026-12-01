@@ -13,8 +13,8 @@ use std::{
 };
 
 pub use self::check::{
-    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, ExprKind, TypedExpr,
-    check_bindings,
+    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, CheckedFile, CheckedLibrary,
+    CheckedModule, ExprKind, TypedExpr, check_bindings, check_library,
 };
 pub use self::source::LibraryError;
 pub use self::values::{
@@ -170,24 +170,14 @@ impl Error for ResolveError {}
 /// Resolve type names in binding declarations in a file and its inline modules.
 /// Each path starts in the module containing the binding.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
-    let (types, _) = resolve_binding_types_and_scope(module)?;
-    Ok(types)
-}
-
-fn resolve_binding_types_and_scope(
-    module: &syntax::Module,
-) -> Result<(BindingTypes, ModuleScope<'_>), ResolveError> {
     let mut declarations = Vec::new();
     let scope = ModuleScope::collect(module, &HashMap::new(), &mut declarations)?;
     let (bindings, modules) = resolve_module(module, &scope, &declarations, &[])?;
-    Ok((
-        BindingTypes {
-            declarations,
-            bindings,
-            modules,
-        },
-        scope,
-    ))
+    Ok(BindingTypes {
+        declarations,
+        bindings,
+        modules,
+    })
 }
 
 /// Resolve binding types in an entry file and all of its imports within `root`.
@@ -231,6 +221,7 @@ pub fn resolve_library_binding_types(
 #[derive(Default)]
 struct ModuleScope<'a> {
     types: HashMap<&'a str, Visibility<TypeId>>,
+    values: HashMap<&'a str, Visibility<ValueId>>,
     modules: HashMap<&'a str, Visibility<ModuleTarget<'a>>>,
 }
 
@@ -261,6 +252,66 @@ impl<T> Visibility<T> {
 }
 
 impl<'a> ModuleScope<'a> {
+    fn register_values(
+        &mut self,
+        module: &'a syntax::Module,
+        next_id: &mut usize,
+    ) -> Result<(), ResolveError> {
+        for item in &module.items {
+            match &item.item {
+                syntax::ModuleItem::Binding { name, .. } => {
+                    let entry = self.values.entry(name.as_str());
+                    let std::collections::hash_map::Entry::Vacant(entry) = entry else {
+                        return Err(ResolveError::DuplicateValue {
+                            name: name.as_str().into(),
+                            cursor: name.cursor,
+                        });
+                    };
+                    entry.insert(Visibility {
+                        target: ValueId(*next_id),
+                        exported: is_exported(item),
+                    });
+                    *next_id += 1;
+                }
+                syntax::ModuleItem::Module { name, body } => {
+                    let ModuleTarget::Inline(child) = &mut self
+                        .modules
+                        .get_mut(name.as_str())
+                        .expect("the inline module was collected")
+                        .target
+                    else {
+                        unreachable!("the inline module has an inline scope");
+                    };
+                    child.register_values(body, next_id)?;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn module_at<'s>(
+        &'s self,
+        name: &syntax::Identifier,
+        files: &'s [ModuleScope<'a>],
+        other_file: &mut bool,
+    ) -> Result<&'s ModuleScope<'a>, ResolveError> {
+        let module =
+            self.modules
+                .get(name.as_str())
+                .ok_or_else(|| ResolveError::UnknownModule {
+                    name: name.as_str().into(),
+                    cursor: name.cursor,
+                })?;
+        match module.visible_from(name, *other_file)? {
+            ModuleTarget::Inline(scope) => Ok(scope),
+            ModuleTarget::File(id) => {
+                *other_file = true;
+                Ok(&files[*id])
+            }
+        }
+    }
+
     fn collect(
         module: &'a syntax::Module,
         imports: &HashMap<usize, usize>,
@@ -268,10 +319,7 @@ impl<'a> ModuleScope<'a> {
     ) -> Result<Self, ResolveError> {
         let mut scope = Self::default();
         for item in &module.items {
-            let exported = item
-                .attributes
-                .iter()
-                .any(|attr| attr.name.as_str() == "export" && attr.argument.is_none());
+            let exported = is_exported(item);
             match &item.item {
                 syntax::ModuleItem::TypeDeclaration {
                     name, parameters, ..
@@ -337,6 +385,12 @@ impl<'a> ModuleScope<'a> {
     }
 }
 
+fn is_exported(item: &syntax::Attributed<syntax::ModuleItem>) -> bool {
+    item.attributes
+        .iter()
+        .any(|attr| attr.name.as_str() == "export" && attr.argument.is_none())
+}
+
 fn resolve_module(
     module: &syntax::Module,
     scope: &ModuleScope<'_>,
@@ -396,19 +450,7 @@ fn resolve_type(
             let mut target_scope = scope;
             let mut other_file = false;
             for part in path {
-                let module = target_scope.modules.get(part.as_str()).ok_or_else(|| {
-                    ResolveError::UnknownModule {
-                        name: part.as_str().into(),
-                        cursor: part.cursor,
-                    }
-                })?;
-                target_scope = match module.visible_from(part, other_file)? {
-                    ModuleTarget::Inline(scope) => scope,
-                    ModuleTarget::File(id) => {
-                        other_file = true;
-                        &file_scopes[*id]
-                    }
-                };
+                target_scope = target_scope.module_at(part, file_scopes, &mut other_file)?;
             }
             let parameters = if path.is_empty() { parameters } else { &[] };
             let (target, expected) = if let Some(index) = parameters

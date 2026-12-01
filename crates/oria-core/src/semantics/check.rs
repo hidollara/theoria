@@ -3,16 +3,50 @@ mod inference;
 
 use self::inference::ParameterRequirements;
 use super::{
-    BindingTypes, ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
-    resolve_binding_types_and_scope, resolve_type, values::resolve_values_with,
+    LibraryError, ModuleScope, ModuleTarget, ResolveError, Type, TypeDeclaration, TypeId,
+    TypeTarget, ValueId, resolve_type, source, values::resolve_definition,
 };
 use crate::{Cursor, syntax};
-use std::{collections::HashMap, error::Error, fmt, ptr};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+    ptr,
+};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckedBindings {
     declarations: Vec<TypeDeclaration>,
     pub bindings: Vec<CheckedBinding>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedLibrary {
+    pub files: Vec<CheckedFile>,
+    bindings: CheckedBindings,
+}
+
+impl CheckedLibrary {
+    pub fn binding(&self, id: ValueId) -> Option<&CheckedBinding> {
+        self.bindings.binding(id)
+    }
+
+    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
+        self.bindings.type_declaration(id)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedFile {
+    pub path: PathBuf,
+    pub module: CheckedModule,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedModule {
+    pub bindings: Vec<ValueId>,
+    pub modules: Vec<(Box<str>, CheckedModule)>,
 }
 
 impl CheckedBindings {
@@ -71,6 +105,10 @@ pub enum ExprKind {
 #[derive(Debug, PartialEq, Eq)]
 pub enum CheckError {
     Resolve(ResolveError),
+    InFile {
+        path: PathBuf,
+        cause: Box<CheckError>,
+    },
     CannotInferCycle {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -119,6 +157,9 @@ pub enum CheckError {
 
 impl CheckError {
     fn needs_expected_type(&self) -> bool {
+        if let Self::InFile { cause, .. } = self {
+            return cause.needs_expected_type();
+        }
         matches!(
             self,
             Self::CannotInferArrayElement { .. }
@@ -132,6 +173,7 @@ impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Resolve(cause) => cause.fmt(f),
+            Self::InFile { path, cause } => write!(f, "{}: {cause}", path.display()),
             Self::CannotInferCycle { name, .. } => {
                 write!(f, "cannot infer the type of {name:?} through a cycle")
             }
@@ -186,6 +228,7 @@ impl Error for CheckError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Resolve(cause) => Some(cause),
+            Self::InFile { cause, .. } => Some(cause),
             _ => None,
         }
     }
@@ -193,43 +236,87 @@ impl Error for CheckError {
 
 /// Check binding definitions in one module.
 pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckError> {
-    let (mut types, scope) =
-        resolve_binding_types_and_scope(module).map_err(CheckError::Resolve)?;
-    let mut value_ids = HashMap::new();
-    resolve_values_with(module, |name, target| {
-        value_ids.insert(ptr::from_ref(name), target);
-    })
-    .map_err(CheckError::Resolve)?;
-    let mut declared = std::mem::take(&mut types.bindings).into_iter();
-    let mut bindings = Vec::new();
-    for item in &module.items {
-        let syntax::ModuleItem::Binding {
-            name,
-            body,
-            parameters,
-        } = &item.item
-        else {
-            continue;
-        };
-        let state = match body {
-            syntax::BindingBody::Declaration(_) => State::Declared(
-                declared
-                    .next()
-                    .expect("every declaration has a resolved type")
-                    .ty,
-            ),
-            syntax::BindingBody::Definition(expr) => State::Pending(expr),
-        };
-        bindings.push(Binding {
-            name,
-            parameters: parameters.as_deref().unwrap_or_default(),
-            state,
-        });
-    }
+    let mut declarations = Vec::new();
+    let scope = ModuleScope::collect(module, &HashMap::new(), &mut declarations)
+        .map_err(CheckError::Resolve)?;
+    let (bindings, _) = check_modules(&[module], &mut [scope], declarations, &[])?;
+    Ok(bindings)
+}
 
+/// Check bindings in the entry file and each file it imports within the library root.
+pub fn check_library(root: &Path, entry: &Path) -> Result<CheckedLibrary, LibraryError> {
+    let sources = source::load(root, entry)?;
+    let mut declarations = Vec::new();
+    let mut scopes = Vec::new();
+    for source in &sources {
+        scopes.push(
+            ModuleScope::collect(&source.module, &source.imports, &mut declarations).map_err(
+                |cause| LibraryError::Resolve {
+                    path: source.path.clone(),
+                    cause,
+                },
+            )?,
+        );
+    }
+    let modules: Vec<_> = sources.iter().map(|source| &source.module).collect();
+    let paths: Vec<_> = sources.iter().map(|source| source.path.as_path()).collect();
+    let (bindings, checked_modules) = check_modules(&modules, &mut scopes, declarations, &paths)
+        .map_err(|error| {
+            let CheckError::InFile { path, cause } = error else {
+                unreachable!("library errors have a source file");
+            };
+            match *cause {
+                CheckError::Resolve(cause) => LibraryError::Resolve { path, cause },
+                _ => LibraryError::Check { path, cause },
+            }
+        })?;
+    let files = sources
+        .into_iter()
+        .zip(checked_modules)
+        .map(|(source, module)| CheckedFile {
+            path: source.path,
+            module,
+        })
+        .collect();
+    Ok(CheckedLibrary { files, bindings })
+}
+
+fn check_modules<'a>(
+    modules: &[&'a syntax::Module],
+    scopes: &mut [ModuleScope<'a>],
+    declarations: Vec<TypeDeclaration>,
+    paths: &[&Path],
+) -> Result<(CheckedBindings, Vec<CheckedModule>), CheckError> {
+    let mut next_id = 0;
+    for (file, (module, scope)) in modules.iter().zip(scopes.iter_mut()).enumerate() {
+        scope
+            .register_values(module, &mut next_id)
+            .map_err(|cause| in_file(CheckError::Resolve(cause), paths.get(file).copied()))?;
+    }
+    let mut bindings = Vec::new();
+    let mut checked_modules = Vec::new();
+    for (file, (module, scope)) in modules.iter().zip(scopes.iter()).enumerate() {
+        checked_modules.push(
+            collect_bindings(module, scope, scopes, &declarations, file, &mut bindings)
+                .map_err(|cause| in_file(CheckError::Resolve(cause), paths.get(file).copied()))?,
+        );
+    }
+    let mut value_ids = HashMap::new();
+    for binding in &bindings {
+        if let State::Pending(expr) = binding.state {
+            resolve_definition(expr, binding.scope, scopes, &mut next_id, |name, target| {
+                value_ids.insert(ptr::from_ref(name), target);
+            })
+            .map_err(|cause| {
+                in_file(CheckError::Resolve(cause), paths.get(binding.file).copied())
+            })?;
+        }
+    }
     let mut checker = Checker {
-        types: &types,
-        scope: &scope,
+        declarations: &declarations,
+        scope: &scopes[0],
+        file_scopes: scopes,
+        paths,
         bindings,
         value_ids,
         local_types: HashMap::new(),
@@ -238,7 +325,10 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
     for index in 0..checker.bindings.len() {
         let binding = &checker.bindings[index];
         if matches!(binding.state, State::Pending(_)) {
-            checker.infer_binding(index, binding.name.cursor)?;
+            let path = paths.get(binding.file).copied();
+            checker
+                .infer_binding(index, binding.name.cursor)
+                .map_err(|error| in_file(error, path))?;
         }
     }
     let bindings = checker
@@ -253,15 +343,84 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
             },
         })
         .collect();
-    Ok(CheckedBindings {
-        declarations: types.declarations,
-        bindings,
-    })
+    Ok((
+        CheckedBindings {
+            declarations,
+            bindings,
+        },
+        checked_modules,
+    ))
 }
 
-struct Binding<'a> {
+fn collect_bindings<'a, 's>(
+    module: &'a syntax::Module,
+    scope: &'s ModuleScope<'a>,
+    files: &'s [ModuleScope<'a>],
+    declarations: &[TypeDeclaration],
+    file: usize,
+    bindings: &mut Vec<Binding<'a, 's>>,
+) -> Result<CheckedModule, ResolveError> {
+    let mut checked = CheckedModule {
+        bindings: vec![],
+        modules: vec![],
+    };
+    for item in &module.items {
+        match &item.item {
+            syntax::ModuleItem::Binding {
+                name,
+                body,
+                parameters,
+            } => {
+                let parameters = parameters.as_deref().unwrap_or_default();
+                let id = scope.values[name.as_str()].target;
+                debug_assert_eq!(id.0, bindings.len());
+                let state = match body {
+                    syntax::BindingBody::Declaration(ty) => {
+                        State::Declared(resolve_type(ty, parameters, scope, declarations, files)?)
+                    }
+                    syntax::BindingBody::Definition(expr) => State::Pending(expr),
+                };
+                bindings.push(Binding {
+                    name,
+                    parameters,
+                    scope,
+                    file,
+                    state,
+                });
+                checked.bindings.push(id);
+            }
+            syntax::ModuleItem::Module { name, body } => {
+                let ModuleTarget::Inline(child) = &scope.modules[name.as_str()].target else {
+                    unreachable!("an inline module has an inline scope");
+                };
+                checked.modules.push((
+                    name.as_str().into(),
+                    collect_bindings(body, child, files, declarations, file, bindings)?,
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(checked)
+}
+
+fn in_file(error: CheckError, path: Option<&Path>) -> CheckError {
+    if let Some(path) = path
+        && !matches!(error, CheckError::InFile { .. })
+    {
+        return CheckError::InFile {
+            path: path.into(),
+            cause: Box::new(error),
+        };
+    }
+    error
+}
+
+struct Binding<'a, 's> {
     name: &'a syntax::Identifier,
     parameters: &'a [syntax::TypeParameter],
+    scope: &'s ModuleScope<'a>,
+    file: usize,
     state: State<'a>,
 }
 
@@ -272,16 +431,18 @@ enum State<'a> {
     Checked(TypedExpr),
 }
 
-struct Checker<'a> {
-    types: &'a BindingTypes,
-    scope: &'a ModuleScope<'a>,
-    bindings: Vec<Binding<'a>>,
+struct Checker<'a, 's> {
+    declarations: &'s [TypeDeclaration],
+    scope: &'s ModuleScope<'a>,
+    file_scopes: &'s [ModuleScope<'a>],
+    paths: &'s [&'s Path],
+    bindings: Vec<Binding<'a, 's>>,
     value_ids: HashMap<*const syntax::Identifier, ValueId>,
     local_types: HashMap<ValueId, Type>,
     lambda_requirements: HashMap<ValueId, ParameterRequirements>,
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_> {
     fn infer_binding(&mut self, index: usize, cursor: Option<Cursor>) -> Result<Type, CheckError> {
         let binding = &mut self.bindings[index];
         if !binding.parameters.is_empty() {
@@ -299,8 +460,13 @@ impl Checker<'_> {
             }),
             State::Pending(expr) => {
                 let expr = *expr;
+                let previous_scope = std::mem::replace(&mut self.scope, binding.scope);
+                let path = self.paths.get(binding.file).copied();
+                let definition_cursor = binding.name.cursor;
                 binding.state = State::Inferring;
-                match self.infer_expr(expr, None, cursor) {
+                let result = self.infer_expr(expr, None, definition_cursor);
+                self.scope = previous_scope;
+                match result {
                     Ok(checked) => {
                         let ty = checked.ty.clone();
                         self.bindings[index].state = State::Checked(checked);
@@ -308,7 +474,7 @@ impl Checker<'_> {
                     }
                     Err(error) => {
                         self.bindings[index].state = State::Pending(expr);
-                        Err(error)
+                        Err(in_file(error, path))
                     }
                 }
             }
@@ -323,14 +489,19 @@ impl Checker<'_> {
     ) -> Result<TypedExpr, CheckError> {
         let cursor = expression_cursor(expr).or(fallback);
         let actual = match expr {
-            syntax::Expr::Name(name) => {
+            syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } => {
+                let Some(&id) = self.value_ids.get(&ptr::from_ref(&name.name)) else {
+                    return Err(CheckError::Unsupported {
+                        construct: "members of values",
+                        cursor,
+                    });
+                };
                 if name.type_arguments.is_some() {
                     return Err(CheckError::Unsupported {
                         construct: "value type arguments",
                         cursor,
                     });
                 }
-                let id = self.value_ids[&ptr::from_ref(&name.name)];
                 let ty = match self.local_types.get(&id) {
                     Some(ty) => ty.clone(),
                     None => {
@@ -350,7 +521,7 @@ impl Checker<'_> {
                 return self.infer_expr(&body.result, expected, cursor);
             }
             syntax::Expr::Ascribed { expr, ty } => {
-                let ty = resolve_type(ty, &[], self.scope, &self.types.declarations, &[])
+                let ty = resolve_type(ty, &[], self.scope, self.declarations, self.file_scopes)
                     .map_err(CheckError::Resolve)?;
                 let expr = self.infer_expr(expr, Some(&ty), cursor)?;
                 TypedExpr {
@@ -361,18 +532,17 @@ impl Checker<'_> {
             syntax::Expr::Array(items) => self.infer_array(items, expected, cursor)?,
             syntax::Expr::Lambda(lambda) => self.infer_lambda(lambda, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
-                if let syntax::Expr::Name(name) = callee.as_ref() {
-                    let id = self.value_ids[&ptr::from_ref(&name.name)];
-                    if self
+                if let syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } =
+                    callee.as_ref()
+                    && let Some(&id) = self.value_ids.get(&ptr::from_ref(&name.name))
+                    && self
                         .bindings
                         .get(id.0)
                         .is_some_and(|binding| !binding.parameters.is_empty())
-                    {
-                        let actual =
-                            self.infer_generic_call(id, name, arguments, expected, cursor)?;
-                        self.check_expected(&actual.ty, expected, cursor)?;
-                        return Ok(actual);
-                    }
+                {
+                    let actual = self.infer_generic_call(id, name, arguments, expected, cursor)?;
+                    self.check_expected(&actual.ty, expected, cursor)?;
+                    return Ok(actual);
                 }
                 let callee = self.infer_expr(callee, None, cursor)?;
                 let Type::Function { parameters, result } = &callee.ty else {
@@ -483,8 +653,14 @@ impl Checker<'_> {
             let expected = expected_parameters.get(index);
             let cursor = parameter.name.cursor.or(cursor);
             let ty = if let Some(annotation) = &parameter.ty {
-                let ty = resolve_type(annotation, &[], self.scope, &self.types.declarations, &[])
-                    .map_err(CheckError::Resolve)?;
+                let ty = resolve_type(
+                    annotation,
+                    &[],
+                    self.scope,
+                    self.declarations,
+                    self.file_scopes,
+                )
+                .map_err(CheckError::Resolve)?;
                 if let Some(expected) = expected
                     && !same_type(&ty, expected)
                 {
@@ -583,11 +759,7 @@ impl Checker<'_> {
         match ty {
             Type::Named { target, arguments } => {
                 let name = match target {
-                    TypeTarget::Declaration(id) => self
-                        .types
-                        .type_name(*id)
-                        .expect("a resolved type has a declaration")
-                        .into(),
+                    TypeTarget::Declaration(id) => self.declarations[id.0].name.to_string(),
                     TypeTarget::Parameter(index) => format!("type parameter {}", index + 1),
                 };
                 if arguments.is_empty() {
@@ -607,7 +779,7 @@ impl Checker<'_> {
 
 fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
     match expr {
-        syntax::Expr::Name(name) => name.name.cursor,
+        syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } => name.name.cursor,
         syntax::Expr::Call { callee, .. } => expression_cursor(callee),
         syntax::Expr::Body(body) => expression_cursor(&body.result),
         syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
