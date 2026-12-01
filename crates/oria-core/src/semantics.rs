@@ -12,7 +12,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub use self::check::{CheckError, check_bindings};
+pub use self::check::{
+    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, ExprKind, TypedExpr,
+    check_bindings,
+};
 pub use self::source::LibraryError;
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,

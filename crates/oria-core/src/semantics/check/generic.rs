@@ -1,4 +1,4 @@
-use super::{CheckError, Checker, State, expression_cursor, same_type};
+use super::{CheckError, Checker, ExprKind, State, TypedExpr, expression_cursor, same_type};
 use crate::{
     Cursor,
     semantics::{ResolveError, Type, TypeTarget, ValueId, resolve_type},
@@ -13,7 +13,7 @@ impl Checker<'_> {
         arguments: &[syntax::Expr],
         expected: Option<&Type>,
         cursor: Option<Cursor>,
-    ) -> Result<Type, CheckError> {
+    ) -> Result<TypedExpr, CheckError> {
         let binding = &self.bindings[id.0];
         let type_parameters = binding.parameters;
         if type_parameters
@@ -25,7 +25,7 @@ impl Checker<'_> {
                 cursor,
             });
         }
-        let State::Typed(signature) = &binding.state else {
+        let State::Declared(signature) = &binding.state else {
             return Err(CheckError::Unsupported {
                 construct: "generic value definitions",
                 cursor,
@@ -45,7 +45,7 @@ impl Checker<'_> {
             });
         }
 
-        let mut actual_arguments = vec![None; arguments.len()];
+        let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
         let substitutions = if let Some(explicit) = &reference.type_arguments {
             if explicit.len() != type_parameters.len() {
                 return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
@@ -71,15 +71,15 @@ impl Checker<'_> {
                     continue;
                 }
                 match self.infer_expr(argument, None, cursor) {
-                    Ok(ty) => {
+                    Ok(expr) => {
                         self.add_candidates(
                             pattern,
-                            &ty,
+                            &expr.ty,
                             &mut candidates,
                             type_parameters,
                             expression_cursor(argument).or(cursor),
                         )?;
-                        *actual = Some(ty);
+                        *actual = Some(expr);
                     }
                     // The expression can be checked once another argument or the result fixes its type.
                     Err(
@@ -117,20 +117,41 @@ impl Checker<'_> {
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
-        for ((argument, pattern), actual) in arguments.iter().zip(&parameters).zip(actual_arguments)
+        let parameters: Vec<_> = parameters
+            .iter()
+            .map(|ty| substitute(ty, &substitutions))
+            .collect();
+        let mut checked_arguments = Vec::new();
+        for ((argument, parameter), actual) in
+            arguments.iter().zip(&parameters).zip(actual_arguments)
         {
-            let parameter = substitute(pattern, &substitutions);
-            if let Some(actual) = actual {
+            let checked = if let Some(actual) = actual {
                 self.check_expected(
-                    &actual,
-                    Some(&parameter),
+                    &actual.ty,
+                    Some(parameter),
                     expression_cursor(argument).or(cursor),
                 )?;
+                actual
             } else {
-                self.infer_expr(argument, Some(&parameter), cursor)?;
-            }
+                self.infer_expr(argument, Some(parameter), cursor)?
+            };
+            checked_arguments.push(checked);
         }
-        Ok(substitute(&result, &substitutions))
+        let result = substitute(&result, &substitutions);
+        Ok(TypedExpr {
+            ty: result.clone(),
+            kind: ExprKind::Call {
+                callee: Box::new(TypedExpr {
+                    ty: Type::Function {
+                        parameters,
+                        result: Box::new(result),
+                    },
+                    kind: ExprKind::Reference(id),
+                }),
+                type_arguments: substitutions,
+                arguments: checked_arguments,
+            },
+        })
     }
 
     fn add_candidates(
@@ -243,6 +264,7 @@ fn substitute(ty: &Type, arguments: &[Type]) -> Type {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::binding_types;
     use super::*;
     use crate::{
         parse_from_str,
@@ -269,7 +291,7 @@ mod tests {
             },
         };
         assert_eq!(
-            &check_bindings(&module).unwrap().bindings[3..],
+            &binding_types(&module)[3..],
             [width("fromResult"), width("fromInput"), width("explicit")]
         );
     }
@@ -284,7 +306,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            check_bindings(&module).unwrap().bindings[2],
+            binding_types(&module)[2],
             BindingType {
                 name: "value".into(),
                 ty: Type::Named {
@@ -305,14 +327,44 @@ mod tests {
              value = pick(width, *()): Height",
         )
         .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let named = |index| Type::Named {
+            target: TypeTarget::Declaration(TypeId(index)),
+            arguments: vec![],
+        };
+        let width = named(0);
+        let height = named(1);
+        let heights = Type::Array(Box::new(height.clone()));
         assert_eq!(
-            check_bindings(&module).unwrap().bindings[2],
-            BindingType {
+            checked.binding(ValueId(2)).unwrap(),
+            &crate::semantics::CheckedBinding {
                 name: "value".into(),
-                ty: Type::Named {
-                    target: TypeTarget::Declaration(TypeId(1)),
-                    arguments: vec![],
-                },
+                body: crate::semantics::CheckedBindingBody::Definition(TypedExpr {
+                    ty: height.clone(),
+                    kind: ExprKind::Ascribed(Box::new(TypedExpr {
+                        ty: height.clone(),
+                        kind: ExprKind::Call {
+                            callee: Box::new(TypedExpr {
+                                ty: Type::Function {
+                                    parameters: vec![width.clone(), heights.clone()],
+                                    result: Box::new(height.clone()),
+                                },
+                                kind: ExprKind::Reference(ValueId(1)),
+                            }),
+                            type_arguments: vec![width.clone(), height],
+                            arguments: vec![
+                                TypedExpr {
+                                    ty: width,
+                                    kind: ExprKind::Reference(ValueId(0))
+                                },
+                                TypedExpr {
+                                    ty: heights,
+                                    kind: ExprKind::Array(vec![])
+                                },
+                            ],
+                        },
+                    })),
+                }),
             }
         );
     }
