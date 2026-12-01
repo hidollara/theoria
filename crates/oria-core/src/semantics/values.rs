@@ -2,7 +2,7 @@ use super::ResolveError;
 use crate::{Cursor, syntax};
 use std::collections::{HashMap, hash_map::Entry};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValueId(pub(super) usize);
 
 #[derive(Debug, PartialEq, Eq)]
@@ -43,12 +43,12 @@ pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
 
 pub(super) fn resolve_values_with(
     module: &syntax::Module,
-    mut on_reference: impl FnMut(&syntax::NameReference, ValueId),
+    mut on_name: impl FnMut(&syntax::Identifier, ValueId),
 ) -> Result<Values, ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
         scopes: vec![HashMap::new()],
-        on_reference: &mut on_reference,
+        on_name: &mut on_name,
     };
     let mut definitions = Vec::new();
     for item in &module.items {
@@ -76,7 +76,7 @@ pub(super) fn resolve_values_with(
 struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
     scopes: Vec<HashMap<&'a str, ValueId>>,
-    on_reference: &'callback mut dyn FnMut(&syntax::NameReference, ValueId),
+    on_name: &'callback mut dyn FnMut(&syntax::Identifier, ValueId),
 }
 
 impl<'a> Resolver<'a, '_> {
@@ -97,6 +97,7 @@ impl<'a> Resolver<'a, '_> {
             name: name.as_str().into(),
             cursor: name.cursor,
         });
+        (self.on_name)(name, id);
         Ok(id)
     }
 
@@ -122,7 +123,7 @@ impl<'a> Resolver<'a, '_> {
                     target,
                     cursor: name.cursor,
                 });
-                (self.on_reference)(reference, target);
+                (self.on_name)(name, target);
             }
             syntax::Expr::Member { base, .. } | syntax::Expr::Ascribed { expr: base, .. } => {
                 self.resolve(base, references)?;
