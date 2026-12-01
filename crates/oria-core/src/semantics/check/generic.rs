@@ -15,16 +15,18 @@ struct Candidates {
     result: Vec<Type>,
 }
 
-impl Checker<'_, '_> {
+impl<'a> Checker<'a, '_> {
     pub(super) fn infer_generic_call(
         &mut self,
         id: ValueId,
         reference: &syntax::NameReference,
-        arguments: &[syntax::Expr],
+        arguments: &'a [syntax::Expr],
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        let binding = &self.bindings[id.0];
+        let binding = self
+            .binding(id)
+            .expect("a resolved generic binding is in scope");
         let type_parameters = binding.parameters;
         if type_parameters
             .iter()

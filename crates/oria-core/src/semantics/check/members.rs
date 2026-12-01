@@ -73,10 +73,10 @@ pub(super) fn collect_members(
         .collect()
 }
 
-impl Checker<'_, '_> {
+impl<'a> Checker<'a, '_> {
     pub(super) fn infer_member(
         &mut self,
-        base: &syntax::Expr,
+        base: &'a syntax::Expr,
         name: &syntax::NameReference,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
