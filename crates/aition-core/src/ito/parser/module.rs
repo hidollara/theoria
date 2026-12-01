@@ -10,7 +10,7 @@ use crate::syntax::{BindingBody, Module, ModuleItem, TypeBody, TypeMember};
 pub(super) fn body() -> Rule<Module> {
     recursive(|body| {
         repeated(attributed(choice([
-            module_definition(body),
+            module_item(body),
             alias(),
             type_item(),
             contract(),
@@ -21,13 +21,20 @@ pub(super) fn body() -> Rule<Module> {
     })
 }
 
-fn module_definition(body: Rule<Module>) -> Rule<ModuleItem> {
+fn module_item(body: Rule<Module>) -> Rule<ModuleItem> {
     sequence![
         keyword("module"),
         identifier(),
-        delimited(symbol(Symbol::OpenBrace), body, symbol(Symbol::CloseBrace)),
+        optional(delimited(
+            symbol(Symbol::OpenBrace),
+            body,
+            symbol(Symbol::CloseBrace),
+        )),
     ]
-    .map(|(_, name, body)| ModuleItem::Module { name, body })
+    .map(|(_, name, body)| match body {
+        Some(body) => ModuleItem::Module { name, body },
+        None => ModuleItem::ExternalModule { name },
+    })
 }
 
 fn alias() -> Rule<ModuleItem> {

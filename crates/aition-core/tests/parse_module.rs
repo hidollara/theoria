@@ -136,6 +136,32 @@ fn attributes_preserve_their_order_and_the_items_they_annotate() {
 }
 
 #[test]
+fn external_module_declaration_ends_before_the_next_item() {
+    let source = Source("@import(\"./ui.ito\") module ui\ntype Panel: {}");
+    source.assert_module(Module {
+        items: vec![
+            Attributed {
+                attributes: vec![Attribute {
+                    name: source.id(1, "import"),
+                    argument: Some(AttributeArg::String("./ui.ito".into())),
+                }],
+                item: ModuleItem::ExternalModule {
+                    name: source.id(source.0.rfind("ui").unwrap(), "ui"),
+                },
+            },
+            plain(ModuleItem::Type {
+                name: source.id(source.0.find("Panel").unwrap(), "Panel"),
+                parameters: None,
+                body: TypeBody::Declaration {
+                    constructor: None,
+                    members: vec![],
+                },
+            }),
+        ],
+    });
+}
+
+#[test]
 fn attribute_parentheses_require_one_identifier_or_string() {
     for (text, unexpected) in [
         ("@tag() f = x", ')'),

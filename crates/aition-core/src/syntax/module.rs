@@ -13,6 +13,8 @@ pub struct Module {
 pub enum ModuleItem {
     /// An inline module, such as `module controls { ... }`.
     Module { name: Identifier, body: Module },
+    /// An external module declaration, such as `@import("./ui.ito") module ui`.
+    ExternalModule { name: Identifier },
     /// An alias, such as `alias Card = panels.Panel`.
     Alias {
         name: Identifier,
