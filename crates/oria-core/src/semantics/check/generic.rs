@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     Cursor,
-    semantics::{ResolveError, Type, TypeTarget, ValueId, resolve_type},
+    semantics::{ResolveError, Type, TypeTarget, ValueId},
     syntax,
 };
 
@@ -69,10 +69,7 @@ impl<'a> Checker<'a, '_> {
             }
             explicit
                 .iter()
-                .map(|ty| {
-                    resolve_type(ty, &[], self.scope, self.declarations, self.file_scopes)
-                        .map_err(CheckError::Resolve)
-                })
+                .map(|ty| self.resolve_annotation(ty))
                 .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut candidates: Vec<_> = type_parameters

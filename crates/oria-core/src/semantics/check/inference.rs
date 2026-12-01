@@ -25,7 +25,7 @@ impl ParameterRequirements {
         }
         self.candidate
             .clone()
-            .ok_or_else(|| CheckError::CannotInferLambdaParameter {
+            .ok_or_else(|| CheckError::CannotInferParameter {
                 name: name.as_str().into(),
                 cursor,
             })
@@ -33,41 +33,62 @@ impl ParameterRequirements {
 }
 
 impl<'a> Checker<'a, '_> {
-    pub(super) fn check_lambda_body(
+    pub(super) fn check_parameter_scope<T>(
         &mut self,
-        lambda: &'a syntax::Lambda,
+        declarations: &[syntax::Attributed<syntax::Parameter>],
         parameters: &[ValueId],
         parameter_types: &mut [Option<Type>],
-        expected_result: Option<&Type>,
-        cursor: Option<Cursor>,
-    ) -> Result<TypedExpr, CheckError> {
+        mut check: impl FnMut(&mut Self) -> Result<T, CheckError>,
+    ) -> Result<T, CheckError> {
+        for (&id, ty) in parameters.iter().zip(parameter_types.iter()) {
+            if let Some(ty) = ty {
+                self.local_types.insert(id, ty.clone());
+            }
+        }
+        let result = self
+            .solve_parameters(declarations, parameters, parameter_types, &mut check)
+            .and_then(|()| check(self));
+        for id in parameters {
+            self.local_types.remove(id);
+            self.parameter_requirements.remove(id);
+        }
+        result
+    }
+
+    fn solve_parameters<T>(
+        &mut self,
+        declarations: &[syntax::Attributed<syntax::Parameter>],
+        parameters: &[ValueId],
+        parameter_types: &mut [Option<Type>],
+        check: &mut impl FnMut(&mut Self) -> Result<T, CheckError>,
+    ) -> Result<(), CheckError> {
         let unknown: Vec<_> = parameters
             .iter()
             .copied()
             .zip(parameter_types.iter())
-            .zip(&lambda.parameters)
+            .zip(declarations)
             .filter_map(|((id, ty), parameter)| ty.is_none().then_some((id, &parameter.item.name)))
             .collect();
         if !unknown.is_empty() {
             for &(id, _) in &unknown {
-                self.lambda_requirements
+                self.parameter_requirements
                     .insert(id, ParameterRequirements::default());
             }
             loop {
                 // Probe with the current parameter bounds. The checked body is built only after solving.
-                if let Err(error) = self.infer_expr(&lambda.body, expected_result, cursor)
+                if let Err(error) = check(self)
                     && !error.needs_expected_type()
                 {
                     return Err(error);
                 }
                 let mut changed = false;
                 for &(id, name) in &unknown {
-                    let requirements = &self.lambda_requirements[&id];
+                    let requirements = &self.parameter_requirements[&id];
                     if requirements.required.is_empty() {
                         continue;
                     }
                     let candidate = intersect(&requirements.required).ok_or_else(|| {
-                        CheckError::ConflictingLambdaRequirements {
+                        CheckError::ConflictingParameterRequirements {
                             name: name.as_str().into(),
                             requirements: requirements
                                 .required
@@ -78,7 +99,7 @@ impl<'a> Checker<'a, '_> {
                         }
                     })?;
                     let requirements = self
-                        .lambda_requirements
+                        .parameter_requirements
                         .get_mut(&id)
                         .expect("an unknown parameter has a slot");
                     if requirements
@@ -96,34 +117,31 @@ impl<'a> Checker<'a, '_> {
                 }
             }
 
-            for ((&id, ty), parameter) in parameters
-                .iter()
-                .zip(parameter_types)
-                .zip(&lambda.parameters)
-            {
-                if let Some(requirements) = self.lambda_requirements.remove(&id) {
+            for ((&id, ty), parameter) in parameters.iter().zip(parameter_types).zip(declarations) {
+                if let Some(requirements) = self.parameter_requirements.remove(&id) {
                     let name = &parameter.item.name;
-                    let candidate = requirements.candidate.ok_or_else(|| {
-                        CheckError::CannotInferLambdaParameter {
-                            name: name.as_str().into(),
-                            cursor: name.cursor,
-                        }
-                    })?;
+                    let candidate =
+                        requirements
+                            .candidate
+                            .ok_or_else(|| CheckError::CannotInferParameter {
+                                name: name.as_str().into(),
+                                cursor: name.cursor,
+                            })?;
                     self.local_types.insert(id, candidate.clone());
                     *ty = Some(candidate);
                 }
             }
         }
-        self.infer_expr(&lambda.body, expected_result, cursor)
+        Ok(())
     }
 
     pub(super) fn depends_on_parameter_requirements(&self, expr: &TypedExpr) -> bool {
-        if self.lambda_requirements.is_empty() {
+        if self.parameter_requirements.is_empty() {
             return false;
         }
         match &expr.kind {
             ExprKind::Reference(id) => {
-                self.lambda_requirements.contains_key(id)
+                self.parameter_requirements.contains_key(id)
                     || self.local_bindings.get(id).is_some_and(|binding| {
                         matches!(&binding.state, super::State::Checked(expr) if self.depends_on_parameter_requirements(expr))
                     })
@@ -246,7 +264,7 @@ mod tests {
         let module = parse_from_str(text).unwrap();
         assert_eq!(
             check_bindings(&module),
-            Err(CheckError::CannotInferLambdaParameter {
+            Err(CheckError::CannotInferParameter {
                 name: "x".into(),
                 cursor: Some(Cursor::default().advanced("same<T>: [T, T] T\nf = [".chars())),
             })
