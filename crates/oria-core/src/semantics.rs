@@ -14,7 +14,7 @@ use std::{
 
 pub use self::check::{
     CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, CheckedFile, CheckedLibrary,
-    CheckedModule, ExprKind, TypedExpr, check_bindings, check_library,
+    CheckedModule, ExprKind, MemberDeclaration, MemberId, TypedExpr, check_bindings, check_library,
 };
 pub use self::source::LibraryError;
 pub use self::values::{
@@ -120,6 +120,10 @@ pub enum ResolveError {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
+    DuplicateMember {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     UnknownType {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -147,6 +151,7 @@ impl fmt::Display for ResolveError {
             Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
             Self::DuplicateModule { name, .. } => write!(f, "module {name:?} is already declared"),
+            Self::DuplicateMember { name, .. } => write!(f, "member {name:?} is already declared"),
             Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
             Self::UnknownModule { name, .. } => write!(f, "unknown module {name:?}"),
             Self::PrivateName { name, .. } => write!(f, "{name:?} is not exported"),
@@ -385,7 +390,7 @@ impl<'a> ModuleScope<'a> {
     }
 }
 
-fn is_exported(item: &syntax::Attributed<syntax::ModuleItem>) -> bool {
+fn is_exported<T>(item: &syntax::Attributed<T>) -> bool {
     item.attributes
         .iter()
         .any(|attr| attr.name.as_str() == "export" && attr.argument.is_none())
@@ -439,7 +444,23 @@ fn resolve_type(
     declarations: &[TypeDeclaration],
     file_scopes: &[ModuleScope<'_>],
 ) -> Result<Type, ResolveError> {
-    let resolve = |ty| resolve_type(ty, parameters, scope, declarations, file_scopes);
+    resolve_type_with(
+        ty,
+        &|name| parameters.iter().position(|p| p.name.as_str() == name),
+        scope,
+        declarations,
+        file_scopes,
+    )
+}
+
+fn resolve_type_with(
+    ty: &syntax::Type,
+    parameter: &impl Fn(&str) -> Option<usize>,
+    scope: &ModuleScope<'_>,
+    declarations: &[TypeDeclaration],
+    file_scopes: &[ModuleScope<'_>],
+) -> Result<Type, ResolveError> {
+    let resolve = |ty| resolve_type_with(ty, parameter, scope, declarations, file_scopes);
     Ok(match ty {
         syntax::Type::Named(named) => {
             let (name, path) = named
@@ -452,10 +473,8 @@ fn resolve_type(
             for part in path {
                 target_scope = target_scope.module_at(part, file_scopes, &mut other_file)?;
             }
-            let parameters = if path.is_empty() { parameters } else { &[] };
-            let (target, expected) = if let Some(index) = parameters
-                .iter()
-                .position(|p| p.name.as_str() == name.as_str())
+            let (target, expected) = if path.is_empty()
+                && let Some(index) = parameter(name.as_str())
             {
                 (TypeTarget::Parameter(index), 0)
             } else if let Some(entry) = target_scope.types.get(name.as_str()) {

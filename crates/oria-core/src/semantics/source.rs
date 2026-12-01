@@ -347,6 +347,38 @@ mod tests {
     }
 
     #[test]
+    fn members_are_visible_across_files_only_when_exported() {
+        let files = Files::new();
+        let prefix = "@import(\"./controls.ito\") module controls\nvalue = controls.box.";
+        files.write(
+            "controls.ito",
+            "type Width: {}\ntype Box: { @export width: Width, privateWidth: Width }\n@export box: Box",
+        );
+        files.write("main.ito", &format!("{prefix}width"));
+        let checked = check_library(&files.0, Path::new("main.ito")).unwrap();
+        let value = checked
+            .binding(checked.files[0].module.bindings[0])
+            .unwrap();
+        let CheckedBindingBody::Definition(value) = &value.body else {
+            panic!("expected a checked member access");
+        };
+        let ExprKind::Member { member, .. } = value.kind else {
+            panic!("expected a member access");
+        };
+        assert_eq!(
+            checked.member_declaration(member).unwrap().name.as_ref(),
+            "width"
+        );
+
+        files.write("main.ito", &format!("{prefix}privateWidth"));
+        let error = check_library(&files.0, Path::new("main.ito")).unwrap_err();
+        assert!(matches!(error, LibraryError::Resolve {
+            path,
+            cause: ResolveError::PrivateName { name, cursor: Some(cursor) },
+        } if path.ends_with("main.ito") && name.as_ref() == "privateWidth" && cursor.offset == prefix.len()));
+    }
+
+    #[test]
     fn a_caller_does_not_provide_the_type_of_an_imported_definition() {
         let files = Files::new();
         files.write(

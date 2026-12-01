@@ -291,7 +291,7 @@ fn has_parameter(ty: &Type) -> bool {
     }
 }
 
-fn substitute(ty: &Type, arguments: &[Type]) -> Type {
+pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
     let many = |types: &[Type]| types.iter().map(|ty| substitute(ty, arguments)).collect();
     match ty {
         Type::Named {

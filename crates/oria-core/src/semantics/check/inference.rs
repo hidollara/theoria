@@ -123,6 +123,7 @@ impl Checker<'_, '_> {
         }
         match &expr.kind {
             ExprKind::Reference(id) => self.lambda_requirements.contains_key(id),
+            ExprKind::Member { base, .. } => self.depends_on_parameter_requirements(base),
             ExprKind::Ascribed(inner) | ExprKind::Lambda { body: inner, .. } => {
                 self.depends_on_parameter_requirements(inner)
             }
