@@ -43,6 +43,14 @@ pub struct TypeDeclaration {
 pub struct BindingTypes {
     declarations: Vec<TypeDeclaration>,
     pub bindings: Vec<BindingType>,
+    pub modules: Vec<ModuleBindings>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ModuleBindings {
+    pub name: Box<str>,
+    pub bindings: Vec<BindingType>,
+    pub modules: Vec<ModuleBindings>,
 }
 
 impl BindingTypes {
@@ -62,6 +70,10 @@ pub enum ResolveError {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
+    DuplicateModule {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     UnknownType {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -72,7 +84,8 @@ pub enum ResolveError {
         actual: usize,
         cursor: Option<Cursor>,
     },
-    QualifiedType {
+    UnknownModule {
+        name: Box<str>,
         cursor: Option<Cursor>,
     },
 }
@@ -81,7 +94,9 @@ impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
+            Self::DuplicateModule { name, .. } => write!(f, "module {name:?} is already declared"),
             Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
+            Self::UnknownModule { name, .. } => write!(f, "unknown inline module {name:?}"),
             Self::TypeArgumentCount {
                 name,
                 expected,
@@ -93,88 +108,145 @@ impl fmt::Display for ResolveError {
                     "type {name:?} expects {expected} type arguments, got {actual}"
                 )
             }
-            Self::QualifiedType { .. } => {
-                f.write_str("qualified type resolution is not supported yet")
-            }
         }
     }
 }
 
 impl Error for ResolveError {}
 
-/// Resolve type names in top-level binding declarations in one module.
+/// Resolve type names in binding declarations in a file and its inline modules.
+/// Each path starts in the module containing the binding.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
-    let mut names = HashMap::new();
     let mut declarations = Vec::new();
-    for item in &module.items {
-        if let syntax::ModuleItem::TypeDeclaration {
-            name, parameters, ..
-        }
-        | syntax::ModuleItem::TypeDefinition {
-            name, parameters, ..
-        } = &item.item
-        {
-            if names
-                .insert(name.as_str(), TypeId(declarations.len()))
-                .is_some()
-            {
-                return Err(ResolveError::DuplicateType {
-                    name: name.as_str().into(),
-                    cursor: name.cursor,
-                });
-            }
-            declarations.push(TypeDeclaration {
-                name: name.as_str().into(),
-                parameter_count: parameters.as_deref().unwrap_or_default().len(),
-            });
-        }
-    }
+    let scope = ModuleScope::collect(module, &mut declarations)?;
+    let (bindings, modules) = resolve_module(module, &scope, &declarations)?;
+    Ok(BindingTypes {
+        declarations,
+        bindings,
+        modules,
+    })
+}
 
+#[derive(Default)]
+struct ModuleScope<'a> {
+    types: HashMap<&'a str, TypeId>,
+    modules: HashMap<&'a str, ModuleScope<'a>>,
+}
+
+impl<'a> ModuleScope<'a> {
+    fn collect(
+        module: &'a syntax::Module,
+        declarations: &mut Vec<TypeDeclaration>,
+    ) -> Result<Self, ResolveError> {
+        let mut scope = Self::default();
+        for item in &module.items {
+            match &item.item {
+                syntax::ModuleItem::TypeDeclaration {
+                    name, parameters, ..
+                }
+                | syntax::ModuleItem::TypeDefinition {
+                    name, parameters, ..
+                } => {
+                    if scope
+                        .types
+                        .insert(name.as_str(), TypeId(declarations.len()))
+                        .is_some()
+                    {
+                        return Err(ResolveError::DuplicateType {
+                            name: name.as_str().into(),
+                            cursor: name.cursor,
+                        });
+                    }
+                    declarations.push(TypeDeclaration {
+                        name: name.as_str().into(),
+                        parameter_count: parameters.as_deref().unwrap_or_default().len(),
+                    });
+                }
+                syntax::ModuleItem::Module { name, body } => {
+                    let std::collections::hash_map::Entry::Vacant(entry) =
+                        scope.modules.entry(name.as_str())
+                    else {
+                        return Err(ResolveError::DuplicateModule {
+                            name: name.as_str().into(),
+                            cursor: name.cursor,
+                        });
+                    };
+                    entry.insert(Self::collect(body, declarations)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(scope)
+    }
+}
+
+fn resolve_module(
+    module: &syntax::Module,
+    scope: &ModuleScope<'_>,
+    declarations: &[TypeDeclaration],
+) -> Result<(Vec<BindingType>, Vec<ModuleBindings>), ResolveError> {
     let mut bindings = Vec::new();
+    let mut modules = Vec::new();
     for item in &module.items {
-        if let syntax::ModuleItem::Binding {
-            name,
-            parameters,
-            body: syntax::BindingBody::Declaration(ty),
-        } = &item.item
-        {
-            bindings.push(BindingType {
+        match &item.item {
+            syntax::ModuleItem::Binding {
+                name,
+                parameters,
+                body: syntax::BindingBody::Declaration(ty),
+            } => bindings.push(BindingType {
                 name: name.as_str().into(),
                 ty: resolve_type(
                     ty,
                     parameters.as_deref().unwrap_or_default(),
-                    &names,
-                    &declarations,
+                    scope,
+                    declarations,
                 )?,
-            });
+            }),
+            syntax::ModuleItem::Module { name, body } => {
+                let (bindings, children) =
+                    resolve_module(body, &scope.modules[name.as_str()], declarations)?;
+                modules.push(ModuleBindings {
+                    name: name.as_str().into(),
+                    bindings,
+                    modules: children,
+                });
+            }
+            _ => {}
         }
     }
-    Ok(BindingTypes {
-        declarations,
-        bindings,
-    })
+    Ok((bindings, modules))
 }
 
 fn resolve_type(
     ty: &syntax::Type,
     parameters: &[syntax::TypeParameter],
-    names: &HashMap<&str, TypeId>,
+    scope: &ModuleScope<'_>,
     declarations: &[TypeDeclaration],
 ) -> Result<Type, ResolveError> {
-    let resolve = |ty| resolve_type(ty, parameters, names, declarations);
+    let resolve = |ty| resolve_type(ty, parameters, scope, declarations);
     Ok(match ty {
         syntax::Type::Named(named) => {
-            let [name] = named.name.as_slice() else {
-                return Err(ResolveError::QualifiedType {
-                    cursor: named.name.as_slice()[0].cursor,
-                });
-            };
+            let (name, path) = named
+                .name
+                .as_slice()
+                .split_last()
+                .expect("a name has at least one identifier");
+            let mut target_scope = scope;
+            for part in path {
+                target_scope = target_scope.modules.get(part.as_str()).ok_or_else(|| {
+                    ResolveError::UnknownModule {
+                        name: part.as_str().into(),
+                        cursor: part.cursor,
+                    }
+                })?;
+            }
+            let parameters = if path.is_empty() { parameters } else { &[] };
             let (target, expected) = if let Some(index) = parameters
                 .iter()
                 .position(|p| p.name.as_str() == name.as_str())
             {
                 (TypeTarget::Parameter(index), 0)
-            } else if let Some(id) = names.get(name.as_str()) {
+            } else if let Some(id) = target_scope.types.get(name.as_str()) {
                 (
                     TypeTarget::Declaration(*id),
                     declarations[id.0].parameter_count,
@@ -234,6 +306,74 @@ mod tests {
             }]
         );
         assert_eq!(module.type_name(TypeId(0)), Some("Width"));
+    }
+
+    #[test]
+    fn a_qualified_type_resolves_through_nested_inline_modules() {
+        let syntax = parse_from_str(
+            "type Width: {}
+             value: controls.layout.Width
+             module controls {
+                 module layout {
+                     type Width: {}
+                     local: Width
+                 }
+             }",
+        )
+        .unwrap();
+        let module = resolve_binding_types(&syntax).unwrap();
+        let width = || Type::Named {
+            target: TypeTarget::Declaration(TypeId(1)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            module.bindings,
+            vec![BindingType {
+                name: "value".into(),
+                ty: width()
+            }]
+        );
+        assert_eq!(
+            module.modules,
+            vec![ModuleBindings {
+                name: "controls".into(),
+                bindings: vec![],
+                modules: vec![ModuleBindings {
+                    name: "layout".into(),
+                    bindings: vec![BindingType {
+                        name: "local".into(),
+                        ty: width()
+                    }],
+                    modules: vec![],
+                }],
+            }]
+        );
+    }
+
+    #[test]
+    fn a_missing_qualifier_is_reported_at_that_segment() {
+        let prefix = "module controls {}\nvalue: controls.";
+        let syntax = parse_from_str(&format!("{prefix}layout.Width")).unwrap();
+        assert_eq!(
+            resolve_binding_types(&syntax),
+            Err(ResolveError::UnknownModule {
+                name: "layout".into(),
+                cursor: Some(Cursor::default().advanced(prefix.chars())),
+            })
+        );
+    }
+
+    #[test]
+    fn a_missing_type_in_an_inline_module_is_reported_at_the_type_name() {
+        let prefix = "module controls {}\nvalue: controls.";
+        let syntax = parse_from_str(&format!("{prefix}Width")).unwrap();
+        assert_eq!(
+            resolve_binding_types(&syntax),
+            Err(ResolveError::UnknownType {
+                name: "Width".into(),
+                cursor: Some(Cursor::default().advanced(prefix.chars())),
+            })
+        );
     }
 
     #[test]
