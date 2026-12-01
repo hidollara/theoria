@@ -347,6 +347,34 @@ mod tests {
     }
 
     #[test]
+    fn a_constructor_has_the_same_file_visibility_as_its_type() {
+        let files = Files::new();
+        files.write(
+            "main.ito",
+            "@import(\"./controls.ito\") module controls\nvalue = controls.Panel()",
+        );
+        files.write("controls.ito", "@export type Panel = [] {}");
+        let checked = check_library(&files.0, Path::new("main.ito")).unwrap();
+        assert_eq!(
+            checked
+                .binding(checked.files[0].module.bindings[0])
+                .unwrap()
+                .ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(crate::semantics::TypeId(0)),
+                arguments: vec![],
+            },
+        );
+
+        files.write("controls.ito", "type Panel = [] {}");
+        let error = check_library(&files.0, Path::new("main.ito")).unwrap_err();
+        assert!(matches!(error, LibraryError::Resolve {
+            path,
+            cause: ResolveError::PrivateName { name, .. },
+        } if path.ends_with("main.ito") && name.as_ref() == "Panel"));
+    }
+
+    #[test]
     fn members_are_visible_across_files_only_when_exported() {
         let files = Files::new();
         let prefix = "@import(\"./controls.ito\") module controls\nvalue = controls.box.";

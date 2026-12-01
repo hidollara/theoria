@@ -43,9 +43,31 @@ impl<'a> Checker<'a, '_> {
                 cursor,
             });
         };
-        let Type::Function { parameters, result } = signature.clone() else {
+        self.infer_instantiated_call(
+            TypedExpr {
+                ty: signature.clone(),
+                kind: ExprKind::Reference(id),
+            },
+            type_parameters,
+            reference,
+            arguments,
+            expected,
+            cursor,
+        )
+    }
+
+    pub(super) fn infer_instantiated_call(
+        &mut self,
+        callee: TypedExpr,
+        type_parameters: &[syntax::TypeParameter],
+        reference: &syntax::NameReference,
+        arguments: &'a [syntax::Expr],
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let Type::Function { parameters, result } = callee.ty else {
             return Err(CheckError::NotCallable {
-                actual: self.describe(signature),
+                actual: self.describe(&callee.ty),
                 cursor,
             });
         };
@@ -150,7 +172,7 @@ impl<'a> Checker<'a, '_> {
                         parameters,
                         result: Box::new(result),
                     },
-                    kind: ExprKind::Reference(id),
+                    kind: callee.kind,
                 }),
                 type_arguments: substitutions,
                 arguments: checked_arguments,

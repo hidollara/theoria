@@ -4,6 +4,7 @@ mod check;
 mod source;
 mod values;
 
+use self::values::ValueTarget;
 use crate::{Cursor, syntax};
 use std::{
     collections::HashMap,
@@ -227,7 +228,7 @@ pub fn resolve_library_binding_types(
 #[derive(Default)]
 struct ModuleScope<'a> {
     types: HashMap<&'a str, Visibility<TypeId>>,
-    values: HashMap<&'a str, Visibility<ValueId>>,
+    values: HashMap<&'a str, Visibility<ValueTarget<'a>>>,
     modules: HashMap<&'a str, Visibility<ModuleTarget<'a>>>,
 }
 
@@ -264,21 +265,27 @@ impl<'a> ModuleScope<'a> {
         next_id: &mut usize,
     ) -> Result<(), ResolveError> {
         for item in &module.items {
-            match &item.item {
+            let (name, target) = match &item.item {
                 syntax::ModuleItem::Binding { name, .. } => {
-                    let entry = self.values.entry(name.as_str());
-                    let std::collections::hash_map::Entry::Vacant(entry) = entry else {
-                        return Err(ResolveError::DuplicateValue {
-                            name: name.as_str().into(),
-                            cursor: name.cursor,
-                        });
-                    };
-                    entry.insert(Visibility {
-                        target: ValueId(*next_id),
-                        exported: is_exported(item),
-                    });
+                    let target = ValueTarget::Binding(ValueId(*next_id));
                     *next_id += 1;
+                    (name, target)
                 }
+                syntax::ModuleItem::TypeDeclaration {
+                    name,
+                    parameters,
+                    constructor: Some(_),
+                    ..
+                }
+                | syntax::ModuleItem::TypeDefinition {
+                    name, parameters, ..
+                } => (
+                    name,
+                    ValueTarget::Constructor(
+                        self.types[name.as_str()].target,
+                        parameters.as_deref().unwrap_or_default(),
+                    ),
+                ),
                 syntax::ModuleItem::Module { name, body } => {
                     let ModuleTarget::Inline(child) = &mut self
                         .modules
@@ -289,9 +296,21 @@ impl<'a> ModuleScope<'a> {
                         unreachable!("the inline module has an inline scope");
                     };
                     child.register_values(body, next_id)?;
+                    continue;
                 }
-                _ => {}
-            }
+                _ => continue,
+            };
+            let std::collections::hash_map::Entry::Vacant(entry) = self.values.entry(name.as_str())
+            else {
+                return Err(ResolveError::DuplicateValue {
+                    name: name.as_str().into(),
+                    cursor: name.cursor,
+                });
+            };
+            entry.insert(Visibility {
+                target,
+                exported: is_exported(item),
+            });
         }
         Ok(())
     }
