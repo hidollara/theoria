@@ -1,9 +1,11 @@
+mod generic;
+
 use super::{
-    BindingType, BindingTypes, ModuleScope, ResolveError, Type, TypeTarget, ValueReference,
-    resolve_binding_types_and_scope, resolve_type, resolve_values,
+    BindingType, BindingTypes, ModuleScope, ResolveError, Type, TypeTarget, ValueId,
+    resolve_binding_types_and_scope, resolve_type, values::resolve_values_with,
 };
 use crate::{Cursor, syntax};
-use std::{error::Error, fmt, slice};
+use std::{collections::HashMap, error::Error, fmt, ptr};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CheckError {
@@ -27,6 +29,16 @@ pub enum CheckError {
         cursor: Option<Cursor>,
     },
     CannotInferArrayElement {
+        cursor: Option<Cursor>,
+    },
+    CannotInferTypeArgument {
+        parameter: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    ConflictingTypeArgument {
+        parameter: Box<str>,
+        first: String,
+        second: String,
         cursor: Option<Cursor>,
     },
     Unsupported {
@@ -56,6 +68,20 @@ impl fmt::Display for CheckError {
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")
             }
+            Self::CannotInferTypeArgument { parameter, .. } => {
+                write!(f, "cannot infer type argument {parameter:?}")
+            }
+            Self::ConflictingTypeArgument {
+                parameter,
+                first,
+                second,
+                ..
+            } => {
+                write!(
+                    f,
+                    "conflicting types for {parameter:?}: {first} and {second}"
+                )
+            }
             Self::Unsupported { construct, .. } => {
                 write!(f, "type checking for {construct} is not supported yet")
             }
@@ -76,9 +102,12 @@ impl Error for CheckError {
 pub fn check_bindings(module: &syntax::Module) -> Result<BindingTypes, CheckError> {
     let (mut types, scope) =
         resolve_binding_types_and_scope(module).map_err(CheckError::Resolve)?;
-    let values = resolve_values(module).map_err(CheckError::Resolve)?;
+    let mut references = HashMap::new();
+    resolve_values_with(module, |reference, target| {
+        references.insert(ptr::from_ref(reference), target);
+    })
+    .map_err(CheckError::Resolve)?;
     let mut declared = std::mem::take(&mut types.bindings).into_iter();
-    let mut definitions = values.definitions.iter();
     let mut bindings = Vec::new();
     for item in &module.items {
         let syntax::ModuleItem::Binding {
@@ -96,20 +125,11 @@ pub fn check_bindings(module: &syntax::Module) -> Result<BindingTypes, CheckErro
                     .expect("every declaration has a resolved type")
                     .ty,
             ),
-            syntax::BindingBody::Definition(expr) => {
-                let definition = definitions
-                    .next()
-                    .expect("every definition has resolved references");
-                debug_assert_eq!(definition.id.0, bindings.len());
-                State::Pending {
-                    expr,
-                    references: &definition.references,
-                }
-            }
+            syntax::BindingBody::Definition(expr) => State::Pending(expr),
         };
         bindings.push(Binding {
             name,
-            generic: parameters.as_ref().is_some_and(|params| !params.is_empty()),
+            parameters: parameters.as_deref().unwrap_or_default(),
             state,
         });
     }
@@ -118,6 +138,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<BindingTypes, CheckErro
         types: &types,
         scope: &scope,
         bindings,
+        references,
     };
     types.bindings = (0..checker.bindings.len())
         .map(|index| {
@@ -136,15 +157,12 @@ pub fn check_bindings(module: &syntax::Module) -> Result<BindingTypes, CheckErro
 
 struct Binding<'a> {
     name: &'a syntax::Identifier,
-    generic: bool,
+    parameters: &'a [syntax::TypeParameter],
     state: State<'a>,
 }
 
 enum State<'a> {
-    Pending {
-        expr: &'a syntax::Expr,
-        references: &'a [ValueReference],
-    },
+    Pending(&'a syntax::Expr),
     Inferring,
     Typed(Type),
 }
@@ -153,12 +171,13 @@ struct Checker<'a> {
     types: &'a BindingTypes,
     scope: &'a ModuleScope<'a>,
     bindings: Vec<Binding<'a>>,
+    references: HashMap<*const syntax::NameReference, ValueId>,
 }
 
 impl Checker<'_> {
     fn infer_binding(&mut self, index: usize, cursor: Option<Cursor>) -> Result<Type, CheckError> {
         let binding = &mut self.bindings[index];
-        if binding.generic {
+        if !binding.parameters.is_empty() {
             return Err(CheckError::Unsupported {
                 construct: "generic value bindings",
                 cursor,
@@ -170,12 +189,15 @@ impl Checker<'_> {
                 name: binding.name.as_str().into(),
                 cursor,
             }),
-            State::Pending { expr, references } => {
-                let (expr, references) = (*expr, *references);
+            State::Pending(expr) => {
+                let expr = *expr;
                 binding.state = State::Inferring;
-                let ty = self.infer_expr(expr, &mut references.iter(), None, cursor)?;
-                self.bindings[index].state = State::Typed(ty.clone());
-                Ok(ty)
+                let ty = self.infer_expr(expr, None, cursor);
+                self.bindings[index].state = match &ty {
+                    Ok(ty) => State::Typed(ty.clone()),
+                    Err(_) => State::Pending(expr),
+                };
+                ty
             }
         }
     }
@@ -183,7 +205,6 @@ impl Checker<'_> {
     fn infer_expr(
         &mut self,
         expr: &syntax::Expr,
-        references: &mut slice::Iter<'_, ValueReference>,
         expected: Option<&Type>,
         fallback: Option<Cursor>,
     ) -> Result<Type, CheckError> {
@@ -196,25 +217,29 @@ impl Checker<'_> {
                         cursor,
                     });
                 }
-                // The name resolver visits each callee before its arguments.
-                let reference = references
-                    .next()
-                    .expect("each name has a resolved reference");
-                debug_assert_eq!(reference.cursor, name.name.cursor);
-                self.infer_binding(reference.target.0, cursor)?
+                self.infer_binding(self.references[&ptr::from_ref(name)].0, cursor)?
             }
             syntax::Expr::Body(body) if body.bindings.as_ref().is_none_or(Vec::is_empty) => {
-                return self.infer_expr(&body.result, references, expected, cursor);
+                return self.infer_expr(&body.result, expected, cursor);
             }
             syntax::Expr::Ascribed { expr, ty } => {
                 let ty = resolve_type(ty, &[], self.scope, &self.types.declarations, &[])
                     .map_err(CheckError::Resolve)?;
-                self.infer_expr(expr, references, Some(&ty), cursor)?;
+                self.infer_expr(expr, Some(&ty), cursor)?;
                 ty
             }
-            syntax::Expr::Array(items) => self.infer_array(items, references, expected, cursor)?,
+            syntax::Expr::Array(items) => self.infer_array(items, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
-                let callee = self.infer_expr(callee, references, None, cursor)?;
+                if let syntax::Expr::Name(name) = callee.as_ref() {
+                    let id = self.references[&ptr::from_ref(name)];
+                    if !self.bindings[id.0].parameters.is_empty() {
+                        let actual =
+                            self.infer_generic_call(id, name, arguments, expected, cursor)?;
+                        self.check_expected(&actual, expected, cursor)?;
+                        return Ok(actual);
+                    }
+                }
+                let callee = self.infer_expr(callee, None, cursor)?;
                 let Type::Function { parameters, result } = callee else {
                     return Err(CheckError::NotCallable {
                         actual: self.describe(&callee),
@@ -229,7 +254,7 @@ impl Checker<'_> {
                     });
                 }
                 for (expected, argument) in parameters.iter().zip(arguments) {
-                    self.infer_expr(argument, references, Some(expected), cursor)?;
+                    self.infer_expr(argument, Some(expected), cursor)?;
                 }
                 *result
             }
@@ -240,28 +265,37 @@ impl Checker<'_> {
                 });
             }
         };
+        self.check_expected(&actual, expected, cursor)?;
+        Ok(actual)
+    }
+
+    fn check_expected(
+        &self,
+        actual: &Type,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<(), CheckError> {
         if let Some(expected) = expected
-            && !is_assignable(&actual, expected)
+            && !is_assignable(actual, expected)
         {
             return Err(CheckError::TypeMismatch {
                 expected: self.describe(expected),
-                actual: self.describe(&actual),
+                actual: self.describe(actual),
                 cursor,
             });
         }
-        Ok(actual)
+        Ok(())
     }
 
     fn infer_array(
         &mut self,
         items: &[syntax::Expr],
-        references: &mut slice::Iter<'_, ValueReference>,
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<Type, CheckError> {
         if let Some(Type::Array(element)) = expected {
             for item in items {
-                self.infer_expr(item, references, Some(element), cursor)?;
+                self.infer_expr(item, Some(element), cursor)?;
             }
             return Ok(Type::Array(element.clone()));
         }
@@ -271,7 +305,7 @@ impl Checker<'_> {
 
         let mut alternatives = Vec::new();
         for item in items {
-            let ty = self.infer_expr(item, references, None, cursor)?;
+            let ty = self.infer_expr(item, None, cursor)?;
             collect_alternatives(&mut alternatives, ty);
         }
         let element = if alternatives.len() == 1 {

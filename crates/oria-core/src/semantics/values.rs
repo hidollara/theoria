@@ -38,9 +38,17 @@ impl Values {
 /// Resolve unqualified value names in one module's binding definitions.
 /// Lambda parameters and local bindings each introduce names in their own scope.
 pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
+    resolve_values_with(module, |_, _| {})
+}
+
+pub(super) fn resolve_values_with(
+    module: &syntax::Module,
+    mut on_reference: impl FnMut(&syntax::NameReference, ValueId),
+) -> Result<Values, ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
         scopes: vec![HashMap::new()],
+        on_reference: &mut on_reference,
     };
     let mut definitions = Vec::new();
     for item in &module.items {
@@ -65,12 +73,13 @@ pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
     })
 }
 
-struct Resolver<'a> {
+struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
     scopes: Vec<HashMap<&'a str, ValueId>>,
+    on_reference: &'callback mut dyn FnMut(&syntax::NameReference, ValueId),
 }
 
-impl<'a> Resolver<'a> {
+impl<'a> Resolver<'a, '_> {
     fn declare(&mut self, name: &'a syntax::Identifier) -> Result<ValueId, ResolveError> {
         let scope = self
             .scopes
@@ -113,6 +122,7 @@ impl<'a> Resolver<'a> {
                     target,
                     cursor: name.cursor,
                 });
+                (self.on_reference)(reference, target);
             }
             syntax::Expr::Member { base, .. } | syntax::Expr::Ascribed { expr: base, .. } => {
                 self.resolve(base, references)?;
