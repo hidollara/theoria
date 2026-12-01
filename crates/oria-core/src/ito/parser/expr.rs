@@ -1,13 +1,15 @@
 mod tag;
 
 use self::tag::tag;
-use super::attribute::attributed;
+use super::attribute::{attribute, attributed};
 use super::identifier::identifier;
 use super::rule::{Rule, choice, list, optional, recursive, repeated, sequence, symbol};
 use super::types::{ty, type_arguments, type_parameters};
 use super::util::{delimited, string};
 use crate::ito::lexer::Symbol::*;
-use crate::syntax::{BindingDefinition, Body, Expr, Lambda, NameReference, Parameter};
+use crate::syntax::{
+    Attribute, BindingDefinition, Body, Expr, Lambda, NameReference, Parameter, Type,
+};
 
 enum Operation {
     Member(NameReference),
@@ -16,10 +18,12 @@ enum Operation {
 
 pub(super) fn expr() -> Rule<Expr> {
     recursive(|expr| {
+        let attribute = attribute(expr.clone());
+        let ty = ty(attribute.clone());
         sequence![
-            term(expr.clone()),
-            repeated(choice([member(), call(expr)])),
-            optional(sequence![symbol(Colon), ty()]),
+            term(expr.clone(), attribute, ty.clone()),
+            repeated(choice([member(ty.clone()), call(expr)])),
+            optional(sequence![symbol(Colon), ty]),
         ]
         .map(|(term, operations, annotation)| {
             let expr = operations.into_iter().fold(term, |base, op| match op {
@@ -43,20 +47,21 @@ pub(super) fn expr() -> Rule<Expr> {
     })
 }
 
-fn term(expr: Rule<Expr>) -> Rule<Expr> {
+fn term(expr: Rule<Expr>, attribute: Rule<Attribute>, ty: Rule<Type>) -> Rule<Expr> {
+    let body = body(expr.clone(), attribute.clone(), ty.clone()).map(Expr::Body);
     choice([
-        name_reference().map(Expr::Name),
+        name_reference(ty.clone()).map(Expr::Name),
         literal(),
-        body(expr.clone()).map(Expr::Body),
-        lambda(expr.clone()).map(Expr::Lambda),
+        body.clone(),
+        lambda(expr.clone(), attribute.clone(), ty.clone()).map(Expr::Lambda),
         array(expr.clone()),
-        tag(expr.clone()),
-        type_match(expr),
+        tag(body),
+        type_match(expr, attribute, ty),
     ])
 }
 
-fn name_reference() -> Rule<NameReference> {
-    sequence![identifier(), optional(type_arguments(ty()))].map(|(name, type_arguments)| {
+fn name_reference(ty: Rule<Type>) -> Rule<NameReference> {
+    sequence![identifier(), optional(type_arguments(ty))].map(|(name, type_arguments)| {
         NameReference {
             name,
             type_arguments,
@@ -76,7 +81,7 @@ fn array(expr: Rule<Expr>) -> Rule<Expr> {
     .map(|(_, items)| Expr::Array(items))
 }
 
-fn type_match(expr: Rule<Expr>) -> Rule<Expr> {
+fn type_match(expr: Rule<Expr>, attribute: Rule<Attribute>, ty: Rule<Type>) -> Rule<Expr> {
     sequence![
         symbol(Question),
         list(
@@ -87,7 +92,7 @@ fn type_match(expr: Rule<Expr>) -> Rule<Expr> {
         ),
         list(
             symbol(OpenBracket),
-            lambda(expr),
+            lambda(expr, attribute, ty),
             symbol(Comma),
             symbol(CloseBracket)
         ),
@@ -98,18 +103,18 @@ fn type_match(expr: Rule<Expr>) -> Rule<Expr> {
     })
 }
 
-fn member() -> Rule<Operation> {
-    sequence![symbol(Dot), name_reference()].map(|(_, name)| Operation::Member(name))
+fn member(ty: Rule<Type>) -> Rule<Operation> {
+    sequence![symbol(Dot), name_reference(ty)].map(|(_, name)| Operation::Member(name))
 }
 
 fn call(expr: Rule<Expr>) -> Rule<Operation> {
     list(symbol(OpenParen), expr, symbol(Comma), symbol(CloseParen)).map(Operation::Call)
 }
 
-fn body(expr: Rule<Expr>) -> Rule<Body> {
+fn body(expr: Rule<Expr>, attribute: Rule<Attribute>, ty: Rule<Type>) -> Rule<Body> {
     let bindings = optional(delimited(
         symbol(OpenBrace),
-        repeated(attributed(binding_definition(expr.clone()))),
+        repeated(attributed(attribute, binding_definition(expr.clone(), ty))),
         symbol(CloseBrace),
     ));
     let result = delimited(symbol(OpenParen), expr, symbol(CloseParen));
@@ -119,10 +124,10 @@ fn body(expr: Rule<Expr>) -> Rule<Body> {
     })
 }
 
-pub(super) fn binding_definition(expr: Rule<Expr>) -> Rule<BindingDefinition> {
+pub(super) fn binding_definition(expr: Rule<Expr>, ty: Rule<Type>) -> Rule<BindingDefinition> {
     sequence![
         identifier(),
-        optional(type_parameters()),
+        optional(type_parameters(ty)),
         symbol(Equal),
         expr
     ]
@@ -133,10 +138,10 @@ pub(super) fn binding_definition(expr: Rule<Expr>) -> Rule<BindingDefinition> {
     })
 }
 
-fn lambda(expr: Rule<Expr>) -> Rule<Lambda> {
+fn lambda(expr: Rule<Expr>, attribute: Rule<Attribute>, ty: Rule<Type>) -> Rule<Lambda> {
     let parameters = list(
         symbol(OpenBracket),
-        attributed(parameter()),
+        attributed(attribute, parameter(ty)),
         symbol(Comma),
         symbol(CloseBracket),
     );
@@ -146,8 +151,8 @@ fn lambda(expr: Rule<Expr>) -> Rule<Lambda> {
     })
 }
 
-pub(super) fn parameter() -> Rule<Parameter> {
-    sequence![identifier(), optional(sequence![symbol(Colon), ty()])].map(|(name, annotation)| {
+pub(super) fn parameter(ty: Rule<Type>) -> Rule<Parameter> {
+    sequence![identifier(), optional(sequence![symbol(Colon), ty])].map(|(name, annotation)| {
         Parameter {
             name,
             ty: annotation.map(|(_, ty)| ty),

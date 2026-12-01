@@ -1,4 +1,4 @@
-use super::attribute::attributed;
+use super::attribute::{attribute, attributed};
 use super::expr::{binding_definition, expr, parameter};
 use super::identifier::{identifier, qualified_name};
 use super::rule::{Rule, choice, keyword, list, optional, recursive, repeated, sequence, symbol};
@@ -6,7 +6,8 @@ use super::types::{contract_ref, ty, type_arguments, type_parameters};
 use super::util::delimited;
 use crate::ito::lexer::Symbol;
 use crate::syntax::{
-    Attributed, BindingBody, BindingDefinition, Module, ModuleItem, Parameter, Type, TypeMember,
+    Attribute, Attributed, BindingBody, BindingDefinition, Expr, Module, ModuleItem, Parameter,
+    Type, TypeMember,
 };
 
 enum TypeBody {
@@ -21,15 +22,21 @@ enum TypeBody {
 }
 
 pub(super) fn body() -> Rule<Module> {
+    let expr = expr();
+    let attribute = attribute(expr.clone());
+    let ty = ty(attribute.clone());
     recursive(|body| {
-        repeated(attributed(choice([
-            module_item(body),
-            alias(),
-            type_item(),
-            contract(),
-            implementation(),
-            binding(),
-        ])))
+        repeated(attributed(
+            attribute.clone(),
+            choice([
+                module_item(body),
+                alias(ty.clone()),
+                type_item(attribute, expr.clone(), ty.clone()),
+                contract(ty.clone()),
+                implementation(expr.clone(), ty.clone()),
+                binding(expr, ty),
+            ]),
+        ))
         .map(|items| Module { items })
     })
 }
@@ -50,14 +57,14 @@ fn module_item(body: Rule<Module>) -> Rule<ModuleItem> {
     })
 }
 
-fn alias() -> Rule<ModuleItem> {
+fn alias(ty: Rule<Type>) -> Rule<ModuleItem> {
     sequence![
         keyword("alias"),
         identifier(),
-        optional(type_parameters()),
+        optional(type_parameters(ty.clone())),
         symbol(Symbol::Equal),
         qualified_name(),
-        optional(type_arguments(ty())),
+        optional(type_arguments(ty)),
     ]
     .map(
         |(_, name, parameters, _, target, type_arguments)| ModuleItem::Alias {
@@ -69,12 +76,15 @@ fn alias() -> Rule<ModuleItem> {
     )
 }
 
-fn type_item() -> Rule<ModuleItem> {
+fn type_item(attribute: Rule<Attribute>, expr: Rule<Expr>, ty: Rule<Type>) -> Rule<ModuleItem> {
     sequence![
         keyword("type"),
         identifier(),
-        optional(type_parameters()),
-        choice([type_declaration(), type_definition()]),
+        optional(type_parameters(ty.clone())),
+        choice([
+            type_declaration(attribute.clone(), ty.clone()),
+            type_definition(attribute, expr, ty),
+        ]),
     ]
     .map(|(_, name, parameters, body)| match body {
         TypeBody::Declaration {
@@ -98,13 +108,13 @@ fn type_item() -> Rule<ModuleItem> {
     })
 }
 
-fn contract() -> Rule<ModuleItem> {
+fn contract(ty: Rule<Type>) -> Rule<ModuleItem> {
     sequence![
         keyword("contract"),
         identifier(),
-        optional(type_parameters()),
+        optional(type_parameters(ty.clone())),
         symbol(Symbol::Colon),
-        ty(),
+        ty,
     ]
     .map(|(_, name, parameters, _, result)| ModuleItem::Contract {
         name,
@@ -113,14 +123,14 @@ fn contract() -> Rule<ModuleItem> {
     })
 }
 
-fn implementation() -> Rule<ModuleItem> {
+fn implementation(expr: Rule<Expr>, ty: Rule<Type>) -> Rule<ModuleItem> {
     sequence![
         keyword("impl"),
-        optional(type_parameters()),
-        ty(),
+        optional(type_parameters(ty.clone())),
+        ty.clone(),
         symbol(Symbol::Colon),
-        contract_ref(),
-        optional(sequence![symbol(Symbol::Equal), expr()]),
+        contract_ref(ty),
+        optional(sequence![symbol(Symbol::Equal), expr]),
     ]
     .map(
         |(_, parameters, target, _, contract, body)| ModuleItem::Impl {
@@ -132,18 +142,18 @@ fn implementation() -> Rule<ModuleItem> {
     )
 }
 
-fn type_declaration() -> Rule<TypeBody> {
+fn type_declaration(attribute: Rule<Attribute>, ty: Rule<Type>) -> Rule<TypeBody> {
     use Symbol::{CloseBrace, CloseBracket, Colon, Comma, OpenBrace, OpenBracket};
 
     let constructor = list(
         symbol(OpenBracket),
-        attributed(ty()),
+        attributed(attribute.clone(), ty.clone()),
         symbol(Comma),
         symbol(CloseBracket),
     );
     let members = list(
         symbol(OpenBrace),
-        attributed(type_member()),
+        attributed(attribute, type_member(ty)),
         symbol(Comma),
         symbol(CloseBrace),
     );
@@ -155,12 +165,12 @@ fn type_declaration() -> Rule<TypeBody> {
     })
 }
 
-fn type_member() -> Rule<TypeMember> {
+fn type_member(ty: Rule<Type>) -> Rule<TypeMember> {
     sequence![
         identifier(),
-        optional(type_parameters()),
+        optional(type_parameters(ty.clone())),
         symbol(Symbol::Colon),
-        ty(),
+        ty,
     ]
     .map(|(name, parameters, _, ty)| TypeMember {
         name,
@@ -169,18 +179,18 @@ fn type_member() -> Rule<TypeMember> {
     })
 }
 
-fn type_definition() -> Rule<TypeBody> {
+fn type_definition(attribute: Rule<Attribute>, expr: Rule<Expr>, ty: Rule<Type>) -> Rule<TypeBody> {
     use Symbol::{CloseBrace, CloseBracket, Comma, Equal, OpenBrace, OpenBracket};
 
     let constructor = list(
         symbol(OpenBracket),
-        attributed(parameter()),
+        attributed(attribute.clone(), parameter(ty.clone())),
         symbol(Comma),
         symbol(CloseBracket),
     );
     let bindings = delimited(
         symbol(OpenBrace),
-        repeated(attributed(binding_definition(expr()))),
+        repeated(attributed(attribute, binding_definition(expr, ty))),
         symbol(CloseBrace),
     );
     sequence![symbol(Equal), constructor, bindings].map(|(_, constructor, bindings)| {
@@ -191,14 +201,14 @@ fn type_definition() -> Rule<TypeBody> {
     })
 }
 
-fn binding() -> Rule<ModuleItem> {
+fn binding(expr: Rule<Expr>, ty: Rule<Type>) -> Rule<ModuleItem> {
     let declaration =
-        sequence![symbol(Symbol::Colon), ty()].map(|(_, ty)| BindingBody::Declaration(ty));
+        sequence![symbol(Symbol::Colon), ty.clone()].map(|(_, ty)| BindingBody::Declaration(ty));
     let definition =
-        sequence![symbol(Symbol::Equal), expr()].map(|(_, expr)| BindingBody::Definition(expr));
+        sequence![symbol(Symbol::Equal), expr].map(|(_, expr)| BindingBody::Definition(expr));
     sequence![
         identifier(),
-        optional(type_parameters()),
+        optional(type_parameters(ty)),
         choice([declaration, definition]),
     ]
     .map(|(name, parameters, body)| ModuleItem::Binding {

@@ -1,3 +1,4 @@
+use super::expr::Expr;
 use super::name::Identifier;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,4 +17,5 @@ pub struct Attribute {
 pub enum AttributeArg {
     Identifier(Identifier),
     String(Box<str>),
+    Expr(Box<Expr>),
 }

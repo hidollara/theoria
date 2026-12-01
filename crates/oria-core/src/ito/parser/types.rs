@@ -3,13 +3,14 @@ use super::identifier::{identifier, qualified_name};
 use super::rule::{Rule, choice, list, optional, recursive, repeated, sequence, symbol};
 use super::util::{delimited, separated};
 use crate::ito::lexer::Symbol;
-use crate::syntax::{ContractRef, NamedType, Type, TypeParameter};
+use crate::syntax::{Attribute, ContractRef, NamedType, Type, TypeParameter};
 
-pub(super) fn ty() -> Rule<Type> {
+pub(super) fn ty(attribute: Rule<Attribute>) -> Rule<Type> {
     recursive(|ty| {
+        let term = term(ty, attribute);
         let terms = sequence![
-            term(ty.clone()),
-            repeated(sequence![symbol(Symbol::Pipe), term(ty)].map(|(_, ty)| ty)),
+            term.clone(),
+            repeated(sequence![symbol(Symbol::Pipe), term].map(|(_, ty)| ty)),
         ];
         terms.map(|(first, rest)| {
             if rest.is_empty() {
@@ -20,7 +21,7 @@ pub(super) fn ty() -> Rule<Type> {
     })
 }
 
-fn term(ty: Rule<Type>) -> Rule<Type> {
+fn term(ty: Rule<Type>, attribute: Rule<Attribute>) -> Rule<Type> {
     use Symbol::{Asterisk, CloseParen, OpenParen};
 
     recursive(|term| {
@@ -29,19 +30,19 @@ fn term(ty: Rule<Type>) -> Rule<Type> {
         choice([
             array.map(|(_, element)| Type::Array(Box::new(element))),
             group.map(|inner| Type::Group(Box::new(inner))),
-            function_type(ty.clone()),
+            function_type(ty.clone(), attribute),
             named_type(ty).map(Type::Named),
         ])
     })
 }
 
-fn function_type(ty: Rule<Type>) -> Rule<Type> {
+fn function_type(ty: Rule<Type>, attribute: Rule<Attribute>) -> Rule<Type> {
     use Symbol::{CloseBracket, Comma, OpenBracket};
 
     sequence![
         list(
             symbol(OpenBracket),
-            attributed(ty.clone()),
+            attributed(attribute, ty.clone()),
             symbol(Comma),
             symbol(CloseBracket)
         ),
@@ -63,24 +64,24 @@ fn named_type(ty: Rule<Type>) -> Rule<NamedType> {
         .map(|(name, arguments)| NamedType { name, arguments })
 }
 
-pub(super) fn contract_ref() -> Rule<ContractRef> {
-    sequence![qualified_name(), optional(type_arguments(ty()))]
+pub(super) fn contract_ref(ty: Rule<Type>) -> Rule<ContractRef> {
+    sequence![qualified_name(), optional(type_arguments(ty))]
         .map(|(name, arguments)| ContractRef { name, arguments })
 }
 
-pub(super) fn type_parameters() -> Rule<Vec<TypeParameter>> {
+pub(super) fn type_parameters(ty: Rule<Type>) -> Rule<Vec<TypeParameter>> {
     list(
         symbol(Symbol::OpenAngle),
-        type_parameter(),
+        type_parameter(ty),
         symbol(Symbol::Comma),
         symbol(Symbol::CloseAngle),
     )
 }
 
-fn type_parameter() -> Rule<TypeParameter> {
+fn type_parameter(ty: Rule<Type>) -> Rule<TypeParameter> {
     let bounds = sequence![
         symbol(Symbol::Colon),
-        separated(contract_ref(), symbol(Symbol::Ampersand)),
+        separated(contract_ref(ty), symbol(Symbol::Ampersand)),
     ];
     sequence![identifier(), optional(bounds)].map(|(name, bounds)| TypeParameter {
         name,
