@@ -3,7 +3,7 @@ use crate::{Cursor, syntax};
 use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct ValueId(usize);
+pub struct ValueId(pub(super) usize);
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValueDeclaration {

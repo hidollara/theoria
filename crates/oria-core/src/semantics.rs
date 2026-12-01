@@ -1,5 +1,6 @@
 //! Name resolution for Oria syntax.
 
+mod check;
 mod source;
 mod values;
 
@@ -11,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub use self::check::{CheckError, check_bindings};
 pub use self::source::LibraryError;
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
@@ -26,7 +28,7 @@ pub enum TypeTarget {
     Parameter(usize),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     Named {
         target: TypeTarget,
