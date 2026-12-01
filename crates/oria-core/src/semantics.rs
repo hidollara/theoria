@@ -167,14 +167,24 @@ impl Error for ResolveError {}
 /// Resolve type names in binding declarations in a file and its inline modules.
 /// Each path starts in the module containing the binding.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
+    let (types, _) = resolve_binding_types_and_scope(module)?;
+    Ok(types)
+}
+
+fn resolve_binding_types_and_scope(
+    module: &syntax::Module,
+) -> Result<(BindingTypes, ModuleScope<'_>), ResolveError> {
     let mut declarations = Vec::new();
     let scope = ModuleScope::collect(module, &HashMap::new(), &mut declarations)?;
     let (bindings, modules) = resolve_module(module, &scope, &declarations, &[])?;
-    Ok(BindingTypes {
-        declarations,
-        bindings,
-        modules,
-    })
+    Ok((
+        BindingTypes {
+            declarations,
+            bindings,
+            modules,
+        },
+        scope,
+    ))
 }
 
 /// Resolve binding types in an entry file and all of its imports within `root`.
