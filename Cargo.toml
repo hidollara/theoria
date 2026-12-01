@@ -5,7 +5,7 @@ edition = "2024"
 
 [workspace]
 members = [
-    "crates/aition-core",
+    "crates/oria-core",
     "crates/theoria-geometry",
     "crates/theoria-canvas",
     "crates/theoria-text",

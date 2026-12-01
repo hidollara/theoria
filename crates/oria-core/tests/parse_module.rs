@@ -1,4 +1,4 @@
-use aition_core::{
+use oria_core::{
     Cursor, LexError, ParseError, parse, parse_from_str,
     syntax::{
         Attribute, AttributeArg, Attributed, BindingBody, BindingDefinition, Body, ContractRef,
