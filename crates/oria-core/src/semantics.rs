@@ -1,7 +1,16 @@
 //! Name resolution for Oria syntax.
 
+mod source;
+
 use crate::{Cursor, syntax};
-use std::{collections::HashMap, error::Error, fmt};
+use std::{
+    collections::HashMap,
+    error::Error,
+    fmt,
+    path::{Path, PathBuf},
+};
+
+pub use self::source::LibraryError;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeId(usize);
@@ -42,6 +51,26 @@ pub struct TypeDeclaration {
 #[derive(Debug, PartialEq, Eq)]
 pub struct BindingTypes {
     declarations: Vec<TypeDeclaration>,
+    pub bindings: Vec<BindingType>,
+    pub modules: Vec<ModuleBindings>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LibraryBindingTypes {
+    declarations: Vec<TypeDeclaration>,
+    /// The entry file is first, followed by the files it imports.
+    pub files: Vec<FileBindings>,
+}
+
+impl LibraryBindingTypes {
+    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
+        self.declarations.get(id.0)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct FileBindings {
+    pub path: PathBuf,
     pub bindings: Vec<BindingType>,
     pub modules: Vec<ModuleBindings>,
 }
@@ -88,6 +117,10 @@ pub enum ResolveError {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
+    PrivateName {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
 }
 
 impl fmt::Display for ResolveError {
@@ -96,7 +129,8 @@ impl fmt::Display for ResolveError {
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
             Self::DuplicateModule { name, .. } => write!(f, "module {name:?} is already declared"),
             Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
-            Self::UnknownModule { name, .. } => write!(f, "unknown inline module {name:?}"),
+            Self::UnknownModule { name, .. } => write!(f, "unknown module {name:?}"),
+            Self::PrivateName { name, .. } => write!(f, "{name:?} is not exported"),
             Self::TypeArgumentCount {
                 name,
                 expected,
@@ -118,8 +152,8 @@ impl Error for ResolveError {}
 /// Each path starts in the module containing the binding.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
     let mut declarations = Vec::new();
-    let scope = ModuleScope::collect(module, &mut declarations)?;
-    let (bindings, modules) = resolve_module(module, &scope, &declarations)?;
+    let scope = ModuleScope::collect(module, &HashMap::new(), &mut declarations)?;
+    let (bindings, modules) = resolve_module(module, &scope, &declarations, &[])?;
     Ok(BindingTypes {
         declarations,
         bindings,
@@ -127,19 +161,88 @@ pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, Re
     })
 }
 
+/// Resolve binding types in an entry file and all of its imports within `root`.
+/// A relative entry path is interpreted relative to `root`.
+pub fn resolve_library_binding_types(
+    root: &Path,
+    entry: &Path,
+) -> Result<LibraryBindingTypes, LibraryError> {
+    let sources = source::load(root, entry)?;
+    let mut declarations = Vec::new();
+    let mut scopes = Vec::new();
+    for source in &sources {
+        scopes.push(
+            ModuleScope::collect(&source.module, &source.imports, &mut declarations).map_err(
+                |cause| LibraryError::Resolve {
+                    path: source.path.clone(),
+                    cause,
+                },
+            )?,
+        );
+    }
+    let mut files = Vec::new();
+    for (source, scope) in sources.iter().zip(&scopes) {
+        let (bindings, modules) = resolve_module(&source.module, scope, &declarations, &scopes)
+            .map_err(|cause| LibraryError::Resolve {
+                path: source.path.clone(),
+                cause,
+            })?;
+        files.push(FileBindings {
+            path: source.path.clone(),
+            bindings,
+            modules,
+        });
+    }
+    Ok(LibraryBindingTypes {
+        declarations,
+        files,
+    })
+}
+
 #[derive(Default)]
 struct ModuleScope<'a> {
-    types: HashMap<&'a str, TypeId>,
-    modules: HashMap<&'a str, ModuleScope<'a>>,
+    types: HashMap<&'a str, Visibility<TypeId>>,
+    modules: HashMap<&'a str, Visibility<ModuleTarget<'a>>>,
+}
+
+struct Visibility<T> {
+    target: T,
+    exported: bool,
+}
+
+enum ModuleTarget<'a> {
+    Inline(ModuleScope<'a>),
+    File(usize),
+}
+
+impl<T> Visibility<T> {
+    fn visible_from(
+        &self,
+        name: &syntax::Identifier,
+        other_file: bool,
+    ) -> Result<&T, ResolveError> {
+        if other_file && !self.exported {
+            return Err(ResolveError::PrivateName {
+                name: name.as_str().into(),
+                cursor: name.cursor,
+            });
+        }
+        Ok(&self.target)
+    }
 }
 
 impl<'a> ModuleScope<'a> {
     fn collect(
         module: &'a syntax::Module,
+        imports: &HashMap<usize, usize>,
         declarations: &mut Vec<TypeDeclaration>,
     ) -> Result<Self, ResolveError> {
         let mut scope = Self::default();
         for item in &module.items {
+            let exported = item
+                .attributes
+                .iter()
+                .any(|attr| attr.name.as_str() == "export" && attr.argument.is_none());
             match &item.item {
                 syntax::ModuleItem::TypeDeclaration {
                     name, parameters, ..
@@ -149,7 +252,13 @@ impl<'a> ModuleScope<'a> {
                 } => {
                     if scope
                         .types
-                        .insert(name.as_str(), TypeId(declarations.len()))
+                        .insert(
+                            name.as_str(),
+                            Visibility {
+                                target: TypeId(declarations.len()),
+                                exported,
+                            },
+                        )
                         .is_some()
                     {
                         return Err(ResolveError::DuplicateType {
@@ -162,21 +271,40 @@ impl<'a> ModuleScope<'a> {
                         parameter_count: parameters.as_deref().unwrap_or_default().len(),
                     });
                 }
-                syntax::ModuleItem::Module { name, body } => {
-                    let std::collections::hash_map::Entry::Vacant(entry) =
-                        scope.modules.entry(name.as_str())
-                    else {
-                        return Err(ResolveError::DuplicateModule {
-                            name: name.as_str().into(),
-                            cursor: name.cursor,
-                        });
-                    };
-                    entry.insert(Self::collect(body, declarations)?);
+                syntax::ModuleItem::Module { name, body } => scope.insert_module(
+                    name,
+                    ModuleTarget::Inline(Self::collect(body, imports, declarations)?),
+                    exported,
+                )?,
+                syntax::ModuleItem::ExternalModule { name } => {
+                    if let Some(id) = name.cursor.and_then(|cursor| imports.get(&cursor.offset)) {
+                        scope.insert_module(name, ModuleTarget::File(*id), exported)?;
+                    }
                 }
                 _ => {}
             }
         }
         Ok(scope)
+    }
+
+    fn insert_module(
+        &mut self,
+        name: &'a syntax::Identifier,
+        target: ModuleTarget<'a>,
+        exported: bool,
+    ) -> Result<(), ResolveError> {
+        if self
+            .modules
+            .insert(name.as_str(), Visibility { target, exported })
+            .is_some()
+        {
+            Err(ResolveError::DuplicateModule {
+                name: name.as_str().into(),
+                cursor: name.cursor,
+            })
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -184,6 +312,7 @@ fn resolve_module(
     module: &syntax::Module,
     scope: &ModuleScope<'_>,
     declarations: &[TypeDeclaration],
+    file_scopes: &[ModuleScope<'_>],
 ) -> Result<(Vec<BindingType>, Vec<ModuleBindings>), ResolveError> {
     let mut bindings = Vec::new();
     let mut modules = Vec::new();
@@ -200,11 +329,14 @@ fn resolve_module(
                     parameters.as_deref().unwrap_or_default(),
                     scope,
                     declarations,
+                    file_scopes,
                 )?,
             }),
             syntax::ModuleItem::Module { name, body } => {
-                let (bindings, children) =
-                    resolve_module(body, &scope.modules[name.as_str()], declarations)?;
+                let ModuleTarget::Inline(child) = &scope.modules[name.as_str()].target else {
+                    unreachable!("an inline module has an inline scope");
+                };
+                let (bindings, children) = resolve_module(body, child, declarations, file_scopes)?;
                 modules.push(ModuleBindings {
                     name: name.as_str().into(),
                     bindings,
@@ -222,8 +354,9 @@ fn resolve_type(
     parameters: &[syntax::TypeParameter],
     scope: &ModuleScope<'_>,
     declarations: &[TypeDeclaration],
+    file_scopes: &[ModuleScope<'_>],
 ) -> Result<Type, ResolveError> {
-    let resolve = |ty| resolve_type(ty, parameters, scope, declarations);
+    let resolve = |ty| resolve_type(ty, parameters, scope, declarations, file_scopes);
     Ok(match ty {
         syntax::Type::Named(named) => {
             let (name, path) = named
@@ -232,13 +365,21 @@ fn resolve_type(
                 .split_last()
                 .expect("a name has at least one identifier");
             let mut target_scope = scope;
+            let mut other_file = false;
             for part in path {
-                target_scope = target_scope.modules.get(part.as_str()).ok_or_else(|| {
+                let module = target_scope.modules.get(part.as_str()).ok_or_else(|| {
                     ResolveError::UnknownModule {
                         name: part.as_str().into(),
                         cursor: part.cursor,
                     }
                 })?;
+                target_scope = match module.visible_from(part, other_file)? {
+                    ModuleTarget::Inline(scope) => scope,
+                    ModuleTarget::File(id) => {
+                        other_file = true;
+                        &file_scopes[*id]
+                    }
+                };
             }
             let parameters = if path.is_empty() { parameters } else { &[] };
             let (target, expected) = if let Some(index) = parameters
@@ -246,7 +387,8 @@ fn resolve_type(
                 .position(|p| p.name.as_str() == name.as_str())
             {
                 (TypeTarget::Parameter(index), 0)
-            } else if let Some(id) = target_scope.types.get(name.as_str()) {
+            } else if let Some(entry) = target_scope.types.get(name.as_str()) {
+                let id = entry.visible_from(name, other_file)?;
                 (
                     TypeTarget::Declaration(*id),
                     declarations[id.0].parameter_count,
