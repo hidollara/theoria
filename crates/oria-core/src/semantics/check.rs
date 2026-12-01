@@ -94,6 +94,11 @@ pub enum CheckError {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
+    ConflictingLambdaRequirements {
+        name: Box<str>,
+        requirements: Vec<String>,
+        cursor: Option<Cursor>,
+    },
     CannotInferTypeArgument {
         parameter: Box<str>,
         cursor: Option<Cursor>,
@@ -108,6 +113,17 @@ pub enum CheckError {
         construct: &'static str,
         cursor: Option<Cursor>,
     },
+}
+
+impl CheckError {
+    fn needs_expected_type(&self) -> bool {
+        matches!(
+            self,
+            Self::CannotInferArrayElement { .. }
+                | Self::CannotInferLambdaParameter { .. }
+                | Self::CannotInferTypeArgument { .. }
+        )
+    }
 }
 
 impl fmt::Display for CheckError {
@@ -133,6 +149,15 @@ impl fmt::Display for CheckError {
             }
             Self::CannotInferLambdaParameter { name, .. } => {
                 write!(f, "cannot infer the type of lambda parameter {name:?}")
+            }
+            Self::ConflictingLambdaRequirements {
+                name, requirements, ..
+            } => {
+                write!(
+                    f,
+                    "lambda parameter {name:?} must satisfy {}",
+                    requirements.join(" and ")
+                )
             }
             Self::CannotInferTypeArgument { parameter, .. } => {
                 write!(f, "cannot infer type argument {parameter:?}")
@@ -206,6 +231,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         bindings,
         value_ids,
         local_types: HashMap::new(),
+        lambda_requirements: HashMap::new(),
     };
     for index in 0..checker.bindings.len() {
         let binding = &checker.bindings[index];
@@ -250,6 +276,7 @@ struct Checker<'a> {
     bindings: Vec<Binding<'a>>,
     value_ids: HashMap<*const syntax::Identifier, ValueId>,
     local_types: HashMap<ValueId, Type>,
+    lambda_requirements: HashMap<ValueId, Vec<Type>>,
 }
 
 impl Checker<'_> {
@@ -304,7 +331,20 @@ impl Checker<'_> {
                 let id = self.value_ids[&ptr::from_ref(&name.name)];
                 let ty = match self.local_types.get(&id) {
                     Some(ty) => ty.clone(),
-                    None => self.infer_binding(id.0, cursor)?,
+                    None => {
+                        if let Some(requirements) = self.lambda_requirements.get_mut(&id) {
+                            let ty = expected.cloned().ok_or_else(|| {
+                                CheckError::CannotInferLambdaParameter {
+                                    name: name.name.as_str().into(),
+                                    cursor,
+                                }
+                            })?;
+                            requirements.push(ty.clone());
+                            ty
+                        } else {
+                            self.infer_binding(id.0, cursor)?
+                        }
+                    }
                 };
                 TypedExpr {
                     ty,
@@ -353,11 +393,12 @@ impl Checker<'_> {
                         cursor,
                     });
                 }
-                let arguments = parameters
-                    .iter()
-                    .zip(arguments)
-                    .map(|(expected, argument)| self.infer_expr(argument, Some(expected), cursor))
-                    .collect::<Result<_, _>>()?;
+                let arguments = self.check_each(
+                    parameters.iter().zip(arguments),
+                    |checker, (expected, argument)| {
+                        checker.infer_expr(argument, Some(expected), cursor)
+                    },
+                )?;
                 TypedExpr {
                     ty: result.as_ref().clone(),
                     kind: ExprKind::Call {
@@ -394,6 +435,30 @@ impl Checker<'_> {
             });
         }
         Ok(())
+    }
+
+    fn check_each<T>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+        mut check: impl FnMut(&mut Self, T) -> Result<TypedExpr, CheckError>,
+    ) -> Result<Vec<TypedExpr>, CheckError> {
+        let mut checked = Vec::new();
+        let mut pending = None;
+        for item in items {
+            match check(self, item) {
+                Ok(expr) => checked.push(expr),
+                Err(error)
+                    if !self.lambda_requirements.is_empty() && error.needs_expected_type() =>
+                {
+                    pending.get_or_insert(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if let Some(error) = pending {
+            return Err(error);
+        }
+        Ok(checked)
     }
 
     fn infer_lambda(
@@ -434,31 +499,38 @@ impl Checker<'_> {
                         cursor,
                     });
                 }
-                ty
+                Some(ty)
             } else {
-                expected
-                    .cloned()
-                    .ok_or_else(|| CheckError::CannotInferLambdaParameter {
-                        name: parameter.name.as_str().into(),
-                        cursor,
-                    })?
+                expected.cloned()
             };
             parameters.push(self.value_ids[&ptr::from_ref(&parameter.name)]);
             parameter_types.push(ty);
         }
 
         for (&id, ty) in parameters.iter().zip(&parameter_types) {
-            self.local_types.insert(id, ty.clone());
+            if let Some(ty) = ty {
+                self.local_types.insert(id, ty.clone());
+            }
         }
-        let body = self.infer_expr(&lambda.body, expected_result, cursor);
+        let body = self.check_lambda_body(
+            lambda,
+            &parameters,
+            &mut parameter_types,
+            expected_result,
+            cursor,
+        );
         for id in &parameters {
             self.local_types.remove(id);
+            self.lambda_requirements.remove(id);
         }
         let body = body?;
         let result = expected_result.unwrap_or(&body.ty).clone();
         Ok(TypedExpr {
             ty: Type::Function {
-                parameters: parameter_types,
+                parameters: parameter_types
+                    .into_iter()
+                    .map(|ty| ty.expect("each lambda parameter has a type"))
+                    .collect(),
                 result: Box::new(result),
             },
             kind: ExprKind::Lambda {
@@ -468,6 +540,69 @@ impl Checker<'_> {
         })
     }
 
+    fn check_lambda_body(
+        &mut self,
+        lambda: &syntax::Lambda,
+        parameters: &[ValueId],
+        parameter_types: &mut [Option<Type>],
+        expected_result: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        if parameter_types.iter().any(Option::is_none) {
+            for (&id, ty) in parameters.iter().zip(parameter_types.iter()) {
+                if ty.is_none() {
+                    self.lambda_requirements.insert(id, Vec::new());
+                }
+            }
+            // Discard the probe's expression. Only its requirements are used in the final check.
+            if let Err(error) = self.infer_expr(&lambda.body, expected_result, cursor)
+                && !error.needs_expected_type()
+            {
+                return Err(error);
+            }
+            for ((&id, ty), parameter) in parameters
+                .iter()
+                .zip(parameter_types)
+                .zip(&lambda.parameters)
+            {
+                if let Some(requirements) = self.lambda_requirements.remove(&id) {
+                    let ty_resolved = self.parameter_type(&parameter.item.name, requirements)?;
+                    self.local_types.insert(id, ty_resolved.clone());
+                    *ty = Some(ty_resolved);
+                }
+            }
+        }
+        self.infer_expr(&lambda.body, expected_result, cursor)
+    }
+
+    fn parameter_type(
+        &self,
+        name: &syntax::Identifier,
+        requirements: Vec<Type>,
+    ) -> Result<Type, CheckError> {
+        let Some((first, rest)) = requirements.split_first() else {
+            return Err(CheckError::CannotInferLambdaParameter {
+                name: name.as_str().into(),
+                cursor: name.cursor,
+            });
+        };
+        let mut alternatives = Vec::new();
+        collect_alternatives(&mut alternatives, first.clone());
+        alternatives.retain(|candidate| {
+            rest.iter()
+                .all(|required| is_assignable(candidate, required))
+        });
+        match alternatives.len() {
+            0 => Err(CheckError::ConflictingLambdaRequirements {
+                name: name.as_str().into(),
+                requirements: requirements.iter().map(|ty| self.describe(ty)).collect(),
+                cursor: name.cursor,
+            }),
+            1 => Ok(alternatives.remove(0)),
+            _ => Ok(Type::Union(alternatives)),
+        }
+    }
+
     fn infer_array(
         &mut self,
         items: &[syntax::Expr],
@@ -475,10 +610,9 @@ impl Checker<'_> {
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         if let Some(Type::Array(element)) = expected {
-            let items = items
-                .iter()
-                .map(|item| self.infer_expr(item, Some(element), cursor))
-                .collect::<Result<_, _>>()?;
+            let items = self.check_each(items, |checker, item| {
+                checker.infer_expr(item, Some(element), cursor)
+            })?;
             return Ok(TypedExpr {
                 ty: Type::Array(element.clone()),
                 kind: ExprKind::Array(items),
@@ -489,10 +623,9 @@ impl Checker<'_> {
         }
 
         let mut alternatives = Vec::new();
-        let items = items
-            .iter()
-            .map(|item| self.infer_expr(item, None, cursor))
-            .collect::<Result<Vec<_>, _>>()?;
+        let items = self.check_each(items, |checker, item| {
+            checker.infer_expr(item, None, cursor)
+        })?;
         for item in &items {
             collect_alternatives(&mut alternatives, item.ty.clone());
         }
@@ -690,6 +823,120 @@ mod tests {
             Err(CheckError::CannotInferLambdaParameter {
                 name: "x".into(),
                 cursor: Some(Cursor::default().advanced("id = [".chars())),
+            })
+        );
+    }
+
+    #[test]
+    fn a_lambda_parameter_accepts_every_alternative_allowed_by_its_use() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Height: {}
+             type Canvas: {}
+             draw: [Width | Height] Canvas
+             render = [x] draw(x)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let ty = |index| Type::Named {
+            target: TypeTarget::Declaration(TypeId(index)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            checked.bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![Type::Union(vec![ty(0), ty(1)])],
+                result: Box::new(ty(2)),
+            }
+        );
+    }
+
+    #[test]
+    fn a_lambda_parameter_uses_the_intersection_of_body_requirements() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Height: {}
+             type Depth: {}
+             draw: [Width | Height] Width
+             measure: [Height | Depth] Depth
+             f = [x] *(x, draw(x), measure(x))",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let ty = |index| Type::Named {
+            target: TypeTarget::Declaration(TypeId(index)),
+            arguments: vec![],
+        };
+        let result = Type::Array(Box::new(Type::Union(vec![ty(1), ty(0), ty(2)])));
+        assert_eq!(
+            checked.bindings[2].body,
+            CheckedBindingBody::Definition(TypedExpr {
+                ty: Type::Function {
+                    parameters: vec![ty(1)],
+                    result: Box::new(result.clone()),
+                },
+                kind: ExprKind::Lambda {
+                    parameters: vec![ValueId(3)],
+                    body: Box::new(TypedExpr {
+                        ty: result,
+                        kind: ExprKind::Array(vec![
+                            TypedExpr {
+                                ty: ty(1),
+                                kind: ExprKind::Reference(ValueId(3)),
+                            },
+                            TypedExpr {
+                                ty: ty(0),
+                                kind: ExprKind::Call {
+                                    callee: Box::new(TypedExpr {
+                                        ty: Type::Function {
+                                            parameters: vec![Type::Union(vec![ty(0), ty(1)])],
+                                            result: Box::new(ty(0)),
+                                        },
+                                        kind: ExprKind::Reference(ValueId(0)),
+                                    }),
+                                    type_arguments: vec![],
+                                    arguments: vec![TypedExpr {
+                                        ty: ty(1),
+                                        kind: ExprKind::Reference(ValueId(3)),
+                                    }],
+                                },
+                            },
+                            TypedExpr {
+                                ty: ty(2),
+                                kind: ExprKind::Call {
+                                    callee: Box::new(TypedExpr {
+                                        ty: Type::Function {
+                                            parameters: vec![Type::Union(vec![ty(1), ty(2)])],
+                                            result: Box::new(ty(2)),
+                                        },
+                                        kind: ExprKind::Reference(ValueId(1)),
+                                    }),
+                                    type_arguments: vec![],
+                                    arguments: vec![TypedExpr {
+                                        ty: ty(1),
+                                        kind: ExprKind::Reference(ValueId(3)),
+                                    }],
+                                },
+                            },
+                        ]),
+                    }),
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn disjoint_body_requirements_are_reported_at_the_parameter() {
+        let text = "type Width: {}\ntype Height: {}\ndraw: [Width] Width\nmeasure: [Height] Height\nf = [x] *(draw(x), measure(x))";
+        let module = parse_from_str(text).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::ConflictingLambdaRequirements {
+                name: "x".into(),
+                requirements: vec!["Width".into(), "Height".into()],
+                cursor: Some(
+                    Cursor::default().advanced(text[..text.find("[x]").unwrap() + 1].chars())
+                ),
             })
         );
     }
