@@ -1,27 +1,71 @@
 mod tag;
 
-use self::tag::tag;
+use self::tag::TAG_AFTER_OPEN;
 use super::attribute::attributed;
-use super::identifier::identifier;
-use super::rule::{Rule, choice, list, optional, recursive, repeated, sequence, symbol};
-use super::types::{ty, type_arguments, type_parameters};
-use super::util::{delimited, string};
-use crate::ito::lexer::Symbol::*;
-use crate::syntax::{BindingDefinition, Body, Expr, Lambda, NameReference, Parameter};
+use super::identifier::IDENTIFIER;
+use super::rule::{
+    ASTERISK, CLOSE_BRACE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, DOT, EQUAL, OPEN_ANGLE,
+    OPEN_BRACE, OPEN_BRACKET, OPEN_PAREN, QUESTION, Rule, choice, list, map, optional, repeated,
+    sequence,
+};
+use super::types::{TYPE, TYPE_ARGUMENTS, TYPE_PARAMETERS};
+use super::util::{STRING, delimited};
+use crate::syntax::{Attributed, BindingDefinition, Body, Expr, Lambda, NameReference, Parameter};
 
 enum Operation {
     Member(NameReference),
     Call(Vec<Expr>),
 }
 
-pub(super) fn expr() -> Rule<Expr> {
-    recursive(|expr| {
+pub(super) static EXPR: &dyn Rule<Output = Expr> = &{
+    static BODY_CANDIDATE: &dyn Rule<Output = Expr> = &{ map(&BODY, Expr::Body) };
+    static ARRAY_CANDIDATE: &dyn Rule<Output = Expr> = &{
+        map(
+            sequence![ASTERISK, list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN)],
+            |(_, items)| Expr::Array(items),
+        )
+    };
+    static TAG_CANDIDATE: &dyn Rule<Output = Expr> = &{
+        map(sequence![OPEN_ANGLE, &TAG_AFTER_OPEN], |(_, tag)| {
+            Expr::Tag(tag)
+        })
+    };
+    static TYPE_MATCH_CANDIDATE: &dyn Rule<Output = Expr> = &{
+        map(
+            sequence![
+                QUESTION,
+                list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN),
+                list(OPEN_BRACKET, &LAMBDA, COMMA, CLOSE_BRACKET),
+            ],
+            |(_, arguments, branches)| Expr::Match {
+                arguments,
+                branches,
+            },
+        )
+    };
+    let term = choice([
+        &map(&NAME_REFERENCE, Expr::Name),
+        &LITERAL,
+        &BODY_CANDIDATE,
+        &map(&LAMBDA, Expr::Lambda),
+        &ARRAY_CANDIDATE,
+        &TAG_CANDIDATE,
+        &TYPE_MATCH_CANDIDATE,
+    ]);
+    static MEMBER_CANDIDATE: &dyn Rule<Output = Operation> = &{
+        map(sequence![DOT, &NAME_REFERENCE], |(_, name)| {
+            Operation::Member(name)
+        })
+    };
+    static CALL_CANDIDATE: &dyn Rule<Output = Operation> =
+        &{ map(list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN), Operation::Call) };
+    map(
         sequence![
-            term(expr.clone()),
-            repeated(choice([member(), call(expr)])),
-            optional(sequence![symbol(Colon), ty()]),
-        ]
-        .map(|(term, operations, annotation)| {
+            term,
+            repeated(choice([&MEMBER_CANDIDATE, &CALL_CANDIDATE])),
+            optional(sequence![COLON, &TYPE])
+        ],
+        |(term, operations, annotation)| {
             let expr = operations.into_iter().fold(term, |base, op| match op {
                 Operation::Member(name) => Expr::Member {
                     base: Box::new(base),
@@ -39,118 +83,55 @@ pub(super) fn expr() -> Rule<Expr> {
                 },
                 None => expr,
             }
-        })
-    })
-}
+        },
+    )
+};
 
-fn term(expr: Rule<Expr>) -> Rule<Expr> {
-    choice([
-        name_reference().map(Expr::Name),
-        literal(),
-        body(expr.clone()).map(Expr::Body),
-        lambda(expr.clone()).map(Expr::Lambda),
-        array(expr.clone()),
-        tag(expr.clone()),
-        type_match(expr),
-    ])
-}
+static NAME_REFERENCE: &dyn Rule<Output = NameReference> = &map(
+    sequence![&IDENTIFIER, optional(&TYPE_ARGUMENTS)],
+    |(name, type_arguments)| NameReference {
+        name,
+        type_arguments,
+    },
+);
 
-fn name_reference() -> Rule<NameReference> {
-    sequence![identifier(), optional(type_arguments(ty()))].map(|(name, type_arguments)| {
-        NameReference {
-            name,
-            type_arguments,
-        }
-    })
-}
+static LITERAL: &dyn Rule<Output = Expr> = &map(&STRING, Expr::Literal);
 
-fn literal() -> Rule<Expr> {
-    string().map(Expr::Literal)
-}
-
-fn array(expr: Rule<Expr>) -> Rule<Expr> {
-    sequence![
-        symbol(Asterisk),
-        list(symbol(OpenParen), expr, symbol(Comma), symbol(CloseParen)),
-    ]
-    .map(|(_, items)| Expr::Array(items))
-}
-
-fn type_match(expr: Rule<Expr>) -> Rule<Expr> {
-    sequence![
-        symbol(Question),
-        list(
-            symbol(OpenParen),
-            expr.clone(),
-            symbol(Comma),
-            symbol(CloseParen)
-        ),
-        list(
-            symbol(OpenBracket),
-            lambda(expr),
-            symbol(Comma),
-            symbol(CloseBracket)
-        ),
-    ]
-    .map(|(_, arguments, branches)| Expr::Match {
-        arguments,
-        branches,
-    })
-}
-
-fn member() -> Rule<Operation> {
-    sequence![symbol(Dot), name_reference()].map(|(_, name)| Operation::Member(name))
-}
-
-fn call(expr: Rule<Expr>) -> Rule<Operation> {
-    list(symbol(OpenParen), expr, symbol(Comma), symbol(CloseParen)).map(Operation::Call)
-}
-
-fn body(expr: Rule<Expr>) -> Rule<Body> {
+static BODY: &dyn Rule<Output = Body> = &{
+    let result = delimited(OPEN_PAREN, &EXPR, CLOSE_PAREN);
     let bindings = optional(delimited(
-        symbol(OpenBrace),
-        repeated(attributed(binding_definition(expr.clone()))),
-        symbol(CloseBrace),
+        OPEN_BRACE,
+        repeated(&BINDING_DEFINITION),
+        CLOSE_BRACE,
     ));
-    let result = delimited(symbol(OpenParen), expr, symbol(CloseParen));
-    sequence![result, bindings].map(|(result, bindings)| Body {
+    map(sequence![result, bindings], |(result, bindings)| Body {
         result: Box::new(result),
         bindings,
     })
-}
+};
 
-pub(super) fn binding_definition(expr: Rule<Expr>) -> Rule<BindingDefinition> {
-    sequence![
-        identifier(),
-        optional(type_parameters()),
-        symbol(Equal),
-        expr
-    ]
-    .map(|(name, parameters, _, expr)| BindingDefinition {
-        name,
-        parameters,
-        expr,
-    })
-}
-
-fn lambda(expr: Rule<Expr>) -> Rule<Lambda> {
-    let parameters = list(
-        symbol(OpenBracket),
-        attributed(parameter()),
-        symbol(Comma),
-        symbol(CloseBracket),
-    );
-    sequence![parameters, expr].map(|(parameters, body)| Lambda {
+static LAMBDA: &dyn Rule<Output = Lambda> = &{
+    let parameters = list(OPEN_BRACKET, &PARAMETER, COMMA, CLOSE_BRACKET);
+    map(sequence![parameters, &EXPR], |(parameters, body)| Lambda {
         parameters,
         body: Box::new(body),
     })
-}
+};
 
-pub(super) fn parameter() -> Rule<Parameter> {
-    sequence![identifier(), optional(sequence![symbol(Colon), ty()])].map(|(name, annotation)| {
-        Parameter {
+pub(super) static BINDING_DEFINITION: &dyn Rule<Output = Attributed<BindingDefinition>> =
+    &attributed(map(
+        sequence![&IDENTIFIER, optional(&TYPE_PARAMETERS), EQUAL, &EXPR],
+        |(name, parameters, _, expr)| BindingDefinition {
             name,
-            ty: annotation.map(|(_, ty)| ty),
-        }
-    })
-}
+            parameters,
+            expr,
+        },
+    ));
+
+pub(super) static PARAMETER: &dyn Rule<Output = Attributed<Parameter>> = &attributed(map(
+    sequence![&IDENTIFIER, optional(sequence![COLON, &TYPE])],
+    |(name, annotation)| Parameter {
+        name,
+        ty: annotation.map(|(_, ty)| ty),
+    },
+));

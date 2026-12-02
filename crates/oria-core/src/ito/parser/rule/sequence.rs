@@ -1,20 +1,37 @@
-use super::Rule;
+use super::{Rule, sealed};
+use crate::ito::ParseError;
+use crate::ito::lexer::Lexer;
 
-pub fn pair<A: 'static, B: 'static>(left: Rule<A>, right: Rule<B>) -> Rule<(A, B)> {
-    Rule::new(move |tokens| Ok((left.apply(tokens)?, right.apply(tokens)?)))
+pub struct Then<A, B>(A, B);
+
+pub const fn then<A: Rule, B: Rule>(left: A, right: B) -> Then<A, B> {
+    Then(left, right)
 }
 
-/// Build nested pairs and unpack their values into one flat tuple.
+impl<A: Rule, B: Rule> sealed::Sealed for Then<A, B> {}
+impl<A: Rule, B: Rule> Rule for Then<A, B> {
+    type Output = (A::Output, B::Output);
+
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<Self::Output, ParseError> {
+        Ok((self.0.apply(tokens)?, self.1.apply(tokens)?))
+    }
+}
+
 macro_rules! sequence {
-    (@pairs $rule:expr, $pattern:pat, [$($values:ident),+];) => {
-        $rule.map(|$pattern| ($($values,)+))
+    (@build $last:expr) => { $last };
+    (@build $first:expr, $($rest:expr),+) => {
+        $crate::ito::parser::rule::sequence::then($first, sequence!(@build $($rest),+))
     };
-    (@pairs $rule:expr, $pattern:pat, [$($values:ident),+]; $next:expr $(, $rest:expr)*) => {
-        sequence!(@pairs $crate::ito::parser::rule::sequence::pair($rule, $next),
-            ($pattern, next), [$($values,)+ next]; $($rest),*)
+    (@flatten $tail:ident, [$($values:ident,)*]; $last:expr) => {
+        ($($values,)* $tail)
     };
+    (@flatten $tuple:ident, [$($values:ident,)*]; $first:expr, $($rest:expr),+) => {{
+        let (head, tail) = $tuple;
+        sequence!(@flatten tail, [$($values,)* head,]; $($rest),+)
+    }};
     ($first:expr, $($rest:expr),+ $(,)?) => {
-        sequence!(@pairs $first, first, [first]; $($rest),+)
+        $crate::ito::parser::rule::map(sequence!(@build $first, $($rest),+),
+            |values| sequence!(@flatten values, []; $first, $($rest),+))
     };
 }
 
