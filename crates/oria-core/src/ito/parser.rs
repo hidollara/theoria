@@ -13,13 +13,12 @@ use super::lexer::Lexer;
 use crate::input::Input;
 use crate::syntax::Module;
 
-use self::rule::{eoi, sequence};
+use self::rule::{EOI, Rule, map, sequence};
 
 pub use self::error::ParseError;
 
+static FILE: &dyn Rule<Output = Module> = &map(sequence![&module::BODY, EOI], |(body, ())| body);
+
 pub(crate) fn parse<'s>(mut input: impl Input<'s>) -> Result<Module, ParseError> {
-    let mut lexer = Lexer::new(&mut input);
-    let file = sequence![module::body(), eoi()];
-    let (body, ()) = file.apply(&mut lexer)?;
-    Ok(body)
+    FILE.apply(&mut Lexer::new(&mut input))
 }

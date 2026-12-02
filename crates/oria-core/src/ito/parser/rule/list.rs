@@ -1,28 +1,39 @@
-use super::{Rule, optional};
+use super::optional::apply_optional;
+use super::{Rule, sealed};
+use crate::ito::ParseError;
+use crate::ito::lexer::Lexer;
+
+pub struct List<A, T, S, B>(A, T, S, B);
 
 /// Read a delimited list, allowing a separator immediately before the closing delimiter.
-pub fn list<A: 'static, T: 'static, S: 'static, B: 'static>(
-    open: Rule<A>,
-    item: Rule<T>,
-    separator: Rule<S>,
-    close: Rule<B>,
-) -> Rule<Vec<T>> {
-    let optional_close = optional(close.clone());
-    let separator = optional(separator);
-    Rule::new(move |tokens| {
+pub const fn list<A: Rule, T: Rule, S: Rule, B: Rule>(
+    open: A,
+    item: T,
+    separator: S,
+    close: B,
+) -> List<A, T, S, B> {
+    List(open, item, separator, close)
+}
+
+impl<A: Rule, T: Rule, S: Rule, B: Rule> sealed::Sealed for List<A, T, S, B> {}
+impl<A: Rule, T: Rule, S: Rule, B: Rule> Rule for List<A, T, S, B> {
+    type Output = Vec<T::Output>;
+
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<Self::Output, ParseError> {
+        let Self(open, item, separator, close) = self;
         open.apply(tokens)?;
         let mut items = Vec::new();
-        while optional_close.apply(tokens)?.is_none() {
+        while apply_optional(close, tokens)?.is_none() {
             let start = tokens.cursor();
             items.push(item.apply(tokens)?);
-            if separator.apply(tokens)?.is_none() {
+            if apply_optional(separator, tokens)?.is_none() {
                 close.apply(tokens)?;
                 break;
             }
             assert!(tokens.cursor() != start, "a list step must consume a token");
         }
         Ok(items)
-    })
+    }
 }
 
 #[cfg(test)]
@@ -30,20 +41,14 @@ mod tests {
     use super::list;
     use crate::input::StrInput;
     use crate::ito::Cursor;
-    use crate::ito::lexer::{Lexer, Symbol};
+    use crate::ito::lexer::Lexer;
     use crate::ito::parser::ParseError;
-    use crate::ito::parser::rule::{sequence, symbol, word};
+    use crate::ito::parser::rule::Rule;
+    use crate::ito::parser::rule::{CLOSE_BRACKET, OPEN_BRACKET, PIPE, WORD, sequence};
 
     #[test]
     fn pipe_can_separate_items_and_trail_the_last_one() {
-        use Symbol::{CloseBracket, OpenBracket, Pipe};
-
-        let words = list(
-            symbol(OpenBracket),
-            word(),
-            symbol(Pipe),
-            symbol(CloseBracket),
-        );
+        let words = list(OPEN_BRACKET, WORD, PIPE, CLOSE_BRACKET);
         let mut input = StrInput::new("[a|b|]");
         let items = words.apply(&mut Lexer::new(&mut input)).unwrap();
         assert_eq!(
@@ -57,10 +62,8 @@ mod tests {
 
     #[test]
     fn a_trailing_separator_must_match_the_whole_rule() {
-        use Symbol::{CloseBracket, OpenBracket, Pipe};
-
-        let separator = sequence![symbol(Pipe), symbol(Pipe)];
-        let words = list(symbol(OpenBracket), word(), separator, symbol(CloseBracket));
+        let separator = sequence![PIPE, PIPE];
+        let words = list(OPEN_BRACKET, WORD, separator, CLOSE_BRACKET);
         let mut input = StrInput::new("[a||]");
         assert_eq!(
             words.apply(&mut Lexer::new(&mut input)).unwrap(),

@@ -1,24 +1,28 @@
 use super::error::ParseError;
-use super::rule::{Rule, quoted_text, repeated, sequence};
+use super::rule::{QUOTED_TEXT, Rule, map, repeated, sequence, try_map};
 use crate::ito::Cursor;
 
-pub(super) fn delimited<A: 'static, T: 'static, B: 'static>(
-    open: Rule<A>,
-    body: Rule<T>,
-    close: Rule<B>,
-) -> Rule<T> {
-    sequence![open, body, close].map(|(_, body, _)| body)
+pub(super) const fn delimited<A: Rule, T: Rule, B: Rule>(
+    open: A,
+    body: T,
+    close: B,
+) -> impl Rule<Output = T::Output> {
+    map(sequence![open, body, close], |(_, body, _)| body)
 }
 
 /// Read one or more items with a separator between adjacent items.
-pub(super) fn separated<T: 'static, S: 'static>(item: Rule<T>, separator: Rule<S>) -> Rule<Vec<T>> {
-    let rest = repeated(sequence![separator, item.clone()].map(|(_, value)| value));
-    sequence![item, rest].map(|(first, rest)| std::iter::once(first).chain(rest).collect())
+pub(super) const fn separated<T: Rule + Copy, S: Rule>(
+    item: T,
+    separator: S,
+) -> impl Rule<Output = Vec<T::Output>> {
+    let rest = repeated(map(sequence![separator, item], |(_, value)| value));
+    map(sequence![item, rest], |(first, rest)| {
+        std::iter::once(first).chain(rest).collect()
+    })
 }
 
-pub(super) fn string() -> Rule<Box<str>> {
-    quoted_text().try_map(|(text, cursor)| decode_string(&text, cursor))
-}
+pub(super) static STRING: &dyn Rule<Output = Box<str>> =
+    &try_map(QUOTED_TEXT, |(text, cursor)| decode_string(&text, cursor));
 
 fn decode_string(text: &str, start: Cursor) -> Result<Box<str>, ParseError> {
     let mut decoded = String::with_capacity(text.len());
@@ -50,19 +54,14 @@ mod tests {
     use super::{delimited, separated};
     use crate::input::StrInput;
     use crate::ito::Cursor;
-    use crate::ito::lexer::{Lexer, Symbol};
+    use crate::ito::lexer::Lexer;
     use crate::ito::parser::ParseError;
-    use crate::ito::parser::rule::{symbol, word};
+    use crate::ito::parser::rule::Rule;
+    use crate::ito::parser::rule::{CLOSE_BRACKET, OPEN_BRACKET, PIPE, WORD};
 
     #[test]
     fn between_requires_an_item_after_the_separator() {
-        use Symbol::{CloseBracket, OpenBracket, Pipe};
-
-        let words = delimited(
-            symbol(OpenBracket),
-            separated(word(), symbol(Pipe)),
-            symbol(CloseBracket),
-        );
+        let words = delimited(OPEN_BRACKET, separated(&WORD, PIPE), CLOSE_BRACKET);
         let mut input = StrInput::new("[a|b]");
         let items = words.apply(&mut Lexer::new(&mut input)).unwrap();
         assert_eq!(

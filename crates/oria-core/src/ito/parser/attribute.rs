@@ -1,26 +1,34 @@
-use super::identifier::identifier;
-use super::rule::{Rule, adjacent, choice, optional, repeated, sequence, symbol};
-use super::util::{delimited, string};
-use crate::ito::lexer::Symbol;
+use super::expr::EXPR;
+use super::identifier::IDENTIFIER;
+use super::rule::{
+    ADJACENT, AT, CLOSE_PAREN, EQUAL, OPEN_PAREN, Rule, choice, map, optional, repeated, sequence,
+};
+use super::util::{STRING, delimited};
 use crate::syntax::{Attribute, AttributeArg, Attributed};
 
-pub(super) fn attributed<T: 'static>(item: Rule<T>) -> Rule<Attributed<T>> {
-    sequence![repeated(attribute()), item].map(|(attributes, item)| Attributed { attributes, item })
+pub(super) const fn attributed<R: Rule>(item: R) -> impl Rule<Output = Attributed<R::Output>> {
+    map(
+        sequence![repeated(&ATTRIBUTE), item],
+        |(attributes, item)| Attributed { attributes, item },
+    )
 }
 
-fn attribute() -> Rule<Attribute> {
+static ATTRIBUTE: &dyn Rule<Output = Attribute> = &map(
     sequence![
-        symbol(Symbol::At),
-        adjacent(),
-        identifier(),
+        AT,
+        ADJACENT,
+        &IDENTIFIER,
         optional(delimited(
-            sequence![adjacent(), symbol(Symbol::OpenParen)],
+            sequence![ADJACENT, OPEN_PAREN],
             choice([
-                identifier().map(AttributeArg::Identifier),
-                string().map(AttributeArg::String),
+                &map(&IDENTIFIER, AttributeArg::Identifier),
+                &map(&STRING, AttributeArg::String),
+                &map(sequence![EQUAL, &EXPR], |(_, expr)| {
+                    AttributeArg::Expr(Box::new(expr))
+                }),
             ]),
-            symbol(Symbol::CloseParen),
+            CLOSE_PAREN,
         )),
-    ]
-    .map(|(_, _, name, argument)| Attribute { name, argument })
-}
+    ],
+    |(_, _, name, argument)| Attribute { name, argument },
+);

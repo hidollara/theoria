@@ -1,10 +1,12 @@
 use super::attribute::attributed;
-use super::expr::{binding_definition, expr, parameter};
-use super::identifier::{identifier, qualified_name};
-use super::rule::{Rule, choice, keyword, list, optional, recursive, repeated, sequence, symbol};
-use super::types::{contract_ref, ty, type_arguments, type_parameters};
+use super::expr::{BINDING_DEFINITION, EXPR, PARAMETER};
+use super::identifier::{IDENTIFIER, QUALIFIED_NAME};
+use super::rule::{
+    CLOSE_BRACE, CLOSE_BRACKET, COLON, COMMA, EQUAL, OPEN_BRACE, OPEN_BRACKET, Rule, choice,
+    keyword, list, map, optional, repeated, sequence,
+};
+use super::types::{CONTRACT_REF, TYPE, TYPE_ARGUMENTS, TYPE_PARAMETERS};
 use super::util::delimited;
-use crate::ito::lexer::Symbol;
 use crate::syntax::{
     Attributed, BindingBody, BindingDefinition, Module, ModuleItem, Parameter, Type, TypeMember,
 };
@@ -20,46 +22,49 @@ enum TypeBody {
     },
 }
 
-pub(super) fn body() -> Rule<Module> {
-    recursive(|body| {
-        repeated(attributed(choice([
-            module_item(body),
-            alias(),
-            type_item(),
-            contract(),
-            implementation(),
-            binding(),
-        ])))
-        .map(|items| Module { items })
-    })
+static MODULE_ITEM: &dyn Rule<Output = ModuleItem> = &module_item();
+static ALIAS: &dyn Rule<Output = ModuleItem> = &alias();
+static TYPE_ITEM: &dyn Rule<Output = ModuleItem> = &type_item();
+static CONTRACT: &dyn Rule<Output = ModuleItem> = &contract();
+static IMPLEMENTATION: &dyn Rule<Output = ModuleItem> = &implementation();
+static BINDING: &dyn Rule<Output = ModuleItem> = &binding();
+
+pub(super) static BODY: &dyn Rule<Output = Module> = &map(
+    repeated(attributed(choice([
+        &MODULE_ITEM,
+        &ALIAS,
+        &TYPE_ITEM,
+        &CONTRACT,
+        &IMPLEMENTATION,
+        &BINDING,
+    ]))),
+    |items| Module { items },
+);
+
+const fn module_item() -> impl Rule<Output = ModuleItem> {
+    map(
+        sequence![
+            keyword("module"),
+            &IDENTIFIER,
+            optional(delimited(OPEN_BRACE, &BODY, CLOSE_BRACE))
+        ],
+        |(_, name, body)| match body {
+            Some(body) => ModuleItem::Module { name, body },
+            None => ModuleItem::ExternalModule { name },
+        },
+    )
 }
 
-fn module_item(body: Rule<Module>) -> Rule<ModuleItem> {
-    sequence![
-        keyword("module"),
-        identifier(),
-        optional(delimited(
-            symbol(Symbol::OpenBrace),
-            body,
-            symbol(Symbol::CloseBrace),
-        )),
-    ]
-    .map(|(_, name, body)| match body {
-        Some(body) => ModuleItem::Module { name, body },
-        None => ModuleItem::ExternalModule { name },
-    })
-}
-
-fn alias() -> Rule<ModuleItem> {
-    sequence![
-        keyword("alias"),
-        identifier(),
-        optional(type_parameters()),
-        symbol(Symbol::Equal),
-        qualified_name(),
-        optional(type_arguments(ty())),
-    ]
-    .map(
+const fn alias() -> impl Rule<Output = ModuleItem> {
+    map(
+        sequence![
+            keyword("alias"),
+            &IDENTIFIER,
+            optional(&TYPE_PARAMETERS),
+            EQUAL,
+            &QUALIFIED_NAME,
+            optional(&TYPE_ARGUMENTS),
+        ],
         |(_, name, parameters, _, target, type_arguments)| ModuleItem::Alias {
             name,
             parameters,
@@ -69,60 +74,97 @@ fn alias() -> Rule<ModuleItem> {
     )
 }
 
-fn type_item() -> Rule<ModuleItem> {
-    sequence![
-        keyword("type"),
-        identifier(),
-        optional(type_parameters()),
-        choice([type_declaration(), type_definition()]),
-    ]
-    .map(|(_, name, parameters, body)| match body {
-        TypeBody::Declaration {
-            constructor,
-            members,
-        } => ModuleItem::TypeDeclaration {
-            name,
-            parameters,
-            constructor,
-            members,
+const fn type_item() -> impl Rule<Output = ModuleItem> {
+    static DECLARATION: &dyn Rule<Output = TypeBody> = &{
+        let constructor = list(OPEN_BRACKET, attributed(&TYPE), COMMA, CLOSE_BRACKET);
+        let members = list(OPEN_BRACE, attributed(type_member()), COMMA, CLOSE_BRACE);
+        map(
+            sequence![COLON, optional(constructor), members],
+            |(_, constructor, members)| TypeBody::Declaration {
+                constructor,
+                members,
+            },
+        )
+    };
+    static DEFINITION: &dyn Rule<Output = TypeBody> = &{
+        let constructor = list(OPEN_BRACKET, &PARAMETER, COMMA, CLOSE_BRACKET);
+        let bindings = delimited(OPEN_BRACE, repeated(&BINDING_DEFINITION), CLOSE_BRACE);
+        map(
+            sequence![EQUAL, constructor, bindings],
+            |(_, constructor, bindings)| TypeBody::Definition {
+                constructor,
+                bindings,
+            },
+        )
+    };
+    map(
+        sequence![
+            keyword("type"),
+            &IDENTIFIER,
+            optional(&TYPE_PARAMETERS),
+            choice([&DECLARATION, &DEFINITION])
+        ],
+        |(_, name, parameters, body)| match body {
+            TypeBody::Declaration {
+                constructor,
+                members,
+            } => ModuleItem::TypeDeclaration {
+                name,
+                parameters,
+                constructor,
+                members,
+            },
+            TypeBody::Definition {
+                constructor,
+                bindings,
+            } => ModuleItem::TypeDefinition {
+                name,
+                parameters,
+                constructor,
+                bindings,
+            },
         },
-        TypeBody::Definition {
-            constructor,
-            bindings,
-        } => ModuleItem::TypeDefinition {
-            name,
-            parameters,
-            constructor,
-            bindings,
-        },
-    })
+    )
 }
 
-fn contract() -> Rule<ModuleItem> {
-    sequence![
-        keyword("contract"),
-        identifier(),
-        optional(type_parameters()),
-        symbol(Symbol::Colon),
-        ty(),
-    ]
-    .map(|(_, name, parameters, _, result)| ModuleItem::Contract {
-        name,
-        parameters,
-        result,
-    })
+const fn type_member() -> impl Rule<Output = TypeMember> {
+    map(
+        sequence![&IDENTIFIER, optional(&TYPE_PARAMETERS), COLON, &TYPE],
+        |(name, parameters, _, ty)| TypeMember {
+            name,
+            parameters,
+            ty,
+        },
+    )
 }
 
-fn implementation() -> Rule<ModuleItem> {
-    sequence![
-        keyword("impl"),
-        optional(type_parameters()),
-        ty(),
-        symbol(Symbol::Colon),
-        contract_ref(),
-        optional(sequence![symbol(Symbol::Equal), expr()]),
-    ]
-    .map(
+const fn contract() -> impl Rule<Output = ModuleItem> {
+    map(
+        sequence![
+            keyword("contract"),
+            &IDENTIFIER,
+            optional(&TYPE_PARAMETERS),
+            COLON,
+            &TYPE
+        ],
+        |(_, name, parameters, _, result)| ModuleItem::Contract {
+            name,
+            parameters,
+            result,
+        },
+    )
+}
+
+const fn implementation() -> impl Rule<Output = ModuleItem> {
+    map(
+        sequence![
+            keyword("impl"),
+            optional(&TYPE_PARAMETERS),
+            &TYPE,
+            COLON,
+            &CONTRACT_REF,
+            optional(sequence![EQUAL, &EXPR]),
+        ],
         |(_, parameters, target, _, contract, body)| ModuleItem::Impl {
             parameters,
             target,
@@ -132,98 +174,44 @@ fn implementation() -> Rule<ModuleItem> {
     )
 }
 
-fn type_declaration() -> Rule<TypeBody> {
-    use Symbol::{CloseBrace, CloseBracket, Colon, Comma, OpenBrace, OpenBracket};
-
-    let constructor = list(
-        symbol(OpenBracket),
-        attributed(ty()),
-        symbol(Comma),
-        symbol(CloseBracket),
-    );
-    let members = list(
-        symbol(OpenBrace),
-        attributed(type_member()),
-        symbol(Comma),
-        symbol(CloseBrace),
-    );
-    sequence![symbol(Colon), optional(constructor), members].map(|(_, constructor, members)| {
-        TypeBody::Declaration {
-            constructor,
-            members,
-        }
-    })
-}
-
-fn type_member() -> Rule<TypeMember> {
-    sequence![
-        identifier(),
-        optional(type_parameters()),
-        symbol(Symbol::Colon),
-        ty(),
-    ]
-    .map(|(name, parameters, _, ty)| TypeMember {
-        name,
-        parameters,
-        ty,
-    })
-}
-
-fn type_definition() -> Rule<TypeBody> {
-    use Symbol::{CloseBrace, CloseBracket, Comma, Equal, OpenBrace, OpenBracket};
-
-    let constructor = list(
-        symbol(OpenBracket),
-        attributed(parameter()),
-        symbol(Comma),
-        symbol(CloseBracket),
-    );
-    let bindings = delimited(
-        symbol(OpenBrace),
-        repeated(attributed(binding_definition(expr()))),
-        symbol(CloseBrace),
-    );
-    sequence![symbol(Equal), constructor, bindings].map(|(_, constructor, bindings)| {
-        TypeBody::Definition {
-            constructor,
-            bindings,
-        }
-    })
-}
-
-fn binding() -> Rule<ModuleItem> {
-    let declaration =
-        sequence![symbol(Symbol::Colon), ty()].map(|(_, ty)| BindingBody::Declaration(ty));
-    let definition =
-        sequence![symbol(Symbol::Equal), expr()].map(|(_, expr)| BindingBody::Definition(expr));
-    sequence![
-        identifier(),
-        optional(type_parameters()),
-        choice([declaration, definition]),
-    ]
-    .map(|(name, parameters, body)| ModuleItem::Binding {
-        name,
-        parameters,
-        body,
-    })
+const fn binding() -> impl Rule<Output = ModuleItem> {
+    static DECLARATION: &dyn Rule<Output = BindingBody> = &{
+        map(sequence![COLON, &TYPE], |(_, ty)| {
+            BindingBody::Declaration(ty)
+        })
+    };
+    static DEFINITION: &dyn Rule<Output = BindingBody> = &{
+        map(sequence![EQUAL, &EXPR], |(_, expr)| {
+            BindingBody::Definition(expr)
+        })
+    };
+    map(
+        sequence![
+            &IDENTIFIER,
+            optional(&TYPE_PARAMETERS),
+            choice([&DECLARATION, &DEFINITION])
+        ],
+        |(name, parameters, body)| ModuleItem::Binding {
+            name,
+            parameters,
+            body,
+        },
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::body;
+    use super::BODY;
     use crate::input::StrInput;
     use crate::ito::Cursor;
-    use crate::ito::lexer::{Lexer, Symbol};
-    use crate::ito::parser::rule::{sequence, symbol};
+    use crate::ito::lexer::Lexer;
+    use crate::ito::parser::rule::Rule;
+    use crate::ito::parser::rule::{CLOSE_BRACE, OPEN_BRACE, sequence};
     use crate::syntax::{Attributed, Identifier, Module, ModuleItem};
 
     #[test]
     fn empty_body_leaves_the_closing_brace_unread() {
-        let braced = sequence![
-            symbol(Symbol::OpenBrace),
-            body(),
-            symbol(Symbol::CloseBrace)
-        ];
+        let braced = sequence![OPEN_BRACE, &BODY, CLOSE_BRACE];
         let parsed = braced
             .apply(&mut Lexer::new(&mut StrInput::new("{}")))
             .unwrap();
@@ -239,11 +227,7 @@ mod tests {
 
     #[test]
     fn invalid_braced_body_reports_expectations_at_the_failed_token() {
-        let rule = sequence![
-            symbol(Symbol::OpenBrace),
-            body(),
-            symbol(Symbol::CloseBrace)
-        ];
+        let rule = sequence![OPEN_BRACE, &BODY, CLOSE_BRACE];
         for (text, diagnostic) in [
             ("{ )", "expected } at line 1, column 3"),
             ("{ type )", "expected an identifier at line 1, column 8"),
@@ -258,7 +242,7 @@ mod tests {
     #[test]
     fn body_stops_before_a_closing_brace_with_leading_trivia() {
         let text = "type Canvas:{}// trailing\n}";
-        let rule = sequence![body(), symbol(Symbol::CloseBrace)];
+        let rule = sequence![&BODY, CLOSE_BRACE];
         let parsed = rule
             .apply(&mut Lexer::new(&mut StrInput::new(text)))
             .unwrap();

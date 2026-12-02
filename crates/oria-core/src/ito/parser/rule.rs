@@ -5,115 +5,155 @@ mod list;
 mod optional;
 mod repeated;
 pub(super) mod sequence;
+mod symbol;
 
 use super::error::ParseError;
 use crate::ito::Cursor;
-use crate::ito::lexer::{Lexer, Symbol, Token};
-use std::fmt;
-use std::rc::{Rc, Weak};
+use crate::ito::lexer::{Lexer, Token};
 
 pub(super) use self::choice::choice;
 pub(super) use self::list::list;
 pub(super) use self::optional::optional;
 pub(super) use self::repeated::repeated;
 pub(super) use self::sequence::sequence;
+pub(super) use self::symbol::*;
 
-pub(super) struct Rule<T>(Rc<dyn Fn(&mut Lexer<'_, '_>) -> Result<T, ParseError>>);
+mod sealed {
+    pub trait Sealed {}
+}
 
-impl<T> Clone for Rule<T> {
-    fn clone(&self) -> Self {
-        Self(Rc::clone(&self.0))
+pub(super) trait Rule: sealed::Sealed + Sync {
+    type Output;
+
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<Self::Output, ParseError>;
+}
+
+impl<R: Rule + ?Sized> sealed::Sealed for &R {}
+impl<R: Rule + ?Sized> Rule for &R {
+    type Output = R::Output;
+
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<Self::Output, ParseError> {
+        (**self).apply(tokens)
     }
 }
 
-/// Build the body once, passing a rule that refers back to it.
-pub(super) fn recursive<T: 'static>(build: impl FnOnce(Rule<T>) -> Rule<T>) -> Rule<T> {
-    let body = Rc::new_cyclic(|weak: &Weak<Rule<T>>| {
-        let weak = Weak::clone(weak);
-        let reference = Rule::new(move |tokens| {
-            let body = weak.upgrade().expect("recursive rule requires its owner");
-            body.apply(tokens)
-        });
-        build(reference)
-    });
-    Rule::new(move |tokens| body.apply(tokens))
+pub(super) struct Primitive<T>(fn(&mut Lexer<'_, '_>) -> Result<T, ParseError>);
+
+const fn primitive<T>(read: fn(&mut Lexer<'_, '_>) -> Result<T, ParseError>) -> Primitive<T> {
+    Primitive(read)
 }
 
-impl<T: 'static> Rule<T> {
-    fn new(read: impl Fn(&mut Lexer<'_, '_>) -> Result<T, ParseError> + 'static) -> Self {
-        Self(Rc::new(read))
-    }
+impl<T> sealed::Sealed for Primitive<T> {}
+impl<T> Rule for Primitive<T> {
+    type Output = T;
 
-    pub(super) fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<T, ParseError> {
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<T, ParseError> {
         (self.0)(tokens)
     }
+}
 
-    pub(super) fn map<U: 'static>(self, convert: impl Fn(T) -> U + 'static) -> Rule<U> {
-        Rule::new(move |tokens| self.apply(tokens).map(&convert))
-    }
+pub(super) struct Map<R: Rule, T>(R, fn(R::Output) -> T);
 
-    pub(super) fn try_map<U: 'static>(
-        self,
-        convert: impl Fn(T) -> Result<U, ParseError> + 'static,
-    ) -> Rule<U> {
-        Rule::new(move |tokens| self.apply(tokens).and_then(&convert))
-    }
+pub(super) const fn map<R: Rule, T>(rule: R, convert: fn(R::Output) -> T) -> Map<R, T> {
+    Map(rule, convert)
+}
 
-    pub(super) fn expecting(self, description: impl fmt::Display + 'static) -> Rule<T> {
-        Rule::new(move |tokens| self.apply(tokens).map_err(|e| e.expecting(&description)))
+impl<R: Rule, T> sealed::Sealed for Map<R, T> {}
+impl<R: Rule, T> Rule for Map<R, T> {
+    type Output = T;
+
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<T, ParseError> {
+        self.0.apply(tokens).map(self.1)
     }
 }
 
-pub(super) fn eoi() -> Rule<()> {
-    Rule::new(|tokens| {
-        if let Some(token) = tokens.peek()? {
-            return Err(ParseError::expected("end of input", token.cursor()));
-        }
-        Ok(())
-    })
+pub(super) struct TryMap<R: Rule, T>(R, fn(R::Output) -> Result<T, ParseError>);
+
+pub(super) const fn try_map<R: Rule, T>(
+    rule: R,
+    convert: fn(R::Output) -> Result<T, ParseError>,
+) -> TryMap<R, T> {
+    TryMap(rule, convert)
 }
+
+impl<R: Rule, T> sealed::Sealed for TryMap<R, T> {}
+impl<R: Rule, T> Rule for TryMap<R, T> {
+    type Output = T;
+
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<T, ParseError> {
+        self.0.apply(tokens).and_then(self.1)
+    }
+}
+
+pub(super) struct Expecting<R>(R, &'static str);
+
+pub(super) const fn expecting<R: Rule>(rule: R, description: &'static str) -> Expecting<R> {
+    Expecting(rule, description)
+}
+
+impl<R: Rule> sealed::Sealed for Expecting<R> {}
+impl<R: Rule> Rule for Expecting<R> {
+    type Output = R::Output;
+
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<Self::Output, ParseError> {
+        self.0
+            .apply(tokens)
+            .map_err(|error| error.expecting(self.1))
+    }
+}
+
+pub(super) const EOI: Primitive<()> = primitive(|tokens| {
+    if let Some(token) = tokens.peek()? {
+        return Err(ParseError::expected("end of input", token.cursor()));
+    }
+    Ok(())
+});
 
 /// Match a boundary with no intervening trivia, without consuming the next token.
-pub(super) fn adjacent() -> Rule<()> {
-    Rule::new(|tokens| {
-        if tokens.cursor() == tokens.next_start()? {
-            Ok(())
-        } else {
-            Err(ParseError::expected("an adjacent token", tokens.cursor()))
-        }
-    })
+pub(super) const ADJACENT: Primitive<()> = primitive(|tokens| {
+    if tokens.cursor() == tokens.next_start()? {
+        Ok(())
+    } else {
+        Err(ParseError::expected("an adjacent token", tokens.cursor()))
+    }
+});
+
+pub(super) const WORD: Primitive<(Box<str>, Cursor)> = primitive(|tokens| {
+    if !matches!(tokens.peek()?, Some(Token::Word { .. })) {
+        return Err(ParseError::expected("a word", tokens.next_start()?));
+    }
+    let Token::Word { text, start } = tokens.commit() else {
+        unreachable!("the peeked token was a word");
+    };
+    Ok((text.into(), start))
+});
+
+pub(super) const QUOTED_TEXT: Primitive<(Box<str>, Cursor)> = primitive(|tokens| {
+    if !matches!(tokens.peek()?, Some(Token::String(_))) {
+        return Err(ParseError::expected(
+            "a string literal",
+            tokens.next_start()?,
+        ));
+    }
+    let Token::String(quoted) = tokens.commit() else {
+        unreachable!("the peeked token was a string");
+    };
+    let start = quoted.content_start();
+    Ok((quoted.content.into(), start))
+});
+
+pub(super) struct Keyword(&'static str);
+
+pub(super) const fn keyword(expected: &'static str) -> Keyword {
+    Keyword(expected)
 }
 
-pub(super) fn word() -> Rule<(Box<str>, Cursor)> {
-    Rule::new(|tokens| {
-        if !matches!(tokens.peek()?, Some(Token::Word { .. })) {
-            return Err(ParseError::expected("a word", tokens.next_start()?));
-        }
-        let Token::Word { text, start } = tokens.commit() else {
-            unreachable!("the peeked token was a word");
-        };
-        Ok((text.into(), start))
-    })
-}
+impl sealed::Sealed for Keyword {}
+impl Rule for Keyword {
+    type Output = Cursor;
 
-pub(super) fn quoted_text() -> Rule<(Box<str>, Cursor)> {
-    Rule::new(|tokens| {
-        if !matches!(tokens.peek()?, Some(Token::String(_))) {
-            return Err(ParseError::expected(
-                "a string literal",
-                tokens.next_start()?,
-            ));
-        }
-        let Token::String(quoted) = tokens.commit() else {
-            unreachable!("the peeked token was a string");
-        };
-        let start = quoted.content_start();
-        Ok((quoted.content.into(), start))
-    })
-}
-
-pub(super) fn keyword(expected: &'static str) -> Rule<Cursor> {
-    Rule::new(move |tokens| {
+    fn apply(&self, tokens: &mut Lexer<'_, '_>) -> Result<Cursor, ParseError> {
+        let expected = self.0;
         if !matches!(tokens.peek()?, Some(Token::Word { text, .. }) if text == expected) {
             return Err(ParseError::expected(
                 format_args!("{expected:?}"),
@@ -122,36 +162,30 @@ pub(super) fn keyword(expected: &'static str) -> Rule<Cursor> {
         }
         let token = tokens.commit();
         Ok(token.cursor())
-    })
-}
-
-pub(super) fn symbol(expected: Symbol) -> Rule<Cursor> {
-    Rule::new(move |tokens| {
-        if !matches!(tokens.peek()?, Some(Token::Symbol { symbol, .. }) if *symbol == expected) {
-            return Err(ParseError::expected(expected, tokens.next_start()?));
-        }
-        let token = tokens.commit();
-        Ok(token.cursor())
-    })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Rule, adjacent, choice, eoi, keyword, recursive, sequence, symbol, word};
+    use super::map;
+    use super::{
+        ADJACENT, CLOSE_ANGLE, CLOSE_BRACE, CLOSE_PAREN, EOI, OPEN_ANGLE, OPEN_PAREN, Rule, WORD,
+        choice, keyword, sequence,
+    };
     use crate::input::StrInput;
     use crate::ito::Cursor;
-    use crate::ito::lexer::{Lexer, Symbol};
-    use std::rc::Rc;
+    use crate::ito::lexer::Lexer;
 
     #[test]
-    fn nested_parentheses_reuse_the_rule_built_once() {
-        let mut builds = 0;
-        let expr = recursive(|expr| {
-            builds += 1;
-            let group = sequence![symbol(Symbol::OpenParen), expr, symbol(Symbol::CloseParen)];
-            choice([word(), group.map(|(_, inner, _)| inner)])
-        });
-        let file = sequence![expr, eoi()];
+    fn a_static_rule_can_reference_itself() {
+        static EXPR: &dyn Rule<Output = (Box<str>, Cursor)> = &choice([
+            &WORD,
+            &map(
+                sequence![OPEN_PAREN, &EXPR, CLOSE_PAREN],
+                |(_, inner, _)| inner,
+            ),
+        ]);
+        let file = sequence![&EXPR, EOI];
 
         let parsed = file
             .apply(&mut Lexer::new(&mut StrInput::new("((x))")))
@@ -164,20 +198,6 @@ mod tests {
             .apply(&mut Lexer::new(&mut StrInput::new("((x)")))
             .unwrap_err();
         assert_eq!(error.to_string(), "expected ) at line 1, column 5");
-        assert_eq!(builds, 1);
-    }
-
-    #[test]
-    fn dropping_a_recursive_rule_releases_its_body() {
-        let leaf = Rc::new(word());
-        let weak_leaf = Rc::downgrade(&leaf);
-        let expr = recursive(|expr| {
-            let prefixed = sequence![symbol(Symbol::Slash), expr].map(|(_, inner)| inner);
-            choice([Rule::new(move |tokens| leaf.apply(tokens)), prefixed])
-        });
-        assert!(weak_leaf.upgrade().is_some());
-        drop(expr);
-        assert!(weak_leaf.upgrade().is_none());
     }
 
     #[test]
@@ -191,9 +211,9 @@ mod tests {
         };
         assert_eq!(tokens.cursor().offset, 0);
         assert_eq!(cursor.offset, "// 幅\r\n".len());
-        assert!(adjacent().apply(&mut tokens).is_err());
+        assert!(ADJACENT.apply(&mut tokens).is_err());
         assert_eq!(
-            word().apply(&mut tokens).unwrap(),
+            WORD.apply(&mut tokens).unwrap(),
             (
                 "name".into(),
                 Cursor::default().advanced("// 幅\r\n".chars())
@@ -203,12 +223,7 @@ mod tests {
 
     #[test]
     fn adjacency_checks_only_the_marked_boundary() {
-        let rule = sequence![
-            symbol(Symbol::OpenAngle),
-            adjacent(),
-            word(),
-            symbol(Symbol::CloseAngle)
-        ];
+        let rule = sequence![OPEN_ANGLE, ADJACENT, WORD, CLOSE_ANGLE];
         let parsed = rule
             .apply(&mut Lexer::new(&mut StrInput::new("<Panel >")))
             .unwrap();
@@ -236,19 +251,12 @@ mod tests {
         let mut tokens = Lexer::new(&mut input);
 
         assert_eq!(
-            sequence![word(), eoi(), eoi()].apply(&mut tokens).unwrap(),
+            sequence![WORD, EOI, EOI].apply(&mut tokens).unwrap(),
             (("x".into(), Cursor::default()), (), ())
         );
+        assert_eq!(ADJACENT.apply(&mut tokens).unwrap_err().cursor().offset, 1);
         assert_eq!(
-            adjacent().apply(&mut tokens).unwrap_err().cursor().offset,
-            1
-        );
-        assert_eq!(
-            symbol(Symbol::CloseBrace)
-                .apply(&mut tokens)
-                .unwrap_err()
-                .cursor()
-                .offset,
+            CLOSE_BRACE.apply(&mut tokens).unwrap_err().cursor().offset,
             7
         );
     }
@@ -259,13 +267,13 @@ mod tests {
         let mut tokens = Lexer::new(&mut input);
 
         assert_eq!(
-            word().apply(&mut tokens).unwrap(),
+            WORD.apply(&mut tokens).unwrap(),
             ("9幅".into(), Cursor::default())
         );
 
-        let error = word().apply(&mut tokens).unwrap_err();
+        let error = WORD.apply(&mut tokens).unwrap_err();
         assert_eq!(error.to_string(), "expected a word at line 1, column 3");
-        symbol(Symbol::OpenParen).apply(&mut tokens).unwrap();
+        OPEN_PAREN.apply(&mut tokens).unwrap();
     }
 
     #[test]
@@ -278,21 +286,6 @@ mod tests {
 
         let keyword = keyword("typeName").apply(&mut tokens).unwrap();
         assert_eq!(keyword, Cursor::default());
-        eoi().apply(&mut tokens).unwrap();
-    }
-
-    #[test]
-    fn symbol_reports_its_spelling_at_a_different_token_or_eoi() {
-        let mut input = StrInput::new("(");
-        let mut tokens = Lexer::new(&mut input);
-
-        let close = symbol(Symbol::CloseParen);
-        let error = close.apply(&mut tokens).unwrap_err();
-        assert_eq!(error.to_string(), "expected ) at line 1, column 1");
-
-        let open = symbol(Symbol::OpenParen).apply(&mut tokens).unwrap();
-        assert_eq!(open, Cursor::default());
-        let error = close.apply(&mut tokens).unwrap_err();
-        assert_eq!(error.to_string(), "expected ) at line 1, column 2");
+        EOI.apply(&mut tokens).unwrap();
     }
 }
