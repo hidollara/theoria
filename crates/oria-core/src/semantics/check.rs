@@ -25,6 +25,7 @@ pub struct CheckedBindings {
     declarations: Vec<TypeDeclaration>,
     members: Vec<Option<DeclaredMembers>>,
     pub bindings: Vec<CheckedBinding>,
+    pub warnings: Vec<CheckWarning>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,6 +35,10 @@ pub struct CheckedLibrary {
 }
 
 impl CheckedLibrary {
+    pub fn warnings(&self) -> &[CheckWarning] {
+        &self.bindings.warnings
+    }
+
     pub fn binding(&self, id: ValueId) -> Option<&CheckedBinding> {
         self.bindings.binding(id)
     }
@@ -112,6 +117,53 @@ pub struct TypedExpr {
     pub kind: ExprKind,
 }
 
+impl TypedExpr {
+    fn collect_warnings(&self, path: Option<&Path>, warnings: &mut Vec<CheckWarning>) {
+        let children = match &self.kind {
+            ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
+            ExprKind::Member { base: inner, .. }
+            | ExprKind::Ascribed(inner)
+            | ExprKind::Lambda { body: inner, .. } => {
+                inner.collect_warnings(path, warnings);
+                return;
+            }
+            ExprKind::Body { result, bindings } => {
+                result.collect_warnings(path, warnings);
+                for binding in bindings {
+                    binding.expr.collect_warnings(path, warnings);
+                }
+                return;
+            }
+            ExprKind::Call {
+                callee, arguments, ..
+            } => {
+                callee.collect_warnings(path, warnings);
+                arguments
+            }
+            ExprKind::Match {
+                arguments,
+                branches,
+                unreachable_branches,
+            } => {
+                for argument in arguments {
+                    argument.collect_warnings(path, warnings);
+                }
+                warnings.extend(unreachable_branches.iter().map(|&cursor| {
+                    CheckWarning::UnreachableBranch {
+                        path: path.map(Path::to_path_buf),
+                        cursor,
+                    }
+                }));
+                branches
+            }
+            ExprKind::Array(items) => items,
+        };
+        for child in children {
+            child.collect_warnings(path, warnings);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct LocalBinding {
     pub id: ValueId,
@@ -145,7 +197,24 @@ pub enum ExprKind {
     Match {
         arguments: Vec<TypedExpr>,
         branches: Vec<TypedExpr>,
+        unreachable_branches: Vec<Option<Cursor>>,
     },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckWarning {
+    UnreachableBranch {
+        path: Option<PathBuf>,
+        cursor: Option<Cursor>,
+    },
+}
+
+impl fmt::Display for CheckWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnreachableBranch { .. } => f.write_str("unreachable match branch"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -425,6 +494,24 @@ fn check_modules<'a>(
                 .map_err(|error| in_file(error, path))?;
         }
     }
+    // Inference may check an expression more than once. Report only the final trees.
+    let mut warnings = Vec::new();
+    for binding in &checker.bindings {
+        if let State::Checked(expr) = &binding.state {
+            expr.collect_warnings(paths.get(binding.file).copied(), &mut warnings);
+        }
+    }
+    for state in checker.members.iter().flatten() {
+        if let MemberState::Checked(members) = state
+            && let Some(definition) = &members.definition
+        {
+            for binding in &definition.bindings {
+                binding
+                    .expr
+                    .collect_warnings(paths.get(members.file).copied(), &mut warnings);
+            }
+        }
+    }
     let bindings = checker
         .bindings
         .into_iter()
@@ -450,6 +537,7 @@ fn check_modules<'a>(
             declarations,
             members,
             bindings,
+            warnings,
         },
         checked_modules,
     ))

@@ -157,6 +157,7 @@ impl<'a> Checker<'a, '_> {
             ExprKind::Match {
                 arguments,
                 branches,
+                ..
             } => arguments
                 .iter()
                 .chain(branches)

@@ -14,9 +14,9 @@ use std::{
 };
 
 pub use self::check::{
-    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, CheckedFile, CheckedLibrary,
-    CheckedModule, CheckedTypeDefinition, ExprKind, LocalBinding, MemberDeclaration, MemberId,
-    TypedExpr, check_bindings, check_library,
+    CheckError, CheckWarning, CheckedBinding, CheckedBindingBody, CheckedBindings, CheckedFile,
+    CheckedLibrary, CheckedModule, CheckedTypeDefinition, ExprKind, LocalBinding,
+    MemberDeclaration, MemberId, TypedExpr, check_bindings, check_library,
 };
 pub use self::source::LibraryError;
 pub use self::values::{

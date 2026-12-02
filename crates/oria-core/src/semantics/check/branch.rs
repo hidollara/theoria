@@ -31,6 +31,7 @@ impl<'a> Checker<'a, '_> {
             remaining.push(inputs);
         }
         let mut checked_branches = Vec::new();
+        let mut unreachable_branches = Vec::new();
         let mut results = Vec::new();
         let mut pending = None;
         for branch in branches {
@@ -74,6 +75,7 @@ impl<'a> Checker<'a, '_> {
             }
             remaining = unmatched;
             let Some(matched) = matched else {
+                unreachable_branches.push(branch_cursor);
                 continue;
             };
             let parameters: Vec<_> = branch
@@ -116,13 +118,7 @@ impl<'a> Checker<'a, '_> {
         if let Some(error) = pending {
             return Err(error);
         }
-        if arguments.len() == 1 {
-            for region in remaining {
-                for ty in region.into_iter().flatten() {
-                    collect_alternatives(&mut results, ty);
-                }
-            }
-        } else if let Some(region) = remaining.into_iter().next() {
+        if let Some(region) = remaining.into_iter().next() {
             return Err(CheckError::UncoveredMatchInputs {
                 inputs: region
                     .into_iter()
@@ -136,6 +132,7 @@ impl<'a> Checker<'a, '_> {
             kind: ExprKind::Match {
                 arguments,
                 branches: checked_branches,
+                unreachable_branches,
             },
         })
     }
@@ -186,7 +183,9 @@ mod tests {
     use super::*;
     use crate::{
         parse_from_str,
-        semantics::{CheckedBindingBody, TypeId, TypeTarget, ValueId, check_bindings},
+        semantics::{
+            CheckWarning, CheckedBindingBody, TypeId, TypeTarget, ValueId, check_bindings,
+        },
     };
 
     fn named(index: usize) -> Type {
@@ -197,12 +196,12 @@ mod tests {
     }
 
     #[test]
-    fn a_single_input_passes_unhandled_alternatives_through() {
+    fn an_exhaustive_match_joins_the_types_of_its_branches() {
         let module = parse_from_str(
             "type Panel: {} type ReadError: {} type Canvas: {}
              source: Panel | ReadError
              draw: [Panel] Canvas
-             result = ?(source)[[item: Panel] draw(item)]",
+             result = ?(source)[[item: Panel] draw(item), [error] error]",
         )
         .unwrap();
         let checked = check_bindings(&module).unwrap();
@@ -225,24 +224,54 @@ mod tests {
             TypedExpr {
                 ty: Type::Union(vec![canvas.clone(), read_error.clone()]),
                 kind: ExprKind::Match {
-                    arguments: vec![reference(0, Type::Union(vec![panel.clone(), read_error]))],
-                    branches: vec![TypedExpr {
-                        ty: draw.clone(),
-                        kind: ExprKind::Lambda {
-                            parameters: vec![ValueId(3)],
-                            body: Box::new(TypedExpr {
-                                ty: canvas,
-                                kind: ExprKind::Call {
-                                    callee: Box::new(reference(1, draw)),
-                                    type_arguments: vec![],
-                                    arguments: vec![reference(3, panel)],
-                                },
-                            }),
+                    arguments: vec![reference(
+                        0,
+                        Type::Union(vec![panel.clone(), read_error.clone()])
+                    )],
+                    branches: vec![
+                        TypedExpr {
+                            ty: draw.clone(),
+                            kind: ExprKind::Lambda {
+                                parameters: vec![ValueId(3)],
+                                body: Box::new(TypedExpr {
+                                    ty: canvas,
+                                    kind: ExprKind::Call {
+                                        callee: Box::new(reference(1, draw)),
+                                        type_arguments: vec![],
+                                        arguments: vec![reference(3, panel)],
+                                    },
+                                }),
+                            },
                         },
-                    }],
+                        TypedExpr {
+                            ty: Type::Function {
+                                parameters: vec![read_error.clone()],
+                                result: Box::new(read_error.clone()),
+                            },
+                            kind: ExprKind::Lambda {
+                                parameters: vec![ValueId(4)],
+                                body: Box::new(reference(4, read_error)),
+                            },
+                        }
+                    ],
+                    unreachable_branches: vec![],
                 },
             }
         );
+    }
+
+    #[test]
+    fn a_single_input_requires_a_branch_for_each_alternative() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             value: A | B
+             result = ?(value)[[x: A] x]",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::UncoveredMatchInputs { inputs, .. }) if inputs == ["B"]
+        ));
     }
 
     #[test]
@@ -279,14 +308,18 @@ mod tests {
     }
 
     #[test]
-    fn a_branch_with_no_matching_input_adds_no_result_type() {
-        let module = parse_from_str(
-            "type A: {} type B: {}
+    fn unreachable_branches_warn_without_adding_result_types() {
+        let text = "type A: {} type B: {}
              value: A
-             result = ?(value)[[x: B] x, [x] x]",
-        )
-        .unwrap();
-        assert_eq!(check_bindings(&module).unwrap().bindings[1].ty(), &named(0));
+             result = ?(value)[[outside: B] outside, [x] x, [shadowed: A] shadowed]";
+        let module = parse_from_str(text).unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[1].ty(), &named(0));
+        let warning = |name| CheckWarning::UnreachableBranch {
+            path: None,
+            cursor: Some(Cursor::default().advanced(text[..text.find(name).unwrap()].chars())),
+        };
+        assert_eq!(checked.warnings, [warning("outside"), warning("shadowed")]);
     }
 
     #[test]
