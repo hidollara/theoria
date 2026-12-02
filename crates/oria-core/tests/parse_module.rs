@@ -81,7 +81,7 @@ fn attributes_preserve_their_order_and_the_items_they_annotate() {
     let source = Source(
         r#"@export @tag // Between the prefix and the declaration.
         type Panel = [@attr( // Inside the parentheses.
-            width ) size: Number] {
+            width ) @default(= defaultWidth(height)) size: Number] {
             @visible value = size
         }
         @source("ui\n.ito") module ui {}"#,
@@ -99,10 +99,21 @@ fn attributes_preserve_their_order_and_the_items_they_annotate() {
                     name: id("Panel"),
                     parameters: None,
                     constructor: vec![Attributed {
-                        attributes: vec![attribute(
-                            "attr",
-                            Some(AttributeArg::Identifier(id("width"))),
-                        )],
+                        attributes: vec![
+                            attribute("attr", Some(AttributeArg::Identifier(id("width")))),
+                            attribute(
+                                "default",
+                                Some(AttributeArg::Expr(Box::new(Expr::Call {
+                                    callee: Box::new(source.name(
+                                        source.0.find("defaultWidth").unwrap(),
+                                        "defaultWidth",
+                                    )),
+                                    arguments: vec![
+                                        source.name(source.0.find("height").unwrap(), "height"),
+                                    ],
+                                }))),
+                            ),
+                        ],
                         item: Parameter {
                             name: id("size"),
                             ty: Some(source.ty(source.0.find("Number").unwrap(), "Number")),
@@ -157,11 +168,13 @@ fn external_module_declaration_ends_before_the_next_item() {
 }
 
 #[test]
-fn attribute_parentheses_require_one_identifier_or_string() {
+fn attribute_parentheses_require_a_name_string_or_marked_expression() {
     for (text, unexpected) in [
-        ("@tag() f = x", ')'),
-        ("@attr(ui.width) f = x", '.'),
-        ("@attr(width,height) f = x", ','),
+        ("@tag() f = x", ")"),
+        ("@attr(ui.width) f = x", "."),
+        ("@attr(width,height) f = x", ","),
+        ("@default(f(width)) value = x", "(width)"),
+        ("@default(=) value = x", ")"),
     ] {
         assert!(
             matches!(parse_from_str(text), Err(ParseError::Unexpected { cursor, .. })
@@ -169,6 +182,38 @@ fn attribute_parentheses_require_one_identifier_or_string() {
             "{text}"
         );
     }
+}
+
+#[test]
+fn an_attribute_expression_can_contain_attributed_parameters() {
+    let source = Source("@outer(= [@inner(= seed) x] x) value = seed");
+    source.assert_module(Module {
+        items: vec![Attributed {
+            attributes: vec![Attribute {
+                name: source.id(1, "outer"),
+                argument: Some(AttributeArg::Expr(Box::new(Expr::Lambda(Lambda {
+                    parameters: vec![Attributed {
+                        attributes: vec![Attribute {
+                            name: source.id(source.0.find("inner").unwrap(), "inner"),
+                            argument: Some(AttributeArg::Expr(Box::new(
+                                source.name(source.0.find("seed").unwrap(), "seed"),
+                            ))),
+                        }],
+                        item: Parameter {
+                            name: source.id(source.0.find("x]").unwrap(), "x"),
+                            ty: None,
+                        },
+                    }],
+                    body: Box::new(source.name(source.0.find("x)").unwrap(), "x")),
+                })))),
+            }],
+            item: ModuleItem::Binding {
+                name: source.id(source.0.find("value").unwrap(), "value"),
+                parameters: None,
+                body: BindingBody::Definition(source.name(source.0.rfind("seed").unwrap(), "seed")),
+            },
+        }],
+    });
 }
 
 #[test]
