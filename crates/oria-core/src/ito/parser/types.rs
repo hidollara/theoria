@@ -3,11 +3,12 @@ use super::identifier::{identifier, qualified_name};
 use super::rule::{Rule, choice, list, optional, recursive, repeated, sequence, symbol};
 use super::util::{delimited, separated};
 use crate::ito::lexer::Symbol;
-use crate::syntax::{Attribute, ContractRef, NamedType, Type, TypeParameter};
+use crate::syntax::{Attribute, Attributed, ContractRef, NamedType, Type, TypeParameter};
 
 pub(super) fn ty(attribute: Rule<Attribute>) -> Rule<Type> {
-    recursive(|ty| {
-        let term = term(ty, attribute);
+    recursive(|ty_ref| {
+        let parameter = attributed(attribute, ty_ref.clone());
+        let term = term(ty_ref, parameter);
         let terms = sequence![
             term.clone(),
             repeated(sequence![symbol(Symbol::Pipe), term].map(|(_, ty)| ty)),
@@ -21,7 +22,7 @@ pub(super) fn ty(attribute: Rule<Attribute>) -> Rule<Type> {
     })
 }
 
-fn term(ty: Rule<Type>, attribute: Rule<Attribute>) -> Rule<Type> {
+fn term(ty: Rule<Type>, parameter: Rule<Attributed<Type>>) -> Rule<Type> {
     use Symbol::{Asterisk, CloseParen, OpenParen};
 
     recursive(|term| {
@@ -30,23 +31,23 @@ fn term(ty: Rule<Type>, attribute: Rule<Attribute>) -> Rule<Type> {
         choice([
             array.map(|(_, element)| Type::Array(Box::new(element))),
             group.map(|inner| Type::Group(Box::new(inner))),
-            function_type(ty.clone(), attribute),
+            function_type(parameter, ty.clone()),
             named_type(ty).map(Type::Named),
         ])
     })
 }
 
-fn function_type(ty: Rule<Type>, attribute: Rule<Attribute>) -> Rule<Type> {
+fn function_type(parameter: Rule<Attributed<Type>>, result: Rule<Type>) -> Rule<Type> {
     use Symbol::{CloseBracket, Comma, OpenBracket};
 
     sequence![
         list(
             symbol(OpenBracket),
-            attributed(attribute, ty.clone()),
+            parameter,
             symbol(Comma),
             symbol(CloseBracket)
         ),
-        ty,
+        result,
     ]
     .map(|(parameters, result)| Type::Function {
         parameters,
