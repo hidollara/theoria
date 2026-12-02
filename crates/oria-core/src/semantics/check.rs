@@ -1,3 +1,4 @@
+mod branch;
 mod generic;
 mod inference;
 mod members;
@@ -141,6 +142,10 @@ pub enum ExprKind {
         type_arguments: Vec<Type>,
         arguments: Vec<TypedExpr>,
     },
+    Match {
+        arguments: Vec<TypedExpr>,
+        branches: Vec<TypedExpr>,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -166,6 +171,10 @@ pub enum CheckError {
     ArgumentCount {
         expected: usize,
         actual: usize,
+        cursor: Option<Cursor>,
+    },
+    UncoveredMatchInputs {
+        inputs: Vec<String>,
         cursor: Option<Cursor>,
     },
     TypeMismatch {
@@ -231,6 +240,9 @@ impl fmt::Display for CheckError {
                 expected, actual, ..
             } => {
                 write!(f, "expected {expected} arguments, got {actual}")
+            }
+            Self::UncoveredMatchInputs { inputs, .. } => {
+                write!(f, "no branch covers ({})", inputs.join(", "))
             }
             Self::TypeMismatch {
                 expected, actual, ..
@@ -718,6 +730,10 @@ impl<'a, 's> Checker<'a, 's> {
             }
             syntax::Expr::Array(items) => self.infer_array(items, expected, cursor)?,
             syntax::Expr::Lambda(lambda) => self.infer_lambda(lambda, expected, cursor)?,
+            syntax::Expr::Match {
+                arguments,
+                branches,
+            } => self.infer_match(arguments, branches, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
                 if let syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } =
                     callee.as_ref()
@@ -1063,6 +1079,7 @@ fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
         syntax::Expr::Call { callee, .. } => expression_cursor(callee),
         syntax::Expr::Body(body) => expression_cursor(&body.result),
         syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
+        syntax::Expr::Match { arguments, .. } => arguments.first().and_then(expression_cursor),
         syntax::Expr::Lambda(lambda) => lambda
             .parameters
             .first()
