@@ -316,6 +316,7 @@ mod tests {
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[1].ty(), &named(0));
         let warning = |name| CheckWarning::UnreachableBranch {
+            path: None,
             cursor: Some(Cursor::default().advanced(text[..text.find(name).unwrap()].chars())),
         };
         assert_eq!(checked.warnings, [warning("outside"), warning("shadowed")]);

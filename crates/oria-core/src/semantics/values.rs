@@ -77,6 +77,7 @@ pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
 pub(super) fn resolve_definition<'a>(
     expr: &'a syntax::Expr,
     scope: &ModuleScope<'a>,
+    files: &[ModuleScope<'a>],
     next_id: &mut usize,
     mut on_name: impl FnMut(&syntax::Identifier, ValueTarget<'a>),
 ) -> Result<(), ResolveError> {
@@ -84,7 +85,7 @@ pub(super) fn resolve_definition<'a>(
         declarations: Vec::new(),
         scopes: vec![],
         on_name: &mut on_name,
-        module: Some(scope),
+        module: Some((scope, files)),
         first_id: *next_id,
     };
     resolver.resolve(expr, &mut Vec::new())?;
@@ -96,6 +97,7 @@ pub(super) fn resolve_type_body<'a>(
     parameters: &'a [syntax::Attributed<syntax::Parameter>],
     bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
     scope: &ModuleScope<'a>,
+    files: &[ModuleScope<'a>],
     next_id: &mut usize,
     mut on_name: impl FnMut(&syntax::Identifier, ValueTarget<'a>),
 ) -> Result<(), ResolveError> {
@@ -103,7 +105,7 @@ pub(super) fn resolve_type_body<'a>(
         declarations: Vec::new(),
         scopes: vec![HashMap::new()],
         on_name: &mut on_name,
-        module: Some(scope),
+        module: Some((scope, files)),
         first_id: *next_id,
     };
     for parameter in parameters {
@@ -118,7 +120,7 @@ struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
     scopes: Vec<HashMap<&'a str, ValueId>>,
     on_name: &'callback mut dyn FnMut(&syntax::Identifier, ValueTarget<'a>),
-    module: Option<&'callback ModuleScope<'a>>,
+    module: Option<(&'callback ModuleScope<'a>, &'callback [ModuleScope<'a>])>,
     first_id: usize,
 }
 
@@ -152,6 +154,38 @@ impl<'a> Resolver<'a, '_> {
             .copied()
     }
 
+    fn module_value(
+        &self,
+        base: &'a syntax::Expr,
+        member: &syntax::Identifier,
+    ) -> Result<Option<ValueTarget<'a>>, ResolveError> {
+        let Some((mut scope, files)) = self.module else {
+            return Ok(None);
+        };
+        let mut path = Vec::new();
+        if !module_path(base, &mut path) {
+            return Ok(None);
+        }
+        let head = path[0].as_str();
+        if self.local_value(head).is_some() || !scope.modules.contains_key(head) {
+            return Ok(None);
+        }
+        let origin = scope;
+        for name in path {
+            if scope.values.contains_key(name.as_str()) {
+                return Ok(None);
+            }
+            scope = scope.module_at(name, files, origin)?;
+        }
+        let entry = scope
+            .values
+            .get(member.as_str())
+            .ok_or_else(|| unknown_value(member))?;
+        Ok(Some(
+            *entry.visible_from(member, !std::ptr::eq(origin, scope))?,
+        ))
+    }
+
     fn reference(
         &mut self,
         name: &syntax::Identifier,
@@ -179,13 +213,20 @@ impl<'a> Resolver<'a, '_> {
                     .local_value(name.as_str())
                     .map(ValueTarget::Binding)
                     .or_else(|| {
-                        self.module
-                            .and_then(|scope| scope.values.get(name.as_str()).copied())
+                        self.module.and_then(|(scope, _)| {
+                            scope.values.get(name.as_str()).map(|entry| entry.target)
+                        })
                     })
                     .ok_or_else(|| unknown_value(name))?;
                 self.reference(name, target, references);
             }
-            syntax::Expr::Member { base, .. } => self.resolve(base, references)?,
+            syntax::Expr::Member { base, name } => {
+                if let Some(target) = self.module_value(base, &name.name)? {
+                    self.reference(&name.name, target, references);
+                } else {
+                    self.resolve(base, references)?;
+                }
+            }
             syntax::Expr::Ascribed { expr, .. } => self.resolve(expr, references)?,
             syntax::Expr::Call { callee, arguments } => {
                 self.resolve(callee, references)?;
@@ -198,7 +239,14 @@ impl<'a> Resolver<'a, '_> {
                     self.resolve(item, references)?;
                 }
             }
-            syntax::Expr::Tag(_) => {}
+            syntax::Expr::Tag(tag) => {
+                for argument in &tag.arguments {
+                    self.resolve(&argument.value, references)?;
+                }
+                for child in tag.children.iter().flatten() {
+                    self.resolve(child, references)?;
+                }
+            }
             syntax::Expr::Body(body) => {
                 if let Some(bindings) = &body.bindings {
                     self.scopes.push(HashMap::new());
@@ -260,6 +308,19 @@ fn unknown_value(name: &syntax::Identifier) -> ResolveError {
         name: name.as_str().into(),
         cursor: name.cursor,
     }
+}
+
+fn module_path<'a>(expr: &'a syntax::Expr, names: &mut Vec<&'a syntax::Identifier>) -> bool {
+    match expr {
+        syntax::Expr::Name(name) if name.type_arguments.is_none() => names.push(&name.name),
+        syntax::Expr::Member { base, name }
+            if name.type_arguments.is_none() && module_path(base, names) =>
+        {
+            names.push(&name.name);
+        }
+        _ => return false,
+    }
+    true
 }
 
 #[cfg(test)]

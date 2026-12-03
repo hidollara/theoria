@@ -1,8 +1,8 @@
-use super::{CheckError, Checker, ExprKind, LocalBinding, TypedExpr, generic::substitute};
+use super::{CheckError, Checker, ExprKind, LocalBinding, TypedExpr, generic::substitute, in_file};
 use crate::{
     Cursor,
     semantics::{
-        ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
+        ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId, is_exported,
         resolve_type, resolve_type_with,
     },
     syntax,
@@ -20,12 +20,13 @@ pub struct MemberDeclaration {
     pub name: Box<str>,
     pub type_parameter_count: usize,
     pub ty: Type,
-
+    exported: bool,
     has_bounds: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct DeclaredMembers {
+    pub(super) file: usize,
     pub(super) native_constructor: Option<Vec<Type>>,
     pub(super) members: Vec<MemberDeclaration>,
     pub(super) definition: Option<CheckedTypeDefinition>,
@@ -44,6 +45,7 @@ pub(super) struct TypeBody<'a, 's> {
     pub(super) constructor: &'a [syntax::Attributed<syntax::Parameter>],
     pub(super) bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
     pub(super) scope: &'s ModuleScope<'a>,
+    pub(super) file: usize,
 }
 
 pub(super) enum MemberState<'a, 's> {
@@ -56,7 +58,7 @@ pub(super) fn collect_members(
     owner_parameters: &[syntax::TypeParameter],
     members: &[syntax::Attributed<syntax::TypeMember>],
     scope: &ModuleScope<'_>,
-
+    files: &[ModuleScope<'_>],
     declarations: &[TypeDeclaration],
 ) -> Result<Vec<MemberDeclaration>, ResolveError> {
     let mut names = HashSet::new();
@@ -85,8 +87,8 @@ pub(super) fn collect_members(
             Ok(MemberDeclaration {
                 name: name.as_str().into(),
                 type_parameter_count: parameters.len(),
-                ty: resolve_type_with(&member.item.ty, &lookup, scope, declarations)?,
-
+                ty: resolve_type_with(&member.item.ty, &lookup, scope, declarations, files)?,
+                exported: is_exported(member),
                 has_bounds: parameters
                     .iter()
                     .any(|parameter| !parameter.bounds.is_empty()),
@@ -118,7 +120,8 @@ impl<'a, 's> Checker<'a, 's> {
                     .iter()
                     .all(|parameter| parameter.item.ty.is_some()) =>
             {
-                self.constructor_parameter_types(*body)?
+                self.constructor_parameter_types(*body)
+                    .map_err(|error| in_file(error, self.paths.get(body.file).copied()))?
                     .into_iter()
                     .map(|ty| ty.expect("each parameter has an annotation"))
                     .collect()
@@ -179,12 +182,12 @@ impl<'a, 's> Checker<'a, 's> {
         };
         self.members[owner.0] = Some(MemberState::Inferring(body));
         let previous_scope = std::mem::replace(&mut self.scope, body.scope);
-
+        let previous_file = std::mem::replace(&mut self.current_file, body.file);
         let previous_parameters =
             std::mem::replace(&mut self.type_parameters, body.type_parameters);
         let checked = self.check_type_body(body);
         self.scope = previous_scope;
-
+        self.current_file = previous_file;
         self.type_parameters = previous_parameters;
         match checked {
             Ok(members) => {
@@ -193,7 +196,7 @@ impl<'a, 's> Checker<'a, 's> {
             }
             Err(error) => {
                 self.members[owner.0] = Some(MemberState::Pending(body));
-                Err(error)
+                Err(in_file(error, self.paths.get(body.file).copied()))
             }
         }
     }
@@ -210,8 +213,14 @@ impl<'a, 's> Checker<'a, 's> {
                     .ty
                     .as_ref()
                     .map(|ty| {
-                        resolve_type(ty, body.type_parameters, body.scope, self.declarations)
-                            .map_err(CheckError::Resolve)
+                        resolve_type(
+                            ty,
+                            body.type_parameters,
+                            body.scope,
+                            self.declarations,
+                            self.file_scopes,
+                        )
+                        .map_err(CheckError::Resolve)
                     })
                     .transpose()
             })
@@ -239,7 +248,7 @@ impl<'a, 's> Checker<'a, 's> {
                 name: item.item.name.as_str().into(),
                 type_parameter_count: 0,
                 ty: binding.expr.ty.clone(),
-
+                exported: is_exported(item),
                 has_bounds: false,
             })
             .collect();
@@ -252,6 +261,7 @@ impl<'a, 's> Checker<'a, 's> {
             )
             .collect();
         Ok(DeclaredMembers {
+            file: body.file,
             native_constructor: None,
             members,
             definition: Some(CheckedTypeDefinition {
@@ -299,6 +309,18 @@ impl<'a, 's> Checker<'a, 's> {
                 name: name.name.as_str().into(),
                 cursor,
             })?;
+        let owner_name = self.declarations[owner.0].name.as_ref();
+        let in_declaring_module = self
+            .scope
+            .types
+            .get(owner_name)
+            .is_some_and(|entry| entry.target == *owner);
+        if !in_declaring_module && !declaration.exported {
+            return Err(CheckError::Resolve(ResolveError::PrivateName {
+                name: name.name.as_str().into(),
+                cursor,
+            }));
+        }
         if declaration.has_bounds {
             return Err(CheckError::Unsupported {
                 construct: "members with contract bounds",
@@ -430,6 +452,25 @@ mod tests {
         assert_eq!(canvas.expr.kind, ExprKind::Reference(result.id));
         assert_eq!(result.expr.kind, ExprKind::Reference(*width));
         assert_eq!(checked.bindings[1].ty(), &named(0));
+    }
+
+    #[test]
+    fn members_require_export_outside_their_declaring_module() {
+        let source = "module ui {
+            type Width: {}
+            type Panel: { width: Width, @export visible: Width }
+            @export panel: Panel
+            local = panel.width
+        }";
+        let exported = parse_from_str(&format!("{source} visible = ui.panel.visible")).unwrap();
+        assert!(check_bindings(&exported).is_ok());
+
+        let private = parse_from_str(&format!("{source} width = ui.panel.width")).unwrap();
+        assert!(matches!(
+            check_bindings(&private),
+            Err(CheckError::Resolve(ResolveError::PrivateName { name, .. }))
+                if name.as_ref() == "width"
+        ));
     }
 
     #[test]
