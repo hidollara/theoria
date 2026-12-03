@@ -994,6 +994,77 @@ fn lambdas_read_full_result_expressions_and_can_be_grouped_before_a_call() {
 }
 
 #[test]
+fn a_block_ends_its_expression_before_an_ungrouped_call_or_member() {
+    for text in [
+        "r = (f) {}(x)",
+        "r = (f) {}.width",
+        "r = [x] (f(x)) {}(a)",
+        "r = [x] (f(x)) {}.width",
+    ] {
+        let error = parse_from_str(text).unwrap_err();
+        assert_eq!(error.cursor().offset, text.find('}').unwrap() + 1);
+    }
+}
+
+#[test]
+fn a_grouped_lambda_can_be_called_after_its_body_block() {
+    let source = Source("r = ([x] (f(x)) { f = make })(a).width");
+    source.assert_items(vec![ModuleItem::Binding {
+        name: source.id(0, "r"),
+        parameters: None,
+        body: BindingBody::Definition(Expr::Member {
+            base: Box::new(call(
+                Expr::Body(Body {
+                    result: Box::new(Expr::Lambda(Lambda {
+                        parameters: vec![plain(Parameter {
+                            name: source.id(6, "x"),
+                            ty: None,
+                        })],
+                        body: Box::new(Expr::Body(Body {
+                            result: Box::new(call(
+                                source.name(10, "f"),
+                                vec![source.name(12, "x")],
+                            )),
+                            bindings: Some(vec![plain(BindingDefinition {
+                                name: source.id(18, "f"),
+                                parameters: None,
+                                expr: source.name(22, "make"),
+                            })]),
+                        })),
+                    })),
+                    bindings: None,
+                }),
+                vec![source.name(30, "a")],
+            )),
+            name: reference(source.id(33, "width")),
+        }),
+    }]);
+}
+
+#[test]
+fn a_tag_child_with_a_block_can_be_followed_by_another_child() {
+    let source = Source("r = <Row>(a) {} (b)</Row>");
+    source.assert_items(vec![ModuleItem::Binding {
+        name: source.id(0, "r"),
+        parameters: None,
+        body: BindingBody::Definition(Expr::Tag(Tag {
+            name: source.qualified_name(5, "Row"),
+            arguments: vec![],
+            children: Some(vec![
+                Expr::Body(Body {
+                    result: Box::new(source.name(10, "a")),
+                    bindings: Some(vec![]),
+                }),
+                Expr::Body(Body {
+                    result: Box::new(source.name(17, "b")),
+                    bindings: None,
+                }),
+            ]),
+        })),
+    }]);
+}
+
+#[test]
 fn body_bindings_can_declare_their_own_type_parameters() {
     let source = Source("result = (helper<Width>(w)) { helper<T> = [x: T] x }");
     source.assert_items(vec![ModuleItem::Binding {
