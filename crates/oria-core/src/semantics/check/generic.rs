@@ -15,7 +15,7 @@ struct Candidates {
     result: Vec<Type>,
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_> {
     pub(super) fn infer_generic_call(
         &mut self,
         id: ValueId,
@@ -68,7 +68,7 @@ impl Checker<'_> {
             explicit
                 .iter()
                 .map(|ty| {
-                    resolve_type(ty, &[], self.scope, &self.types.declarations)
+                    resolve_type(ty, &[], self.scope, self.declarations)
                         .map_err(CheckError::Resolve)
                 })
                 .collect::<Result<Vec<_>, _>>()?
@@ -291,7 +291,7 @@ fn has_parameter(ty: &Type) -> bool {
     }
 }
 
-fn substitute(ty: &Type, arguments: &[Type]) -> Type {
+pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
     let many = |types: &[Type]| types.iter().map(|ty| substitute(ty, arguments)).collect();
     match ty {
         Type::Named {

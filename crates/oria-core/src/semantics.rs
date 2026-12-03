@@ -7,8 +7,8 @@ use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt};
 
 pub use self::check::{
-    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, ExprKind, TypedExpr,
-    check_bindings,
+    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, ExprKind, MemberDeclaration,
+    MemberId, TypedExpr, check_bindings,
 };
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
@@ -81,6 +81,10 @@ pub enum ResolveError {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
+    DuplicateMember {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     UnknownType {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -91,7 +95,11 @@ pub enum ResolveError {
         actual: usize,
         cursor: Option<Cursor>,
     },
-    QualifiedType {
+    ModuleReference {
+        cursor: Option<Cursor>,
+    },
+    Unsupported {
+        construct: &'static str,
         cursor: Option<Cursor>,
     },
 }
@@ -102,7 +110,12 @@ impl fmt::Display for ResolveError {
             Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),
             Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
+            Self::DuplicateMember { name, .. } => write!(f, "member {name:?} is already declared"),
             Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
+            Self::ModuleReference { .. } => f.write_str("module references are not supported yet"),
+            Self::Unsupported { construct, .. } => {
+                write!(f, "{construct} are not supported yet")
+            }
             Self::TypeArgumentCount {
                 name,
                 expected,
@@ -114,52 +127,16 @@ impl fmt::Display for ResolveError {
                     "type {name:?} expects {expected} type arguments, got {actual}"
                 )
             }
-            Self::QualifiedType { .. } => {
-                f.write_str("qualified type resolution is not supported yet")
-            }
         }
     }
 }
 
 impl Error for ResolveError {}
 
-/// Resolve type names in top-level binding declarations in one module.
+/// Resolve type names in the bindings of a single module.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
-    let (types, _) = resolve_binding_types_and_scope(module)?;
-    Ok(types)
-}
-
-type ModuleScope<'a> = HashMap<&'a str, TypeId>;
-
-fn resolve_binding_types_and_scope(
-    module: &syntax::Module,
-) -> Result<(BindingTypes, ModuleScope<'_>), ResolveError> {
-    let mut names = HashMap::new();
     let mut declarations = Vec::new();
-    for item in &module.items {
-        if let syntax::ModuleItem::TypeDeclaration {
-            name, parameters, ..
-        }
-        | syntax::ModuleItem::TypeDefinition {
-            name, parameters, ..
-        } = &item.item
-        {
-            if names
-                .insert(name.as_str(), TypeId(declarations.len()))
-                .is_some()
-            {
-                return Err(ResolveError::DuplicateType {
-                    name: name.as_str().into(),
-                    cursor: name.cursor,
-                });
-            }
-            declarations.push(TypeDeclaration {
-                name: name.as_str().into(),
-                parameter_count: parameters.as_deref().unwrap_or_default().len(),
-            });
-        }
-    }
-
+    let scope = ModuleScope::collect(module, &mut declarations)?;
     let mut bindings = Vec::new();
     for item in &module.items {
         if let syntax::ModuleItem::Binding {
@@ -173,41 +150,136 @@ fn resolve_binding_types_and_scope(
                 ty: resolve_type(
                     ty,
                     parameters.as_deref().unwrap_or_default(),
-                    &names,
+                    &scope,
                     &declarations,
                 )?,
             });
         }
     }
-    Ok((
-        BindingTypes {
-            declarations,
-            bindings,
-        },
-        names,
-    ))
+    Ok(BindingTypes {
+        declarations,
+        bindings,
+    })
+}
+
+#[derive(Default)]
+struct ModuleScope<'a> {
+    types: HashMap<&'a str, TypeId>,
+    values: HashMap<&'a str, ValueId>,
+}
+
+impl<'a> ModuleScope<'a> {
+    fn register_values(
+        &mut self,
+        module: &'a syntax::Module,
+        next_id: &mut usize,
+    ) -> Result<(), ResolveError> {
+        for item in &module.items {
+            match &item.item {
+                syntax::ModuleItem::Binding { name, .. } => {
+                    let entry = self.values.entry(name.as_str());
+                    let std::collections::hash_map::Entry::Vacant(entry) = entry else {
+                        return Err(ResolveError::DuplicateValue {
+                            name: name.as_str().into(),
+                            cursor: name.cursor,
+                        });
+                    };
+                    entry.insert(ValueId(*next_id));
+                    *next_id += 1;
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn collect(
+        module: &'a syntax::Module,
+        declarations: &mut Vec<TypeDeclaration>,
+    ) -> Result<Self, ResolveError> {
+        let mut scope = Self::default();
+        for item in &module.items {
+            let (construct, cursor) = match &item.item {
+                syntax::ModuleItem::TypeDeclaration {
+                    name, parameters, ..
+                }
+                | syntax::ModuleItem::TypeDefinition {
+                    name, parameters, ..
+                } => {
+                    if scope
+                        .types
+                        .insert(name.as_str(), TypeId(declarations.len()))
+                        .is_some()
+                    {
+                        return Err(ResolveError::DuplicateType {
+                            name: name.as_str().into(),
+                            cursor: name.cursor,
+                        });
+                    }
+                    declarations.push(TypeDeclaration {
+                        name: name.as_str().into(),
+                        parameter_count: parameters.as_deref().unwrap_or_default().len(),
+                    });
+                    continue;
+                }
+                syntax::ModuleItem::Module { name, .. }
+                | syntax::ModuleItem::ExternalModule { name } => {
+                    ("module declarations", name.cursor)
+                }
+                syntax::ModuleItem::Contract { name, .. } => ("contracts", name.cursor),
+                syntax::ModuleItem::Impl { contract, .. } => (
+                    "contract implementations",
+                    contract
+                        .name
+                        .as_slice()
+                        .first()
+                        .and_then(|name| name.cursor),
+                ),
+                syntax::ModuleItem::Alias { name, .. } => ("aliases", name.cursor),
+                syntax::ModuleItem::Binding { .. } => continue,
+            };
+            return Err(ResolveError::Unsupported { construct, cursor });
+        }
+        Ok(scope)
+    }
 }
 
 fn resolve_type(
     ty: &syntax::Type,
     parameters: &[syntax::TypeParameter],
-    names: &HashMap<&str, TypeId>,
+    scope: &ModuleScope<'_>,
     declarations: &[TypeDeclaration],
 ) -> Result<Type, ResolveError> {
-    let resolve = |ty| resolve_type(ty, parameters, names, declarations);
+    resolve_type_with(
+        ty,
+        &|name| parameters.iter().position(|p| p.name.as_str() == name),
+        scope,
+        declarations,
+    )
+}
+
+fn resolve_type_with(
+    ty: &syntax::Type,
+    parameter: &impl Fn(&str) -> Option<usize>,
+    scope: &ModuleScope<'_>,
+    declarations: &[TypeDeclaration],
+) -> Result<Type, ResolveError> {
+    let resolve = |ty| resolve_type_with(ty, parameter, scope, declarations);
     Ok(match ty {
         syntax::Type::Named(named) => {
-            let [name] = named.name.as_slice() else {
-                return Err(ResolveError::QualifiedType {
-                    cursor: named.name.as_slice()[0].cursor,
+            let (name, path) = named
+                .name
+                .as_slice()
+                .split_last()
+                .expect("a name has at least one identifier");
+            if let Some(first) = path.first() {
+                return Err(ResolveError::ModuleReference {
+                    cursor: first.cursor,
                 });
-            };
-            let (target, expected) = if let Some(index) = parameters
-                .iter()
-                .position(|p| p.name.as_str() == name.as_str())
-            {
+            }
+            let (target, expected) = if let Some(index) = parameter(name.as_str()) {
                 (TypeTarget::Parameter(index), 0)
-            } else if let Some(id) = names.get(name.as_str()) {
+            } else if let Some(id) = scope.types.get(name.as_str()) {
                 (
                     TypeTarget::Declaration(*id),
                     declarations[id.0].parameter_count,
@@ -267,6 +339,15 @@ mod tests {
             }]
         );
         assert_eq!(module.type_name(TypeId(0)), Some("Width"));
+    }
+
+    #[test]
+    fn a_qualified_type_reports_an_unsupported_module_reference() {
+        let syntax = parse_from_str("value: ui.Width").unwrap();
+        assert!(matches!(
+            resolve_binding_types(&syntax),
+            Err(ResolveError::ModuleReference { .. })
+        ));
     }
 
     #[test]

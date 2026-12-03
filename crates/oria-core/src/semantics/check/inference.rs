@@ -32,7 +32,7 @@ impl ParameterRequirements {
     }
 }
 
-impl Checker<'_> {
+impl Checker<'_, '_> {
     pub(super) fn check_lambda_body(
         &mut self,
         lambda: &syntax::Lambda,
@@ -123,6 +123,7 @@ impl Checker<'_> {
         }
         match &expr.kind {
             ExprKind::Reference(id) => self.lambda_requirements.contains_key(id),
+            ExprKind::Member { base, .. } => self.depends_on_parameter_requirements(base),
             ExprKind::Ascribed(inner) | ExprKind::Lambda { body: inner, .. } => {
                 self.depends_on_parameter_requirements(inner)
             }

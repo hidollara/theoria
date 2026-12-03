@@ -1,4 +1,4 @@
-use super::ResolveError;
+use super::{ModuleScope, ResolveError};
 use crate::{Cursor, syntax};
 use std::collections::{HashMap, hash_map::Entry};
 
@@ -49,6 +49,8 @@ pub(super) fn resolve_values_with(
         declarations: Vec::new(),
         scopes: vec![HashMap::new()],
         on_name: &mut on_name,
+        module: None,
+        first_id: 0,
     };
     let mut definitions = Vec::new();
     for item in &module.items {
@@ -73,10 +75,30 @@ pub(super) fn resolve_values_with(
     })
 }
 
+pub(super) fn resolve_definition<'a>(
+    expr: &'a syntax::Expr,
+    scope: &ModuleScope<'a>,
+    next_id: &mut usize,
+    mut on_name: impl FnMut(&syntax::Identifier, ValueId),
+) -> Result<(), ResolveError> {
+    let mut resolver = Resolver {
+        declarations: Vec::new(),
+        scopes: vec![],
+        on_name: &mut on_name,
+        module: Some(scope),
+        first_id: *next_id,
+    };
+    resolver.resolve(expr, &mut Vec::new())?;
+    *next_id += resolver.declarations.len();
+    Ok(())
+}
+
 struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
     scopes: Vec<HashMap<&'a str, ValueId>>,
     on_name: &'callback mut dyn FnMut(&syntax::Identifier, ValueId),
+    module: Option<&'callback ModuleScope<'a>>,
+    first_id: usize,
 }
 
 impl<'a> Resolver<'a, '_> {
@@ -91,7 +113,7 @@ impl<'a> Resolver<'a, '_> {
                 cursor: name.cursor,
             });
         };
-        let id = ValueId(self.declarations.len());
+        let id = ValueId(self.first_id + self.declarations.len());
         entry.insert(id);
         self.declarations.push(ValueDeclaration {
             name: name.as_str().into(),
@@ -99,6 +121,27 @@ impl<'a> Resolver<'a, '_> {
         });
         (self.on_name)(name, id);
         Ok(id)
+    }
+
+    fn local_value(&self, name: &str) -> Option<ValueId> {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .copied()
+    }
+
+    fn reference(
+        &mut self,
+        name: &syntax::Identifier,
+        target: ValueId,
+        references: &mut Vec<ValueReference>,
+    ) {
+        references.push(ValueReference {
+            target,
+            cursor: name.cursor,
+        });
+        (self.on_name)(name, target);
     }
 
     fn resolve(
@@ -110,24 +153,16 @@ impl<'a> Resolver<'a, '_> {
             syntax::Expr::Name(reference) => {
                 let name = &reference.name;
                 let target = self
-                    .scopes
-                    .iter()
-                    .rev()
-                    .find_map(|scope| scope.get(name.as_str()))
-                    .copied()
-                    .ok_or_else(|| ResolveError::UnknownValue {
-                        name: name.as_str().into(),
-                        cursor: name.cursor,
-                    })?;
-                references.push(ValueReference {
-                    target,
-                    cursor: name.cursor,
-                });
-                (self.on_name)(name, target);
+                    .local_value(name.as_str())
+                    .or_else(|| {
+                        self.module
+                            .and_then(|scope| scope.values.get(name.as_str()).copied())
+                    })
+                    .ok_or_else(|| unknown_value(name))?;
+                self.reference(name, target, references);
             }
-            syntax::Expr::Member { base, .. } | syntax::Expr::Ascribed { expr: base, .. } => {
-                self.resolve(base, references)?;
-            }
+            syntax::Expr::Member { base, .. } => self.resolve(base, references)?,
+            syntax::Expr::Ascribed { expr, .. } => self.resolve(expr, references)?,
             syntax::Expr::Call { callee, arguments } => {
                 self.resolve(callee, references)?;
                 for argument in arguments {
@@ -184,6 +219,13 @@ impl<'a> Resolver<'a, '_> {
         self.resolve(&lambda.body, references)?;
         self.scopes.pop();
         Ok(())
+    }
+}
+
+fn unknown_value(name: &syntax::Identifier) -> ResolveError {
+    ResolveError::UnknownValue {
+        name: name.as_str().into(),
+        cursor: name.cursor,
     }
 }
 
