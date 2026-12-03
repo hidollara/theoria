@@ -1,6 +1,6 @@
 use super::{
-    Checker, State, Type, TypeTarget, ValueId, ValueTarget, collect_alternatives, is_assignable,
-    same_type,
+    CheckError, Checker, State, Type, TypeTarget, ValueId, ValueTarget, collect_alternatives,
+    is_assignable, same_type,
 };
 use crate::syntax::{Expr, Identifier, NameReference};
 use std::{collections::HashMap, ptr};
@@ -29,6 +29,7 @@ struct Constraints {
     requirements: Vec<Requirement>,
     parameters: HashMap<ValueId, TermId>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
+    dependency_error: Option<CheckError>,
 }
 
 pub(super) struct BindingSolution {
@@ -38,20 +39,38 @@ pub(super) struct BindingSolution {
 }
 
 impl Checker<'_, '_> {
-    pub(super) fn solve_binding_constraints(&self, expr: &Expr) -> Option<BindingSolution> {
+    pub(super) fn solve_expression_constraints(
+        &mut self,
+        expr: &Expr,
+        expected: Option<&Type>,
+    ) -> Result<Option<BindingSolution>, CheckError> {
         if !self.parameter_requirements.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut constraints = Constraints::default();
-        let root = constraints.expression(self, expr, false)?;
-        constraints.solve(root)
+        let root = constraints.expression(self, expr, false);
+        if let Some(error) = constraints.dependency_error {
+            return Err(error);
+        }
+        let Some(root) = root else { return Ok(None) };
+        if let Some(expected) = expected {
+            let Some(expected) = constraints.type_term(expected, None) else {
+                return Ok(None);
+            };
+            constraints.requirements.push(Requirement {
+                actual: root,
+                expected,
+                expression: ptr::from_ref(expr),
+            });
+        }
+        Ok(constraints.solve(root))
     }
 }
 
 impl Constraints {
     fn expression(
         &mut self,
-        checker: &Checker<'_, '_>,
+        checker: &mut Checker<'_, '_>,
         expr: &Expr,
         called: bool,
     ) -> Option<TermId> {
@@ -123,7 +142,11 @@ impl Constraints {
         }
     }
 
-    fn array_expression(&mut self, checker: &Checker<'_, '_>, mut expr: &Expr) -> Option<TermId> {
+    fn array_expression(
+        &mut self,
+        checker: &mut Checker<'_, '_>,
+        mut expr: &Expr,
+    ) -> Option<TermId> {
         while let Expr::Body(body) = expr
             && body.bindings.as_ref().is_none_or(Vec::is_empty)
         {
@@ -146,7 +169,7 @@ impl Constraints {
 
     fn reference(
         &mut self,
-        checker: &Checker<'_, '_>,
+        checker: &mut Checker<'_, '_>,
         reference: &NameReference,
         called: bool,
     ) -> Option<TermId> {
@@ -171,6 +194,13 @@ impl Constraints {
         {
             return None;
         }
+        if matches!(binding.state, State::Pending(_))
+            && let Err(error) = checker.infer_binding(id, reference.name.cursor)
+        {
+            self.dependency_error = Some(error);
+            return None;
+        }
+        let binding = checker.binding(id)?;
         let signature = match &binding.state {
             State::Declared(ty) => ty,
             State::Checked(expr) => &expr.ty,
@@ -508,6 +538,55 @@ mod tests {
         assert!(matches!(
             check_bindings(&module),
             Err(CheckError::CannotInferParameter { name, .. }) if name.as_ref() == "x"
+        ));
+    }
+
+    #[test]
+    fn a_forward_reference_is_solved_from_its_own_definition() {
+        let module = parse_from_str(
+            "type A: {}
+             a: A
+             make<T>: [] T
+             apply<I, O>: [[I] O, I] O
+             consume: [A] A
+             value = consume(apply(id<_>, make()))
+             id<T> = [x: T] x",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[4].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_scope_and_a_reachable_branch_can_solve_nested_calls() {
+        let module = parse_from_str(
+            "type A: {}
+             a: A
+             id<T>: [T] T
+             make<T>: [] T
+             apply<I, O>: [[I] O, I] O
+             consume: [A] A
+             scoped = (localConsume(apply(id<_>, make()))) { localConsume = consume }
+             branched = ?(a)[[x] consume(apply(id<_>, make()))]",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[5].ty(), checked.bindings[0].ty());
+        assert_eq!(checked.bindings[6].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_requirement_in_the_body_cannot_solve_a_local_binding() {
+        let module = parse_from_str(
+            "type A: {}
+             make<T>: [] T
+             consume: [A] A
+             value = (consume(local)) { local = make() }",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "T"
         ));
     }
 }

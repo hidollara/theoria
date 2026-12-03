@@ -582,11 +582,7 @@ impl<'a, 's> Checker<'a, 's> {
                 let previous_parameters =
                     std::mem::replace(&mut self.type_parameters, type_parameters);
 
-                let solution = self.solve_binding_constraints(expr);
-                let expected = solution.as_ref().map(|solution| solution.ty.clone());
-                let previous_solution = std::mem::replace(&mut self.binding_solution, solution);
-                let result = self.infer_expr(expr, expected.as_ref(), definition_cursor);
-                self.binding_solution = previous_solution;
+                let result = self.infer_expression_with_constraints(expr, None, definition_cursor);
                 self.scope = previous_scope;
 
                 self.type_parameters = previous_parameters;
@@ -603,6 +599,23 @@ impl<'a, 's> Checker<'a, 's> {
                 }
             }
         }
+    }
+
+    fn infer_expression_with_constraints(
+        &mut self,
+        expr: &'a syntax::Expr,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let solution = self.solve_expression_constraints(expr, expected)?;
+        let Some(solution) = solution else {
+            return self.infer_expr(expr, expected, cursor);
+        };
+        let ty = solution.ty.clone();
+        let previous = self.binding_solution.replace(solution);
+        let result = self.infer_expr(expr, Some(&ty), cursor);
+        self.binding_solution = previous;
+        result
     }
 
     fn infer_expr(
@@ -842,7 +855,15 @@ impl<'a, 's> Checker<'a, 's> {
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         self.check_body(body, |checker, result| {
-            checker.infer_expr(result, expected, cursor)
+            if body
+                .bindings
+                .as_ref()
+                .is_some_and(|bindings| !bindings.is_empty())
+            {
+                checker.infer_expression_with_constraints(result, expected, cursor)
+            } else {
+                checker.infer_expr(result, expected, cursor)
+            }
         })
     }
 
