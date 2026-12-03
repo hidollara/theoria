@@ -3,11 +3,11 @@ use crate::{
     Cursor,
     semantics::{
         ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
-        resolve_type_with,
+        resolve_type, resolve_type_with,
     },
     syntax,
 };
-use std::{collections::HashSet, ptr};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MemberId {
@@ -26,6 +26,7 @@ pub struct MemberDeclaration {
 
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct DeclaredMembers {
+    pub(super) native_constructor: Option<Vec<Type>>,
     pub(super) members: Vec<MemberDeclaration>,
     pub(super) definition: Option<CheckedTypeDefinition>,
 }
@@ -47,7 +48,7 @@ pub(super) struct TypeBody<'a, 's> {
 
 pub(super) enum MemberState<'a, 's> {
     Pending(TypeBody<'a, 's>),
-    Inferring,
+    Inferring(TypeBody<'a, 's>),
     Checked(DeclaredMembers),
 }
 
@@ -95,6 +96,69 @@ pub(super) fn collect_members(
 }
 
 impl<'a, 's> Checker<'a, 's> {
+    pub(super) fn constructor(
+        &mut self,
+        owner: TypeId,
+        type_parameters: &[syntax::TypeParameter],
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        if type_parameters.iter().any(|param| !param.bounds.is_empty()) {
+            return Err(CheckError::Unsupported {
+                construct: "constructors with contract bounds",
+                cursor,
+            });
+        }
+        let parameters = match self.members[owner.0]
+            .as_ref()
+            .expect("a type has a member state")
+        {
+            MemberState::Pending(body) | MemberState::Inferring(body)
+                if body
+                    .constructor
+                    .iter()
+                    .all(|parameter| parameter.item.ty.is_some()) =>
+            {
+                self.constructor_parameter_types(*body)?
+                    .into_iter()
+                    .map(|ty| ty.expect("each parameter has an annotation"))
+                    .collect()
+            }
+            _ => {
+                self.check_type_definition(owner, cursor)?;
+                let Some(MemberState::Checked(checked)) = &self.members[owner.0] else {
+                    unreachable!("the constructed type has been checked");
+                };
+                if let Some(definition) = &checked.definition {
+                    definition
+                        .parameters
+                        .iter()
+                        .map(|(_, ty)| ty.clone())
+                        .collect()
+                } else {
+                    checked
+                        .native_constructor
+                        .clone()
+                        .expect("a resolved constructor is declared")
+                }
+            }
+        };
+        Ok(TypedExpr {
+            ty: Type::Function {
+                parameters,
+                result: Box::new(Type::Named {
+                    target: TypeTarget::Declaration(owner),
+                    arguments: (0..type_parameters.len())
+                        .map(|index| Type::Named {
+                            target: TypeTarget::Parameter(index),
+                            arguments: vec![],
+                        })
+                        .collect(),
+                }),
+            },
+            kind: ExprKind::Constructor(owner),
+        })
+    }
+
     pub(super) fn check_type_definition(
         &mut self,
         owner: TypeId,
@@ -105,7 +169,7 @@ impl<'a, 's> Checker<'a, 's> {
             .expect("a type has a member state");
         let body = match state {
             MemberState::Checked(_) => return Ok(()),
-            MemberState::Inferring => {
+            MemberState::Inferring(_) => {
                 return Err(CheckError::CannotInferCycle {
                     name: self.declarations[owner.0].name.clone(),
                     cursor,
@@ -113,7 +177,7 @@ impl<'a, 's> Checker<'a, 's> {
             }
             MemberState::Pending(body) => *body,
         };
-        self.members[owner.0] = Some(MemberState::Inferring);
+        self.members[owner.0] = Some(MemberState::Inferring(body));
         let previous_scope = std::mem::replace(&mut self.scope, body.scope);
 
         let previous_parameters =
@@ -134,24 +198,33 @@ impl<'a, 's> Checker<'a, 's> {
         }
     }
 
-    fn check_type_body(&mut self, body: TypeBody<'a, 's>) -> Result<DeclaredMembers, CheckError> {
-        let parameters: Vec<_> = body
-            .constructor
-            .iter()
-            .map(|parameter| self.value_ids[&ptr::from_ref(&parameter.item.name)])
-            .collect();
-        let mut parameter_types = body
-            .constructor
+    fn constructor_parameter_types(
+        &self,
+        body: TypeBody<'a, 's>,
+    ) -> Result<Vec<Option<Type>>, CheckError> {
+        body.constructor
             .iter()
             .map(|parameter| {
                 parameter
                     .item
                     .ty
                     .as_ref()
-                    .map(|ty| self.resolve_annotation(ty))
+                    .map(|ty| {
+                        resolve_type(ty, body.type_parameters, body.scope, self.declarations)
+                            .map_err(CheckError::Resolve)
+                    })
                     .transpose()
             })
-            .collect::<Result<Vec<_>, _>>()?;
+            .collect()
+    }
+
+    fn check_type_body(&mut self, body: TypeBody<'a, 's>) -> Result<DeclaredMembers, CheckError> {
+        let parameters: Vec<_> = body
+            .constructor
+            .iter()
+            .map(|parameter| self.local_id(&parameter.item.name))
+            .collect();
+        let mut parameter_types = self.constructor_parameter_types(body)?;
         let (_, bindings) = self.check_parameter_scope(
             body.constructor,
             &parameters,
@@ -179,6 +252,7 @@ impl<'a, 's> Checker<'a, 's> {
             )
             .collect();
         Ok(DeclaredMembers {
+            native_constructor: None,
             members,
             definition: Some(CheckedTypeDefinition {
                 parameters,
@@ -396,6 +470,120 @@ mod tests {
         )
         .unwrap();
         assert_eq!(check_bindings(&module).unwrap().bindings[2].ty(), &named(0));
+    }
+
+    #[test]
+    fn a_constructor_call_keeps_the_constructed_type_and_its_arguments() {
+        use crate::semantics::CheckedBinding;
+
+        let module = parse_from_str(
+            "type Width: {}
+             measure: [Width] Width
+             type Panel = [input] { width = measure(input) }
+             width: Width
+             panel = Panel(width)
+             value = panel.width",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let panel = TypeId(1);
+        assert_eq!(
+            checked.bindings[2],
+            CheckedBinding {
+                name: "panel".into(),
+                body: CheckedBindingBody::Definition(TypedExpr {
+                    ty: named(1),
+                    kind: ExprKind::Call {
+                        callee: Box::new(TypedExpr {
+                            ty: Type::Function {
+                                parameters: vec![named(0)],
+                                result: Box::new(named(1)),
+                            },
+                            kind: ExprKind::Constructor(panel),
+                        }),
+                        type_arguments: vec![],
+                        arguments: vec![TypedExpr {
+                            ty: named(0),
+                            kind: ExprKind::Reference(ValueId(1)),
+                        }],
+                    },
+                }),
+            },
+        );
+        assert_eq!(checked.bindings[3].ty(), &named(0));
+    }
+
+    #[test]
+    fn a_constructor_type_argument_can_come_from_the_argument_result_or_reference() {
+        let module = parse_from_str(
+            "type Width: [] {}
+             type Box<T> = [item: T] { value = item }
+             type Empty<T>: [] {}
+             inferred = Box(Width())
+             explicit = Box<Width>(Width())
+             expected = Empty(): Empty<Width>",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let box_of_width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(1)),
+            arguments: vec![named(0)],
+        };
+        assert_eq!(checked.bindings[0].ty(), &box_of_width);
+        assert_eq!(checked.bindings[1].ty(), &box_of_width);
+        assert_eq!(
+            checked.bindings[2].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(2)),
+                arguments: vec![named(0)],
+            }
+        );
+    }
+
+    #[test]
+    fn a_constructor_call_checks_its_argument_type() {
+        let prefix = "type Width: {}\ntype Height: [] {}\ntype Panel: [Width] {}\npanel = Panel(";
+        let module = parse_from_str(&format!("{prefix}Height())")).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::TypeMismatch {
+                expected: "Width".into(),
+                actual: "Height".into(),
+                cursor: Some(Cursor::default().advanced(prefix.chars())),
+            }),
+        );
+    }
+
+    #[test]
+    fn a_native_type_without_constructor_arguments_declared_has_no_constructor() {
+        let prefix = "type Width: {}\nwidth = ";
+        let module = parse_from_str(&format!("{prefix}Width()")).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::Resolve(ResolveError::UnknownValue {
+                name: "Width".into(),
+                cursor: Some(Cursor::default().advanced(prefix.chars())),
+            })),
+        );
+    }
+
+    #[test]
+    fn an_annotated_constructor_signature_is_available_in_its_own_body() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Panel = [width: Width] { make = [other: Width] Panel(other) }",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(
+            checked.type_definition(TypeId(1)).unwrap().bindings[0]
+                .expr
+                .ty,
+            Type::Function {
+                parameters: vec![named(0)],
+                result: Box::new(named(1)),
+            },
+        );
     }
 
     #[test]

@@ -140,6 +140,7 @@ impl<'a> Checker<'a, '_> {
             return false;
         }
         match &expr.kind {
+            ExprKind::Constructor(_) => false,
             ExprKind::Reference(id) => {
                 self.parameter_requirements.contains_key(id)
                     || self.local_bindings.get(id).is_some_and(|binding| {

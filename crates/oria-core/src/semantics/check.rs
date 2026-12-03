@@ -7,7 +7,7 @@ pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
 use self::members::{DeclaredMembers, MemberState, TypeBody, collect_members};
 use super::{
     ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId, resolve_type,
-    values::{resolve_definition, resolve_type_body},
+    values::{ValueTarget, resolve_definition, resolve_type_body},
 };
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt, ptr};
@@ -77,6 +77,7 @@ pub struct LocalBinding {
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Reference(ValueId),
+    Constructor(TypeId),
     Member {
         base: Box<TypedExpr>,
         member: MemberId,
@@ -242,7 +243,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
     let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
     collect_bindings(module, &scope, &declarations, &mut bindings, &mut members)
         .map_err(CheckError::Resolve)?;
-    let mut value_ids = HashMap::new();
+    let mut value_targets = HashMap::new();
     for member in members.iter().flatten() {
         if let MemberState::Pending(body) = member {
             resolve_type_body(
@@ -251,7 +252,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
                 body.scope,
                 &mut next_id,
                 |name, target| {
-                    value_ids.insert(ptr::from_ref(name), target);
+                    value_targets.insert(ptr::from_ref(name), target);
                 },
             )
             .map_err(CheckError::Resolve)?;
@@ -260,7 +261,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
     for binding in &bindings {
         if let State::Pending(expr) = binding.state {
             resolve_definition(expr, binding.scope, &mut next_id, |name, target| {
-                value_ids.insert(ptr::from_ref(name), target);
+                value_targets.insert(ptr::from_ref(name), target);
             })
             .map_err(CheckError::Resolve)?;
         }
@@ -272,7 +273,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         type_parameters: &[],
         bindings,
         local_bindings: HashMap::new(),
-        value_ids,
+        value_targets,
         local_types: HashMap::new(),
         parameter_requirements: HashMap::new(),
     };
@@ -327,17 +328,24 @@ fn collect_bindings<'a, 's>(
             syntax::ModuleItem::TypeDeclaration {
                 name,
                 parameters,
+                constructor,
                 members: declared,
-                ..
             } => {
                 let id = scope.types[name.as_str()];
+                let parameters = parameters.as_deref().unwrap_or_default();
                 members[id.0] = Some(MemberState::Checked(DeclaredMembers {
-                    members: collect_members(
-                        parameters.as_deref().unwrap_or_default(),
-                        declared,
-                        scope,
-                        declarations,
-                    )?,
+                    native_constructor: constructor
+                        .as_ref()
+                        .map(|inputs| {
+                            inputs
+                                .iter()
+                                .map(|input| {
+                                    resolve_type(&input.item, parameters, scope, declarations)
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                        .transpose()?,
+                    members: collect_members(parameters, declared, scope, declarations)?,
                     definition: None,
                 }));
             }
@@ -362,7 +370,9 @@ fn collect_bindings<'a, 's>(
                 parameters,
             } => {
                 let parameters = parameters.as_deref().unwrap_or_default();
-                let id = scope.values[name.as_str()];
+                let ValueTarget::Binding(id) = scope.values[name.as_str()] else {
+                    unreachable!("a binding has a binding target");
+                };
                 debug_assert_eq!(id.0, bindings.len());
                 let state = match body {
                     syntax::BindingBody::Declaration(ty) => {
@@ -408,12 +418,19 @@ struct Checker<'a, 's> {
     type_parameters: &'a [syntax::TypeParameter],
     bindings: Vec<Binding<'a, 's>>,
     local_bindings: HashMap<ValueId, Binding<'a, 's>>,
-    value_ids: HashMap<*const syntax::Identifier, ValueId>,
+    value_targets: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
     local_types: HashMap<ValueId, Type>,
     parameter_requirements: HashMap<ValueId, ParameterRequirements>,
 }
 
 impl<'a, 's> Checker<'a, 's> {
+    fn local_id(&self, name: &syntax::Identifier) -> ValueId {
+        let ValueTarget::Binding(id) = self.value_targets[&ptr::from_ref(name)] else {
+            unreachable!("a local declaration has a binding target");
+        };
+        id
+    }
+
     fn binding(&self, id: ValueId) -> Option<&Binding<'a, 's>> {
         self.bindings
             .get(id.0)
@@ -482,23 +499,31 @@ impl<'a, 's> Checker<'a, 's> {
         let cursor = expression_cursor(expr).or(fallback);
         let actual = match expr {
             syntax::Expr::Member { base, name }
-                if !self.value_ids.contains_key(&ptr::from_ref(&name.name)) =>
+                if !self.value_targets.contains_key(&ptr::from_ref(&name.name)) =>
             {
                 self.infer_member(base, name, cursor)?
             }
             syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } => {
-                let Some(&id) = self.value_ids.get(&ptr::from_ref(&name.name)) else {
-                    return Err(CheckError::Unsupported {
-                        construct: "members of values",
-                        cursor,
-                    });
-                };
                 if name.type_arguments.is_some() {
                     return Err(CheckError::Unsupported {
                         construct: "value type arguments",
                         cursor,
                     });
                 }
+                let id = match self.value_targets[&ptr::from_ref(&name.name)] {
+                    ValueTarget::Binding(id) => id,
+                    ValueTarget::Constructor(id, parameters) => {
+                        if !parameters.is_empty() {
+                            return Err(CheckError::Unsupported {
+                                construct: "generic constructor references outside a call",
+                                cursor,
+                            });
+                        }
+                        let constructor = self.constructor(id, parameters, cursor)?;
+                        self.check_expected(&constructor.ty, expected, cursor)?;
+                        return Ok(constructor);
+                    }
+                };
                 let ty = match self.local_types.get(&id) {
                     Some(ty) => ty.clone(),
                     None => {
@@ -530,14 +555,35 @@ impl<'a, 's> Checker<'a, 's> {
             syntax::Expr::Call { callee, arguments } => {
                 if let syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } =
                     callee.as_ref()
-                    && let Some(&id) = self.value_ids.get(&ptr::from_ref(&name.name))
-                    && self
-                        .binding(id)
-                        .is_some_and(|binding| !binding.parameters.is_empty())
+                    && let Some(&target) = self.value_targets.get(&ptr::from_ref(&name.name))
                 {
-                    let actual = self.infer_generic_call(id, name, arguments, expected, cursor)?;
-                    self.check_expected(&actual.ty, expected, cursor)?;
-                    return Ok(actual);
+                    let actual = match target {
+                        ValueTarget::Binding(id)
+                            if self
+                                .binding(id)
+                                .is_some_and(|binding| !binding.parameters.is_empty()) =>
+                        {
+                            Some(self.infer_generic_call(id, name, arguments, expected, cursor)?)
+                        }
+                        ValueTarget::Constructor(id, parameters)
+                            if !parameters.is_empty() || name.type_arguments.is_some() =>
+                        {
+                            let constructor = self.constructor(id, parameters, cursor)?;
+                            Some(self.infer_instantiated_call(
+                                constructor,
+                                parameters,
+                                name,
+                                arguments,
+                                expected,
+                                cursor,
+                            )?)
+                        }
+                        _ => None,
+                    };
+                    if let Some(actual) = actual {
+                        self.check_expected(&actual.ty, expected, cursor)?;
+                        return Ok(actual);
+                    }
                 }
                 let callee = self.infer_expr(callee, None, cursor)?;
                 let Type::Function { parameters, result } = &callee.ty else {
@@ -568,9 +614,21 @@ impl<'a, 's> Checker<'a, 's> {
                     },
                 }
             }
-            _ => {
+            syntax::Expr::Tag(_) => {
                 return Err(CheckError::Unsupported {
-                    construct: "this expression",
+                    construct: "tag expressions",
+                    cursor,
+                });
+            }
+            syntax::Expr::Match { .. } => {
+                return Err(CheckError::Unsupported {
+                    construct: "match expressions",
+                    cursor,
+                });
+            }
+            syntax::Expr::Literal(_) => {
+                return Err(CheckError::Unsupported {
+                    construct: "string literals",
                     cursor,
                 });
             }
@@ -659,7 +717,7 @@ impl<'a, 's> Checker<'a, 's> {
         let mut ids = Vec::with_capacity(bindings.len());
         for binding in bindings {
             let binding = &binding.item;
-            let id = self.value_ids[&ptr::from_ref(&binding.name)];
+            let id = self.local_id(&binding.name);
             self.local_bindings.insert(
                 id,
                 Binding {
@@ -747,7 +805,7 @@ impl<'a, 's> Checker<'a, 's> {
             } else {
                 expected.cloned()
             };
-            parameters.push(self.value_ids[&ptr::from_ref(&parameter.name)]);
+            parameters.push(self.local_id(&parameter.name));
             parameter_types.push(ty);
         }
 
@@ -845,6 +903,7 @@ fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
         syntax::Expr::Call { callee, .. } => expression_cursor(callee),
         syntax::Expr::Body(body) => expression_cursor(&body.result),
         syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
+        syntax::Expr::Tag(tag) => tag.name.as_slice().first().and_then(|name| name.cursor),
         syntax::Expr::Lambda(lambda) => lambda
             .parameters
             .first()
@@ -928,6 +987,37 @@ mod tests {
                 name: binding.name,
             })
             .collect()
+    }
+
+    #[test]
+    fn deferred_declarations_are_reported_without_checking_their_contents() {
+        for (source, expected) in [
+            ("module ui { bad = missing }", "module declarations"),
+            ("module ui", "module declarations"),
+            ("contract drawing: Canvas", "contracts"),
+            ("impl Panel: drawing = missing", "contract implementations"),
+            ("alias Card = Panel", "aliases"),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::Resolve(ResolveError::Unsupported { construct, cursor: Some(_) }))
+                    if construct == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn tags_are_reported_before_resolving_their_arguments() {
+        let source = "panel = <Panel width=(missing)/>";
+        let module = parse_from_str(source).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::Unsupported {
+                construct: "tag expressions",
+                cursor: Some(Cursor::default().advanced("panel = <".chars())),
+            }),
+        );
     }
 
     #[test]

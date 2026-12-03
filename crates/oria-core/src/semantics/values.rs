@@ -1,9 +1,15 @@
-use super::{ModuleScope, ResolveError};
+use super::{ModuleScope, ResolveError, TypeId};
 use crate::{Cursor, syntax};
 use std::collections::{HashMap, hash_map::Entry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ValueId(pub(super) usize);
+
+#[derive(Clone, Copy)]
+pub(super) enum ValueTarget<'a> {
+    Binding(ValueId),
+    Constructor(TypeId, &'a [syntax::TypeParameter]),
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct ValueDeclaration {
@@ -38,17 +44,10 @@ impl Values {
 /// Resolve unqualified value names in one module's binding definitions.
 /// Lambda parameters and local bindings each introduce names in their own scope.
 pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
-    resolve_values_with(module, |_, _| {})
-}
-
-pub(super) fn resolve_values_with(
-    module: &syntax::Module,
-    mut on_name: impl FnMut(&syntax::Identifier, ValueId),
-) -> Result<Values, ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
         scopes: vec![HashMap::new()],
-        on_name: &mut on_name,
+        on_name: &mut |_, _| {},
         module: None,
         first_id: 0,
     };
@@ -79,7 +78,7 @@ pub(super) fn resolve_definition<'a>(
     expr: &'a syntax::Expr,
     scope: &ModuleScope<'a>,
     next_id: &mut usize,
-    mut on_name: impl FnMut(&syntax::Identifier, ValueId),
+    mut on_name: impl FnMut(&syntax::Identifier, ValueTarget<'a>),
 ) -> Result<(), ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
@@ -98,7 +97,7 @@ pub(super) fn resolve_type_body<'a>(
     bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
     scope: &ModuleScope<'a>,
     next_id: &mut usize,
-    mut on_name: impl FnMut(&syntax::Identifier, ValueId),
+    mut on_name: impl FnMut(&syntax::Identifier, ValueTarget<'a>),
 ) -> Result<(), ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
@@ -118,7 +117,7 @@ pub(super) fn resolve_type_body<'a>(
 struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
     scopes: Vec<HashMap<&'a str, ValueId>>,
-    on_name: &'callback mut dyn FnMut(&syntax::Identifier, ValueId),
+    on_name: &'callback mut dyn FnMut(&syntax::Identifier, ValueTarget<'a>),
     module: Option<&'callback ModuleScope<'a>>,
     first_id: usize,
 }
@@ -141,7 +140,7 @@ impl<'a> Resolver<'a, '_> {
             name: name.as_str().into(),
             cursor: name.cursor,
         });
-        (self.on_name)(name, id);
+        (self.on_name)(name, ValueTarget::Binding(id));
         Ok(id)
     }
 
@@ -156,13 +155,15 @@ impl<'a> Resolver<'a, '_> {
     fn reference(
         &mut self,
         name: &syntax::Identifier,
-        target: ValueId,
+        target: ValueTarget<'a>,
         references: &mut Vec<ValueReference>,
     ) {
-        references.push(ValueReference {
-            target,
-            cursor: name.cursor,
-        });
+        if let ValueTarget::Binding(target) = target {
+            references.push(ValueReference {
+                target,
+                cursor: name.cursor,
+            });
+        }
         (self.on_name)(name, target);
     }
 
@@ -176,6 +177,7 @@ impl<'a> Resolver<'a, '_> {
                 let name = &reference.name;
                 let target = self
                     .local_value(name.as_str())
+                    .map(ValueTarget::Binding)
                     .or_else(|| {
                         self.module
                             .and_then(|scope| scope.values.get(name.as_str()).copied())
