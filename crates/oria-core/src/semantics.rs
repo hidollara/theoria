@@ -1,7 +1,13 @@
 //! Name resolution for Oria syntax.
 
+mod values;
+
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt};
+
+pub use self::values::{
+    ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TypeId(usize);
@@ -58,6 +64,14 @@ impl BindingTypes {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    DuplicateValue {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnknownValue {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     DuplicateType {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -80,6 +94,8 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),
+            Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
             Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
             Self::TypeArgumentCount {
