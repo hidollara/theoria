@@ -1,6 +1,6 @@
 use super::{
-    BindingType, BindingTypes, ResolveError, Type, TypeTarget, ValueReference,
-    resolve_binding_types, resolve_values,
+    BindingType, BindingTypes, ModuleScope, ResolveError, Type, TypeTarget, ValueReference,
+    resolve_binding_types_and_scope, resolve_type, resolve_values,
 };
 use crate::{Cursor, syntax};
 use std::{error::Error, fmt, slice};
@@ -24,6 +24,9 @@ pub enum CheckError {
     TypeMismatch {
         expected: String,
         actual: String,
+        cursor: Option<Cursor>,
+    },
+    CannotInferArrayElement {
         cursor: Option<Cursor>,
     },
     Unsupported {
@@ -50,6 +53,9 @@ impl fmt::Display for CheckError {
             } => {
                 write!(f, "expected {expected}, got {actual}")
             }
+            Self::CannotInferArrayElement { .. } => {
+                f.write_str("cannot infer the element type of an empty array")
+            }
             Self::Unsupported { construct, .. } => {
                 write!(f, "type checking for {construct} is not supported yet")
             }
@@ -66,9 +72,10 @@ impl Error for CheckError {
     }
 }
 
-/// Infer the types of bindings defined as names, calls, or parenthesized expressions in one module.
+/// Check binding definitions made of names, calls, arrays, and type ascriptions in one module.
 pub fn check_bindings(module: &syntax::Module) -> Result<BindingTypes, CheckError> {
-    let mut types = resolve_binding_types(module).map_err(CheckError::Resolve)?;
+    let (mut types, scope) =
+        resolve_binding_types_and_scope(module).map_err(CheckError::Resolve)?;
     let values = resolve_values(module).map_err(CheckError::Resolve)?;
     let mut declared = std::mem::take(&mut types.bindings).into_iter();
     let mut definitions = values.definitions.iter();
@@ -109,6 +116,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<BindingTypes, CheckErro
 
     let mut checker = Checker {
         types: &types,
+        scope: &scope,
         bindings,
     };
     types.bindings = (0..checker.bindings.len())
@@ -143,6 +151,7 @@ enum State<'a> {
 
 struct Checker<'a> {
     types: &'a BindingTypes,
+    scope: &'a ModuleScope<'a>,
     bindings: Vec<Binding<'a>>,
 }
 
@@ -164,7 +173,7 @@ impl Checker<'_> {
             State::Pending { expr, references } => {
                 let (expr, references) = (*expr, *references);
                 binding.state = State::Inferring;
-                let ty = self.infer_expr(expr, &mut references.iter(), cursor)?;
+                let ty = self.infer_expr(expr, &mut references.iter(), None, cursor)?;
                 self.bindings[index].state = State::Typed(ty.clone());
                 Ok(ty)
             }
@@ -175,10 +184,11 @@ impl Checker<'_> {
         &mut self,
         expr: &syntax::Expr,
         references: &mut slice::Iter<'_, ValueReference>,
+        expected: Option<&Type>,
         fallback: Option<Cursor>,
     ) -> Result<Type, CheckError> {
         let cursor = expression_cursor(expr).or(fallback);
-        match expr {
+        let actual = match expr {
             syntax::Expr::Name(name) => {
                 if name.type_arguments.is_some() {
                     return Err(CheckError::Unsupported {
@@ -191,13 +201,20 @@ impl Checker<'_> {
                     .next()
                     .expect("each name has a resolved reference");
                 debug_assert_eq!(reference.cursor, name.name.cursor);
-                self.infer_binding(reference.target.0, cursor)
+                self.infer_binding(reference.target.0, cursor)?
             }
             syntax::Expr::Body(body) if body.bindings.as_ref().is_none_or(Vec::is_empty) => {
-                self.infer_expr(&body.result, references, cursor)
+                return self.infer_expr(&body.result, references, expected, cursor);
             }
+            syntax::Expr::Ascribed { expr, ty } => {
+                let ty = resolve_type(ty, &[], self.scope, &self.types.declarations)
+                    .map_err(CheckError::Resolve)?;
+                self.infer_expr(expr, references, Some(&ty), cursor)?;
+                ty
+            }
+            syntax::Expr::Array(items) => self.infer_array(items, references, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
-                let callee = self.infer_expr(callee, references, cursor)?;
+                let callee = self.infer_expr(callee, references, None, cursor)?;
                 let Type::Function { parameters, result } = callee else {
                     return Err(CheckError::NotCallable {
                         actual: self.describe(&callee),
@@ -212,29 +229,57 @@ impl Checker<'_> {
                     });
                 }
                 for (expected, argument) in parameters.iter().zip(arguments) {
-                    let cursor = expression_cursor(argument).or(cursor);
-                    let actual = self.infer_expr(argument, references, cursor)?;
-                    if *expected != actual {
-                        if has_union(expected) || has_union(&actual) {
-                            return Err(CheckError::Unsupported {
-                                construct: "union compatibility",
-                                cursor,
-                            });
-                        }
-                        return Err(CheckError::TypeMismatch {
-                            expected: self.describe(expected),
-                            actual: self.describe(&actual),
-                            cursor,
-                        });
-                    }
+                    self.infer_expr(argument, references, Some(expected), cursor)?;
                 }
-                Ok(*result)
+                *result
             }
-            _ => Err(CheckError::Unsupported {
-                construct: "this expression",
+            _ => {
+                return Err(CheckError::Unsupported {
+                    construct: "this expression",
+                    cursor,
+                });
+            }
+        };
+        if let Some(expected) = expected
+            && !is_assignable(&actual, expected)
+        {
+            return Err(CheckError::TypeMismatch {
+                expected: self.describe(expected),
+                actual: self.describe(&actual),
                 cursor,
-            }),
+            });
         }
+        Ok(actual)
+    }
+
+    fn infer_array(
+        &mut self,
+        items: &[syntax::Expr],
+        references: &mut slice::Iter<'_, ValueReference>,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<Type, CheckError> {
+        if let Some(Type::Array(element)) = expected {
+            for item in items {
+                self.infer_expr(item, references, Some(element), cursor)?;
+            }
+            return Ok(Type::Array(element.clone()));
+        }
+        if items.is_empty() {
+            return Err(CheckError::CannotInferArrayElement { cursor });
+        }
+
+        let mut alternatives = Vec::new();
+        for item in items {
+            let ty = self.infer_expr(item, references, None, cursor)?;
+            collect_alternatives(&mut alternatives, ty);
+        }
+        let element = if alternatives.len() == 1 {
+            alternatives.pop().expect("a single array element type")
+        } else {
+            Type::Union(alternatives)
+        };
+        Ok(Type::Array(Box::new(element)))
     }
 
     fn describe(&self, ty: &Type) -> String {
@@ -275,25 +320,195 @@ fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
         syntax::Expr::Name(name) => name.name.cursor,
         syntax::Expr::Call { callee, .. } => expression_cursor(callee),
         syntax::Expr::Body(body) => expression_cursor(&body.result),
+        syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
         _ => None,
     }
 }
 
-fn has_union(ty: &Type) -> bool {
-    match ty {
-        Type::Named { arguments, .. } => arguments.iter().any(has_union),
-        Type::Array(item) => has_union(item),
-        Type::Function { parameters, result } => {
-            parameters.iter().any(has_union) || has_union(result)
+fn collect_alternatives(alternatives: &mut Vec<Type>, ty: Type) {
+    if let Type::Union(items) = ty {
+        for item in items {
+            collect_alternatives(alternatives, item);
         }
-        Type::Union(_) => true,
+    } else if !alternatives.iter().any(|existing| same_type(existing, &ty)) {
+        alternatives.push(ty);
     }
+}
+
+fn is_assignable(actual: &Type, expected: &Type) -> bool {
+    match (actual, expected) {
+        (Type::Union(items), _) => items.iter().all(|item| is_assignable(item, expected)),
+        (_, Type::Union(items)) => items.iter().any(|item| is_assignable(actual, item)),
+        _ => same_type(actual, expected),
+    }
+}
+
+fn same_type(left: &Type, right: &Type) -> bool {
+    match (left, right) {
+        (Type::Union(_), _) | (_, Type::Union(_)) => {
+            is_assignable(left, right) && is_assignable(right, left)
+        }
+        (Type::Array(actual), Type::Array(expected)) => same_type(actual, expected),
+        (
+            Type::Named {
+                target: actual_target,
+                arguments: actual_arguments,
+            },
+            Type::Named {
+                target: expected_target,
+                arguments: expected_arguments,
+            },
+        ) => actual_target == expected_target && same_types(actual_arguments, expected_arguments),
+        (
+            Type::Function {
+                parameters: actual_parameters,
+                result: actual_result,
+            },
+            Type::Function {
+                parameters: expected_parameters,
+                result: expected_result,
+            },
+        ) => {
+            same_types(actual_parameters, expected_parameters)
+                && same_type(actual_result, expected_result)
+        }
+        _ => false,
+    }
+}
+
+fn same_types(left: &[Type], right: &[Type]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| same_type(left, right))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{parse_from_str, semantics::TypeId};
+
+    #[test]
+    fn type_ascription_and_call_parameters_provide_types_for_empty_arrays() {
+        let module = parse_from_str(
+            "type Width: {}
+             take: [*Width] Width
+             empty = *(): *Width
+             result = take(*())",
+        )
+        .unwrap();
+        let width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(0)),
+            arguments: vec![],
+        };
+        let array = Type::Array(Box::new(width.clone()));
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings,
+            vec![
+                BindingType {
+                    name: "take".into(),
+                    ty: Type::Function {
+                        parameters: vec![array.clone()],
+                        result: Box::new(width.clone())
+                    },
+                },
+                BindingType {
+                    name: "empty".into(),
+                    ty: array
+                },
+                BindingType {
+                    name: "result".into(),
+                    ty: width
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_array_without_an_expected_type_is_reported() {
+        let module = parse_from_str("empty = *()").unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferArrayElement {
+                cursor: Some(Cursor::default())
+            })
+        );
+    }
+
+    #[test]
+    fn ascription_can_widen_a_type_to_a_union() {
+        let module = parse_from_str(
+            "type Width: {}
+             type InvalidWidth: {}
+             source: Width
+             take: [InvalidWidth | Width] Width
+             value = source: Width | InvalidWidth
+             result = take(value)",
+        )
+        .unwrap();
+        let width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(0)),
+            arguments: vec![],
+        };
+        let invalid = Type::Named {
+            target: TypeTarget::Declaration(TypeId(1)),
+            arguments: vec![],
+        };
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(
+            &checked.bindings[2..],
+            [
+                BindingType {
+                    name: "value".into(),
+                    ty: Type::Union(vec![width.clone(), invalid])
+                },
+                BindingType {
+                    name: "result".into(),
+                    ty: width
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_union_is_rejected_if_any_alternative_cannot_be_passed_to_the_parameter() {
+        let text = "type Width: {}\ntype InvalidWidth: {}\nsource: Width | InvalidWidth\ntake: [Width] Width\nvalue = take(source)";
+        let module = parse_from_str(text).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::TypeMismatch {
+                expected: "Width".into(),
+                actual: "Width | InvalidWidth".into(),
+                cursor: Some(
+                    Cursor::default().advanced(text[..text.rfind("source").unwrap()].chars())
+                ),
+            })
+        );
+    }
+
+    #[test]
+    fn an_array_without_an_expected_type_combines_its_element_types() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Height: {}
+             width: Width
+             height: Height
+             values = *(width, height, width)",
+        )
+        .unwrap();
+        let name = |index| Type::Named {
+            target: TypeTarget::Declaration(TypeId(index)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[2],
+            BindingType {
+                name: "values".into(),
+                ty: Type::Array(Box::new(Type::Union(vec![name(0), name(1)]))),
+            }
+        );
+    }
 
     #[test]
     fn bindings_infer_the_type_of_a_reference_and_of_a_call() {

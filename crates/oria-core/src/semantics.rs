@@ -122,6 +122,15 @@ impl Error for ResolveError {}
 
 /// Resolve type names in top-level binding declarations in one module.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
+    let (types, _) = resolve_binding_types_and_scope(module)?;
+    Ok(types)
+}
+
+type ModuleScope<'a> = HashMap<&'a str, TypeId>;
+
+fn resolve_binding_types_and_scope(
+    module: &syntax::Module,
+) -> Result<(BindingTypes, ModuleScope<'_>), ResolveError> {
     let mut names = HashMap::new();
     let mut declarations = Vec::new();
     for item in &module.items {
@@ -167,10 +176,13 @@ pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, Re
             });
         }
     }
-    Ok(BindingTypes {
-        declarations,
-        bindings,
-    })
+    Ok((
+        BindingTypes {
+            declarations,
+            bindings,
+        },
+        names,
+    ))
 }
 
 fn resolve_type(
