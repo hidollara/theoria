@@ -1,6 +1,6 @@
 use super::{
-    CheckError, Checker, ExprKind, State, TypedExpr, ValueTarget, expression_cursor,
-    inference::intersect, is_assignable, same_type,
+    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, expression_cursor, inference::intersect,
+    is_assignable, same_type,
 };
 use crate::{
     Cursor,
@@ -16,6 +16,20 @@ struct Candidates {
     result: Vec<Type>,
 }
 
+pub(super) struct CallTypeParameters<'a> {
+    pub(super) fixed: &'a [Type],
+    pub(super) inferred: &'a [syntax::TypeParameter],
+}
+
+fn enclosing_arguments(count: usize) -> Vec<Type> {
+    (0..count)
+        .map(|index| Type::Named {
+            target: TypeTarget::Parameter(index),
+            arguments: vec![],
+        })
+        .collect()
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn infer_generic_call(
         &mut self,
@@ -25,8 +39,18 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        let (target, parameters) = self.generic_reference(id, cursor)?;
-        self.infer_instantiated_call(target, parameters, reference, arguments, expected, cursor)
+        let (target, parameters, enclosing) = self.generic_reference(id, cursor)?;
+        self.infer_instantiated_call(
+            target,
+            CallTypeParameters {
+                fixed: &enclosing_arguments(enclosing),
+                inferred: parameters,
+            },
+            reference,
+            arguments,
+            expected,
+            cursor,
+        )
     }
 
     pub(super) fn infer_specialized_reference(
@@ -34,29 +58,34 @@ impl<'a> Checker<'a, '_> {
         reference: &syntax::NameReference,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        let (target, parameters) = match self.value_targets[&ptr::from_ref(&reference.name)] {
-            ValueTarget::Binding(id)
-                if self
-                    .binding(id)
-                    .is_some_and(|binding| !binding.parameters.is_empty()) =>
-            {
-                self.generic_reference(id, cursor)?
-            }
-            ValueTarget::Binding(_) => {
-                return Err(CheckError::Unsupported {
-                    construct: "type arguments on a non-generic value",
-                    cursor,
-                });
-            }
-            ValueTarget::Constructor(id, parameters) => {
-                (self.constructor(id, parameters, cursor)?, parameters)
-            }
-        };
+        let (target, parameters, enclosing) =
+            match self.value_targets[&ptr::from_ref(&reference.name)] {
+                ValueTarget::Binding(id)
+                    if self
+                        .binding(id)
+                        .is_some_and(|binding| !binding.parameters.is_empty()) =>
+                {
+                    self.generic_reference(id, cursor)?
+                }
+                ValueTarget::Binding(_) => {
+                    return Err(CheckError::Unsupported {
+                        construct: "type arguments on a non-generic value",
+                        cursor,
+                    });
+                }
+                ValueTarget::Constructor(id, parameters) => {
+                    (self.constructor(id, parameters, cursor)?, parameters, 0)
+                }
+            };
         let type_arguments = self
             .explicit_type_arguments(reference, parameters.len(), cursor)?
             .expect("a specialized reference has explicit arguments");
+        let substitutions = enclosing_arguments(enclosing)
+            .into_iter()
+            .chain(type_arguments.iter().cloned())
+            .collect::<Vec<_>>();
         Ok(TypedExpr {
-            ty: substitute(&target.ty, &type_arguments),
+            ty: substitute(&target.ty, &substitutions),
             kind: ExprKind::Specialized {
                 target: Box::new(target),
                 type_arguments,
@@ -65,35 +94,22 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn generic_reference(
-        &self,
+        &mut self,
         id: ValueId,
         cursor: Option<Cursor>,
-    ) -> Result<(TypedExpr, &'a [syntax::TypeParameter]), CheckError> {
+    ) -> Result<(TypedExpr, &'a [syntax::TypeParameter], usize), CheckError> {
         let binding = self
             .binding(id)
             .expect("a resolved generic binding is in scope");
         let type_parameters = binding.parameters;
-        if type_parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
-        {
-            return Err(CheckError::Unsupported {
-                construct: "generic bindings with contract bounds",
-                cursor,
-            });
-        }
-        let State::Declared(signature) = &binding.state else {
-            return Err(CheckError::Unsupported {
-                construct: "generic value definitions",
-                cursor,
-            });
-        };
+        let enclosing = binding.enclosing_type_parameters.len();
         Ok((
             TypedExpr {
-                ty: signature.clone(),
+                ty: self.infer_binding(id, cursor)?,
                 kind: ExprKind::Reference(id),
             },
             type_parameters,
+            enclosing,
         ))
     }
 
@@ -124,7 +140,7 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn infer_instantiated_call(
         &mut self,
         callee: TypedExpr,
-        type_parameters: &[syntax::TypeParameter],
+        type_parameters: CallTypeParameters<'_>,
         reference: &syntax::NameReference,
         arguments: &'a [syntax::Expr],
         expected: Option<&Type>,
@@ -145,25 +161,27 @@ impl<'a> Checker<'a, '_> {
         }
 
         let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
-        let substitutions = if let Some(explicit) =
-            self.explicit_type_arguments(reference, type_parameters.len(), cursor)?
+        let fixed = type_parameters.fixed.len();
+        let arguments_for_parameters = if let Some(explicit) =
+            self.explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
         {
             explicit
         } else {
             let mut candidates: Vec<_> = type_parameters
+                .inferred
                 .iter()
                 .map(|_| Candidates::default())
                 .collect();
             for ((argument, pattern), actual) in
                 arguments.iter().zip(&parameters).zip(&mut actual_arguments)
             {
-                if !has_parameter(pattern) {
+                if !has_parameter(pattern, fixed) {
                     continue;
                 }
                 match self.infer_expr(argument, None, cursor) {
                     Ok(expr) => {
                         let mut matches = Vec::new();
-                        collect_candidates(pattern, &expr.ty, &mut matches);
+                        collect_candidates(pattern, &expr.ty, fixed, &mut matches);
                         if self.depends_on_parameter_requirements(&expr) {
                             for (index, ty) in matches {
                                 candidates[index].provisional.push(ty.clone());
@@ -183,7 +201,7 @@ impl<'a> Checker<'a, '_> {
             }
             if let Some(expected) = expected {
                 let mut matches = Vec::new();
-                collect_candidates(&result, expected, &mut matches);
+                collect_candidates(&result, expected, fixed, &mut matches);
                 for (index, ty) in matches {
                     candidates[index].result.push(ty.clone());
                 }
@@ -197,12 +215,18 @@ impl<'a> Checker<'a, '_> {
             );
             candidates
                 .into_iter()
-                .zip(type_parameters)
+                .zip(type_parameters.inferred)
                 .map(|(candidates, parameter)| {
                     self.select_type_argument(candidates, parameter, result_is_parameter, cursor)
                 })
                 .collect::<Result<Vec<_>, _>>()?
         };
+        let substitutions: Vec<_> = type_parameters
+            .fixed
+            .iter()
+            .chain(&arguments_for_parameters)
+            .cloned()
+            .collect();
         let parameters: Vec<_> = parameters
             .iter()
             .map(|ty| substitute(ty, &substitutions))
@@ -230,7 +254,7 @@ impl<'a> Checker<'a, '_> {
                     },
                     kind: callee.kind,
                 }),
-                type_arguments: substitutions,
+                type_arguments: arguments_for_parameters,
                 arguments: checked_arguments,
             },
         })
@@ -311,6 +335,7 @@ impl<'a> Checker<'a, '_> {
 fn collect_candidates<'a>(
     pattern: &Type,
     known: &'a Type,
+    first: usize,
     candidates: &mut Vec<(usize, &'a Type)>,
 ) {
     match (pattern, known) {
@@ -320,8 +345,10 @@ fn collect_candidates<'a>(
                 ..
             },
             _,
-        ) => candidates.push((*index, known)),
-        (Type::Array(left), Type::Array(right)) => collect_candidates(left, right, candidates),
+        ) if *index >= first => candidates.push((*index - first, known)),
+        (Type::Array(left), Type::Array(right)) => {
+            collect_candidates(left, right, first, candidates)
+        }
         (
             Type::Named {
                 target: left,
@@ -333,7 +360,7 @@ fn collect_candidates<'a>(
             },
         ) if left == right && left_arguments.len() == right_arguments.len() => {
             for (pattern, known) in left_arguments.iter().zip(right_arguments) {
-                collect_candidates(pattern, known, candidates);
+                collect_candidates(pattern, known, first, candidates);
             }
         }
         (
@@ -347,18 +374,20 @@ fn collect_candidates<'a>(
             },
         ) if left.len() == right.len() => {
             for (pattern, known) in left.iter().zip(right) {
-                collect_candidates(pattern, known, candidates);
+                collect_candidates(pattern, known, first, candidates);
             }
-            collect_candidates(left_result, right_result, candidates);
+            collect_candidates(left_result, right_result, first, candidates);
         }
         _ => {}
     }
 }
 
-fn has_parameter(ty: &Type) -> bool {
+fn has_parameter(ty: &Type, first: usize) -> bool {
+    let has_parameter = |ty| has_parameter(ty, first);
     match ty {
         Type::Named { target, arguments } => {
-            matches!(target, TypeTarget::Parameter(_)) || arguments.iter().any(has_parameter)
+            matches!(target, TypeTarget::Parameter(index) if *index >= first)
+                || arguments.iter().any(has_parameter)
         }
         Type::Array(element) => has_parameter(element),
         Type::Function { parameters, result } => {
@@ -390,6 +419,37 @@ pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_generic_definition_is_checked_once_and_called_at_distinct_types() {
+        let module = crate::parse_from_str(
+            "type Width: {} type Height: {}
+             width: Width height: Height
+             identity<T> = [x: T] x
+             first = identity(width)
+             second = identity(height)",
+        )
+        .unwrap();
+        let checked = crate::semantics::check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
+        assert_eq!(checked.bindings[4].ty(), checked.bindings[1].ty());
+    }
+
+    #[test]
+    fn a_local_generic_definition_keeps_its_enclosing_type_parameters() {
+        let module = crate::parse_from_str(
+            "type Width: {} type Height: {}
+             width: Width height: Height
+             keep<T> = [item: T] (result) {
+                 choose<U> = [other: U] item
+                 result = choose(height)
+             }
+             result = keep(width)",
+        )
+        .unwrap();
+        let checked = crate::semantics::check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
+    }
+
     use super::super::tests::binding_types;
     use super::*;
     use crate::{

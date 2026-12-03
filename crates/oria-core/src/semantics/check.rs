@@ -3,11 +3,13 @@ mod generic;
 mod inference;
 mod members;
 
+use self::generic::CallTypeParameters;
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
 use self::members::{DeclaredMembers, MemberState, TypeBody, collect_members};
 use super::{
     ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId, resolve_type,
+    resolve_type_with,
     values::{ValueTarget, resolve_definition, resolve_type_body},
 };
 use crate::{Cursor, syntax};
@@ -348,7 +350,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         declarations: &declarations,
         members,
         scope: &scope,
-        type_parameters: &[],
+        type_parameters: Vec::new(),
         bindings,
         local_bindings: HashMap::new(),
         value_targets,
@@ -478,7 +480,7 @@ fn collect_bindings<'a, 's>(
                 bindings.push(Binding {
                     name,
                     parameters,
-                    enclosing_type_parameters: &[],
+                    enclosing_type_parameters: Vec::new(),
                     scope,
 
                     state,
@@ -493,7 +495,7 @@ fn collect_bindings<'a, 's>(
 struct Binding<'a, 's> {
     name: &'a syntax::Identifier,
     parameters: &'a [syntax::TypeParameter],
-    enclosing_type_parameters: &'a [syntax::TypeParameter],
+    enclosing_type_parameters: Vec<&'a syntax::TypeParameter>,
     scope: &'s ModuleScope<'a>,
     state: State<'a>,
 }
@@ -510,7 +512,7 @@ struct Checker<'a, 's> {
     members: Vec<Option<MemberState<'a, 's>>>,
     scope: &'s ModuleScope<'a>,
 
-    type_parameters: &'a [syntax::TypeParameter],
+    type_parameters: Vec<&'a syntax::TypeParameter>,
     bindings: Vec<Binding<'a, 's>>,
     local_bindings: HashMap<ValueId, Binding<'a, 's>>,
     value_targets: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
@@ -541,9 +543,13 @@ impl<'a, 's> Checker<'a, 's> {
 
     fn infer_binding(&mut self, id: ValueId, cursor: Option<Cursor>) -> Result<Type, CheckError> {
         let binding = self.binding_mut(id);
-        if !binding.parameters.is_empty() {
+        if binding
+            .parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
+        {
             return Err(CheckError::Unsupported {
-                construct: "generic value bindings",
+                construct: "generic bindings with contract bounds",
                 cursor,
             });
         }
@@ -558,7 +564,12 @@ impl<'a, 's> Checker<'a, 's> {
                 let expr = *expr;
                 let scope = binding.scope;
 
-                let type_parameters = binding.enclosing_type_parameters;
+                let type_parameters = binding
+                    .enclosing_type_parameters
+                    .iter()
+                    .copied()
+                    .chain(binding.parameters)
+                    .collect();
                 let definition_cursor = binding.name.cursor;
                 binding.state = State::Inferring;
                 let previous_scope = std::mem::replace(&mut self.scope, scope);
@@ -624,6 +635,15 @@ impl<'a, 's> Checker<'a, 's> {
                         if let Some(requirements) = self.parameter_requirements.get_mut(&id) {
                             requirements.use_type(expected, &name.name, cursor)?
                         } else {
+                            if self
+                                .binding(id)
+                                .is_some_and(|binding| !binding.parameters.is_empty())
+                            {
+                                return Err(CheckError::Unsupported {
+                                    construct: "generic value references without type arguments",
+                                    cursor,
+                                });
+                            }
                             self.infer_binding(id, cursor)?
                         }
                     }
@@ -669,7 +689,10 @@ impl<'a, 's> Checker<'a, 's> {
                             let constructor = self.constructor(id, parameters, cursor)?;
                             Some(self.infer_instantiated_call(
                                 constructor,
-                                parameters,
+                                CallTypeParameters {
+                                    fixed: &[],
+                                    inferred: parameters,
+                                },
                                 name,
                                 arguments,
                                 expected,
@@ -752,8 +775,17 @@ impl<'a, 's> Checker<'a, 's> {
     }
 
     fn resolve_annotation(&self, ty: &syntax::Type) -> Result<Type, CheckError> {
-        resolve_type(ty, self.type_parameters, self.scope, self.declarations)
-            .map_err(CheckError::Resolve)
+        resolve_type_with(
+            ty,
+            &|name| {
+                self.type_parameters
+                    .iter()
+                    .rposition(|parameter| parameter.name.as_str() == name)
+            },
+            self.scope,
+            self.declarations,
+        )
+        .map_err(CheckError::Resolve)
     }
 
     fn check_each<T, U>(
@@ -819,7 +851,7 @@ impl<'a, 's> Checker<'a, 's> {
                 Binding {
                     name: &binding.name,
                     parameters: binding.parameters.as_deref().unwrap_or_default(),
-                    enclosing_type_parameters: self.type_parameters,
+                    enclosing_type_parameters: self.type_parameters.clone(),
                     scope: self.scope,
 
                     state: State::Pending(&binding.expr),

@@ -180,8 +180,10 @@ impl<'a, 's> Checker<'a, 's> {
         self.members[owner.0] = Some(MemberState::Inferring(body));
         let previous_scope = std::mem::replace(&mut self.scope, body.scope);
 
-        let previous_parameters =
-            std::mem::replace(&mut self.type_parameters, body.type_parameters);
+        let previous_parameters = std::mem::replace(
+            &mut self.type_parameters,
+            body.type_parameters.iter().collect(),
+        );
         let checked = self.check_type_body(body);
         self.scope = previous_scope;
 
@@ -237,7 +239,7 @@ impl<'a, 's> Checker<'a, 's> {
             .zip(&bindings)
             .map(|(item, binding)| MemberDeclaration {
                 name: item.item.name.as_str().into(),
-                type_parameter_count: 0,
+                type_parameter_count: item.item.parameters.as_deref().unwrap_or_default().len(),
                 ty: binding.expr.ty.clone(),
 
                 has_bounds: false,
