@@ -8,7 +8,12 @@ pub struct ValueId(pub(super) usize);
 #[derive(Clone, Copy)]
 pub(super) enum ValueTarget<'a> {
     Binding(ValueId),
-    Constructor(TypeId, &'a [syntax::TypeParameter]),
+    Constructor {
+        id: TypeId,
+        type_parameters: &'a [syntax::TypeParameter],
+        parameters: Option<&'a [syntax::Attributed<syntax::Parameter>]>,
+        tagged: bool,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -238,6 +243,19 @@ impl<'a> Resolver<'a, '_> {
                 }
             }
             syntax::Expr::Tag(tag) => {
+                if let Some((mut scope, files)) = self.module {
+                    let (name, path) = tag.name.as_slice().split_last().expect("a tag has a name");
+                    let mut other_file = false;
+                    for module in path {
+                        scope = scope.module_at(module, files, &mut other_file)?;
+                    }
+                    let target = scope
+                        .values
+                        .get(name.as_str())
+                        .ok_or_else(|| unknown_value(name))?
+                        .visible_from(name, other_file)?;
+                    self.reference(name, *target, references);
+                }
                 for argument in &tag.arguments {
                     self.resolve(&argument.value, references)?;
                 }

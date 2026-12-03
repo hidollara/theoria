@@ -276,15 +276,28 @@ impl<'a> ModuleScope<'a> {
                     parameters,
                     constructor: Some(_),
                     ..
-                }
-                | syntax::ModuleItem::TypeDefinition {
-                    name, parameters, ..
                 } => (
                     name,
-                    ValueTarget::Constructor(
-                        self.types[name.as_str()].target,
-                        parameters.as_deref().unwrap_or_default(),
-                    ),
+                    ValueTarget::Constructor {
+                        id: self.types[name.as_str()].target,
+                        type_parameters: parameters.as_deref().unwrap_or_default(),
+                        parameters: None,
+                        tagged: is_tagged(item),
+                    },
+                ),
+                syntax::ModuleItem::TypeDefinition {
+                    name,
+                    parameters,
+                    constructor,
+                    ..
+                } => (
+                    name,
+                    ValueTarget::Constructor {
+                        id: self.types[name.as_str()].target,
+                        type_parameters: parameters.as_deref().unwrap_or_default(),
+                        parameters: Some(constructor),
+                        tagged: is_tagged(item),
+                    },
                 ),
                 syntax::ModuleItem::Module { name, body } => {
                     let ModuleTarget::Inline(child) = &mut self
@@ -414,6 +427,12 @@ fn is_exported<T>(item: &syntax::Attributed<T>) -> bool {
     item.attributes
         .iter()
         .any(|attr| attr.name.as_str() == "export" && attr.argument.is_none())
+}
+
+fn is_tagged<T>(item: &syntax::Attributed<T>) -> bool {
+    item.attributes
+        .iter()
+        .any(|attr| attr.name.as_str() == "tag" && attr.argument.is_none())
 }
 
 fn resolve_module(

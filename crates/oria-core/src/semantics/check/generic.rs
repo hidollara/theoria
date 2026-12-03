@@ -50,7 +50,7 @@ impl<'a> Checker<'a, '_> {
             },
             type_parameters,
             reference,
-            arguments,
+            arguments.iter(),
             expected,
             cursor,
         )
@@ -61,7 +61,7 @@ impl<'a> Checker<'a, '_> {
         callee: TypedExpr,
         type_parameters: &[syntax::TypeParameter],
         reference: &syntax::NameReference,
-        arguments: &'a [syntax::Expr],
+        arguments: impl ExactSizeIterator<Item = &'a syntax::Expr> + Clone,
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
@@ -98,8 +98,10 @@ impl<'a> Checker<'a, '_> {
                 .iter()
                 .map(|_| Candidates::default())
                 .collect();
-            for ((argument, pattern), actual) in
-                arguments.iter().zip(&parameters).zip(&mut actual_arguments)
+            for ((argument, pattern), actual) in arguments
+                .clone()
+                .zip(&parameters)
+                .zip(&mut actual_arguments)
             {
                 if !has_parameter(pattern) {
                     continue;
@@ -152,7 +154,7 @@ impl<'a> Checker<'a, '_> {
             .map(|ty| substitute(ty, &substitutions))
             .collect();
         let checked_arguments = self.check_each(
-            arguments.iter().zip(&parameters).zip(actual_arguments),
+            arguments.zip(&parameters).zip(actual_arguments),
             |checker, ((argument, parameter), actual)| {
                 if let Some(actual) = actual
                     && is_assignable(&actual.ty, parameter)
