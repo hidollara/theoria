@@ -157,7 +157,7 @@ impl<'a> Checker<'a, '_> {
         ))
     }
 
-    fn explicit_type_arguments(
+    pub(super) fn explicit_type_arguments(
         &self,
         reference: &syntax::NameReference,
         count: usize,
@@ -193,6 +193,9 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<Vec<Type>, CheckError> {
+        if let Some(arguments) = self.solved_type_arguments(reference) {
+            return Ok(arguments.to_vec());
+        }
         let count = parameters.inferred.len();
         let explicit = match self.explicit_type_arguments(reference, count, cursor)? {
             Some(explicit) => explicit,
@@ -233,6 +236,14 @@ impl<'a> Checker<'a, '_> {
             .collect()
     }
 
+    fn solved_type_arguments(&self, reference: &syntax::NameReference) -> Option<&[Type]> {
+        self.binding_solution
+            .as_ref()?
+            .applications
+            .get(&ptr::from_ref(&reference.name))
+            .map(Vec::as_slice)
+    }
+
     pub(super) fn infer_instantiated_call(
         &mut self,
         callee: TypedExpr,
@@ -258,9 +269,12 @@ impl<'a> Checker<'a, '_> {
 
         let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
         let fixed = type_parameters.fixed.len();
-        let explicit = self
-            .explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
-            .unwrap_or_else(|| vec![None; type_parameters.inferred.len()]);
+        let explicit = if let Some(solved) = self.solved_type_arguments(reference) {
+            solved.iter().cloned().map(Some).collect()
+        } else {
+            self.explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
+                .unwrap_or_else(|| vec![None; type_parameters.inferred.len()])
+        };
         let arguments_for_parameters = if explicit.iter().any(Option::is_none) {
             let mut candidates: Vec<_> = type_parameters
                 .inferred

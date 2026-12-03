@@ -1,9 +1,11 @@
 mod branch;
+mod constraints;
 mod generic;
 mod inference;
 mod members;
 
 pub use self::branch::MatchType;
+use self::constraints::BindingSolution;
 use self::generic::CallTypeParameters;
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
@@ -357,6 +359,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         value_targets,
         local_types: HashMap::new(),
         parameter_requirements: HashMap::new(),
+        binding_solution: None,
     };
     for index in 0..checker.members.len() {
         if let Some(MemberState::Pending(body)) = &checker.members[index] {
@@ -519,6 +522,7 @@ struct Checker<'a, 's> {
     value_targets: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
     local_types: HashMap<ValueId, Type>,
     parameter_requirements: HashMap<ValueId, ParameterRequirements>,
+    binding_solution: Option<BindingSolution>,
 }
 
 impl<'a, 's> Checker<'a, 's> {
@@ -578,7 +582,11 @@ impl<'a, 's> Checker<'a, 's> {
                 let previous_parameters =
                     std::mem::replace(&mut self.type_parameters, type_parameters);
 
-                let result = self.infer_expr(expr, None, definition_cursor);
+                let solution = self.solve_binding_constraints(expr);
+                let expected = solution.as_ref().map(|solution| solution.ty.clone());
+                let previous_solution = std::mem::replace(&mut self.binding_solution, solution);
+                let result = self.infer_expr(expr, expected.as_ref(), definition_cursor);
+                self.binding_solution = previous_solution;
                 self.scope = previous_scope;
 
                 self.type_parameters = previous_parameters;
