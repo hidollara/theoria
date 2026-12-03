@@ -73,6 +73,7 @@ pub enum Symbol {
     Pipe,
     Ampersand,
     Question,
+    Exclamation,
     Asterisk,
     Slash,
 }
@@ -96,6 +97,7 @@ impl Symbol {
             '|' => Self::Pipe,
             '&' => Self::Ampersand,
             '?' => Self::Question,
+            '!' => Self::Exclamation,
             '*' => Self::Asterisk,
             '/' => Self::Slash,
             _ => return None,
@@ -120,6 +122,7 @@ impl Symbol {
             Self::Pipe => '|',
             Self::Ampersand => '&',
             Self::Question => '?',
+            Self::Exclamation => '!',
             Self::Asterisk => '*',
             Self::Slash => '/',
         }

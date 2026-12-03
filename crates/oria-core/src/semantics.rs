@@ -99,6 +99,9 @@ pub enum ResolveError {
         actual: usize,
         cursor: Option<Cursor>,
     },
+    UnresolvedTypeArgument {
+        cursor: Cursor,
+    },
     ModuleReference {
         cursor: Option<Cursor>,
     },
@@ -116,6 +119,9 @@ impl fmt::Display for ResolveError {
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
             Self::DuplicateMember { name, .. } => write!(f, "member {name:?} is already declared"),
             Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
+            Self::UnresolvedTypeArgument { .. } => {
+                f.write_str("cannot infer a type argument in a type annotation")
+            }
             Self::ModuleReference { .. } => f.write_str("module references are not supported yet"),
             Self::Unsupported { construct, .. } => {
                 write!(f, "{construct} are not supported yet")
@@ -322,7 +328,16 @@ fn resolve_type_with(
             }
             Type::Named {
                 target,
-                arguments: arguments.iter().map(resolve).collect::<Result<_, _>>()?,
+                arguments: arguments
+                    .iter()
+                    .map(|argument| match argument {
+                        syntax::TypeArgument::Type(ty) => resolve(ty),
+                        syntax::TypeArgument::Bottom => Ok(Type::Union(vec![])),
+                        syntax::TypeArgument::Infer(cursor) => {
+                            Err(ResolveError::UnresolvedTypeArgument { cursor: *cursor })
+                        }
+                    })
+                    .collect::<Result<_, _>>()?,
             }
         }
         syntax::Type::Group(ty) => resolve(ty)?,
@@ -344,6 +359,21 @@ fn resolve_type_with(
 mod tests {
     use super::*;
     use crate::parse_from_str;
+
+    #[test]
+    fn bottom_is_a_type_argument_in_a_type_annotation() {
+        let module = parse_from_str("type Box<T>: {} value: Box<!>").unwrap();
+        assert_eq!(
+            resolve_binding_types(&module).unwrap().bindings,
+            vec![BindingType {
+                name: "value".into(),
+                ty: Type::Named {
+                    target: TypeTarget::Declaration(TypeId(0)),
+                    arguments: vec![Type::Union(vec![])],
+                },
+            }]
+        );
+    }
 
     #[test]
     fn a_binding_type_points_to_its_declaration() {

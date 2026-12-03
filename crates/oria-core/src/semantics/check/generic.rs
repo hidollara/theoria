@@ -56,6 +56,7 @@ impl<'a> Checker<'a, '_> {
     pub(super) fn infer_specialized_reference(
         &mut self,
         reference: &syntax::NameReference,
+        expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         let (target, parameters, enclosing) =
@@ -77,10 +78,18 @@ impl<'a> Checker<'a, '_> {
                     (self.constructor(id, parameters, cursor)?, parameters, 0)
                 }
             };
-        let type_arguments = self
-            .explicit_type_arguments(reference, parameters.len(), cursor)?
-            .expect("a specialized reference has explicit arguments");
-        let substitutions = enclosing_arguments(enclosing)
+        let enclosing = enclosing_arguments(enclosing);
+        let type_arguments = self.specialize_type_arguments(
+            reference,
+            CallTypeParameters {
+                fixed: &enclosing,
+                inferred: parameters,
+            },
+            &target.ty,
+            expected,
+            cursor,
+        )?;
+        let substitutions = enclosing
             .into_iter()
             .chain(type_arguments.iter().cloned())
             .collect::<Vec<_>>();
@@ -113,12 +122,12 @@ impl<'a> Checker<'a, '_> {
         ))
     }
 
-    pub(super) fn explicit_type_arguments(
+    fn explicit_type_arguments(
         &self,
         reference: &syntax::NameReference,
         count: usize,
         cursor: Option<Cursor>,
-    ) -> Result<Option<Vec<Type>>, CheckError> {
+    ) -> Result<Option<Vec<Option<Type>>>, CheckError> {
         let Some(explicit) = &reference.type_arguments else {
             return Ok(None);
         };
@@ -132,9 +141,61 @@ impl<'a> Checker<'a, '_> {
         }
         explicit
             .iter()
-            .map(|ty| self.resolve_annotation(ty))
+            .map(|argument| match argument {
+                syntax::TypeArgument::Type(ty) => self.resolve_annotation(ty).map(Some),
+                syntax::TypeArgument::Bottom => Ok(Some(Type::Union(vec![]))),
+                syntax::TypeArgument::Infer(_) => Ok(None),
+            })
             .collect::<Result<_, _>>()
             .map(Some)
+    }
+
+    pub(super) fn specialize_type_arguments(
+        &self,
+        reference: &syntax::NameReference,
+        parameters: CallTypeParameters<'_>,
+        actual: &Type,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<Vec<Type>, CheckError> {
+        let count = parameters.inferred.len();
+        let explicit = match self.explicit_type_arguments(reference, count, cursor)? {
+            Some(explicit) => explicit,
+            None if count == 0 => return Ok(vec![]),
+            None => {
+                return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
+                    name: reference.name.as_str().into(),
+                    expected: count,
+                    actual: 0,
+                    cursor,
+                }));
+            }
+        };
+        let mut matches = Vec::new();
+        if explicit.iter().any(Option::is_none)
+            && let Some(expected) = expected
+        {
+            collect_candidates(actual, expected, parameters.fixed.len(), &mut matches);
+        }
+        explicit
+            .into_iter()
+            .zip(parameters.inferred)
+            .enumerate()
+            .map(|(index, (argument, parameter))| {
+                if let Some(ty) = argument {
+                    return Ok(ty);
+                }
+                let candidates = Candidates {
+                    result: matches
+                        .iter()
+                        .filter(|(matched, _)| *matched == index)
+                        .map(|(_, ty)| (*ty).clone())
+                        .collect(),
+                    ..Candidates::default()
+                };
+                self.select_type_argument(candidates, parameter, false, cursor)
+            })
+            .collect()
     }
 
     pub(super) fn infer_instantiated_call(
@@ -162,11 +223,10 @@ impl<'a> Checker<'a, '_> {
 
         let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
         let fixed = type_parameters.fixed.len();
-        let arguments_for_parameters = if let Some(explicit) =
-            self.explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
-        {
-            explicit
-        } else {
+        let explicit = self
+            .explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
+            .unwrap_or_else(|| vec![None; type_parameters.inferred.len()]);
+        let arguments_for_parameters = if explicit.iter().any(Option::is_none) {
             let mut candidates: Vec<_> = type_parameters
                 .inferred
                 .iter()
@@ -216,10 +276,23 @@ impl<'a> Checker<'a, '_> {
             candidates
                 .into_iter()
                 .zip(type_parameters.inferred)
-                .map(|(candidates, parameter)| {
-                    self.select_type_argument(candidates, parameter, result_is_parameter, cursor)
+                .zip(explicit)
+                .map(|((candidates, parameter), argument)| {
+                    argument.map_or_else(
+                        || {
+                            self.select_type_argument(
+                                candidates,
+                                parameter,
+                                result_is_parameter,
+                                cursor,
+                            )
+                        },
+                        Ok,
+                    )
                 })
                 .collect::<Result<Vec<_>, _>>()?
+        } else {
+            explicit.into_iter().flatten().collect()
         };
         let substitutions: Vec<_> = type_parameters
             .fixed
@@ -460,6 +533,86 @@ mod tests {
     };
 
     #[test]
+    fn a_call_resolves_holes_from_arguments_and_the_expected_result() {
+        let module = parse_from_str(
+            "type Width: {} type Height: {}
+             width: Width
+             pick<T, Rest, Out>: [T | Rest, T] Out
+             value = pick<_, !, _>(width, width): Height",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let crate::semantics::CheckedBindingBody::Definition(value) = &checked.bindings[2].body
+        else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Ascribed(call) = &value.kind else {
+            panic!("expected a type ascription");
+        };
+        let ExprKind::Call { type_arguments, .. } = &call.kind else {
+            panic!("expected a function call");
+        };
+        assert_eq!(
+            type_arguments,
+            &[
+                checked.bindings[0].ty().clone(),
+                Type::Union(vec![]),
+                value.ty.clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_bottom_remainder_can_be_fixed_while_the_mapper_supplies_other_arguments() {
+        let module = parse_from_str(
+            "type Width: {} type Height: {}
+             width: Width
+             toHeight: [Width] Height
+             mapIf<T, Rest, Out> = [value: T | Rest, map: [T] Out]
+                 ?(value)[[hit: T] map(hit), [rest] rest]
+             value = mapIf<_, !, _>(width, toHeight)",
+        )
+        .unwrap();
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[3].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(1)),
+                arguments: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn a_reference_can_specialize_to_bottom_or_infer_from_its_expected_type() {
+        let module = parse_from_str(
+            "type Width: {}
+             id<T>: [T] T
+             bottom = id<!>
+             inferred = id<_>: [Width] Width",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let bottom = Type::Union(vec![]);
+        let width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(0)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            checked.bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![bottom.clone()],
+                result: Box::new(bottom),
+            }
+        );
+        assert_eq!(
+            checked.bindings[2].ty(),
+            &Type::Function {
+                parameters: vec![width.clone()],
+                result: Box::new(width),
+            }
+        );
+    }
+    #[test]
     fn type_arguments_can_come_from_the_result_inputs_or_explicit_arguments() {
         let module = parse_from_str(
             "type Width: {}
@@ -576,15 +729,17 @@ mod tests {
 
     #[test]
     fn a_call_without_a_type_hint_reports_the_unresolved_parameter() {
-        let text = "make<T>: [] T\nvalue = make()";
-        let module = parse_from_str(text).unwrap();
-        assert_eq!(
-            check_bindings(&module),
-            Err(CheckError::CannotInferTypeArgument {
-                parameter: "T".into(),
-                cursor: Some(Cursor::default().advanced("make<T>: [] T\nvalue = ".chars())),
-            })
-        );
+        for call in ["make()", "make<_>()"] {
+            let prefix = "make<T>: [] T\nvalue = ";
+            let module = parse_from_str(&format!("{prefix}{call}")).unwrap();
+            assert_eq!(
+                check_bindings(&module),
+                Err(CheckError::CannotInferTypeArgument {
+                    parameter: "T".into(),
+                    cursor: Some(Cursor::default().advanced(prefix.chars())),
+                })
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::attribute::Attributed;
 use super::expr::{BindingDefinition, Expr, Parameter};
 use super::name::{Identifier, QualifiedName};
-use super::types::{ContractRef, Type, TypeParameter};
+use super::types::{ContractRef, Type, TypeArgument, TypeParameter};
 
 /// The contents of a module, with items in source order.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +20,7 @@ pub enum ModuleItem {
         name: Identifier,
         parameters: Option<Vec<TypeParameter>>,
         target: QualifiedName,
-        type_arguments: Option<Vec<Type>>,
+        type_arguments: Option<Vec<TypeArgument>>,
     },
     /// A module-level binding declaration or definition.
     Binding {

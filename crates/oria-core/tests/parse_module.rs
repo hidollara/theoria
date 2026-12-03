@@ -3,7 +3,7 @@ use oria_core::{
     syntax::{
         Attribute, AttributeArg, Attributed, BindingBody, BindingDefinition, Body, ContractRef,
         Expr, Identifier, Lambda, Module, ModuleItem, NameReference, NamedType, Parameter,
-        QualifiedName, Tag, TagArgument, Type, TypeMember, TypeParameter,
+        QualifiedName, Tag, TagArgument, Type, TypeArgument, TypeMember, TypeParameter,
     },
 };
 use std::io::{BufReader, ErrorKind};
@@ -66,7 +66,7 @@ impl Source<'_> {
     fn applied(&self, offset: usize, spelling: &str, arguments: Vec<Type>) -> Type {
         Type::Named(NamedType {
             name: self.qualified_name(offset, spelling),
-            arguments: Some(arguments),
+            arguments: Some(arguments.into_iter().map(TypeArgument::Type).collect()),
         })
     }
 }
@@ -74,6 +74,37 @@ impl Source<'_> {
 #[test]
 fn empty_input_returns_an_empty_module() {
     Source("").assert_items(vec![]);
+}
+
+#[test]
+fn type_arguments_distinguish_bottom_inference_and_type_expressions() {
+    let source = Source("value = mapIf<Width, !, _>");
+    source.assert_items(vec![ModuleItem::Binding {
+        name: source.id(0, "value"),
+        parameters: None,
+        body: BindingBody::Definition(Expr::Name(NameReference {
+            name: source.id(8, "mapIf"),
+            type_arguments: Some(vec![
+                TypeArgument::Type(source.ty(14, "Width")),
+                TypeArgument::Bottom,
+                TypeArgument::Infer(source.cursor(24)),
+            ]),
+        })),
+    }]);
+}
+
+#[test]
+fn bottom_is_allowed_only_as_a_complete_type_argument() {
+    for source in [
+        "x: !",
+        "x: [!] A",
+        "x: [A] !",
+        "x: *!",
+        "x: Box<A | !>",
+        "x: Box<(!)>",
+    ] {
+        assert!(parse_from_str(source).is_err(), "{source}");
+    }
 }
 
 #[test]
@@ -299,7 +330,7 @@ fn implementations_preserve_contract_arguments_and_optional_bodies() {
             target: source.ty(27, "Panel"),
             contract: ContractRef {
                 name: source.qualified_name(34, "gfx.eq"),
-                arguments: Some(vec![source.ty(41, "Point")]),
+                arguments: Some(vec![TypeArgument::Type(source.ty(41, "Point"))]),
             },
             body: Some(source.name(50, "panelEquals")),
         },
@@ -382,13 +413,16 @@ fn aliases_preserve_type_parameters_and_applied_type_arguments() {
                 bounds: vec![],
             }]),
             target: source.qualified_name(18, "tuples.Pair"),
-            type_arguments: Some(vec![source.ty(30, "T"), source.ty(33, "T")]),
+            type_arguments: Some(vec![
+                TypeArgument::Type(source.ty(30, "T")),
+                TypeArgument::Type(source.ty(33, "T")),
+            ]),
         },
         ModuleItem::Alias {
             name: source.id(42, "eqPoint"),
             parameters: None,
             target: source.qualified_name(52, "compare.eq"),
-            type_arguments: Some(vec![source.ty(63, "Point")]),
+            type_arguments: Some(vec![TypeArgument::Type(source.ty(63, "Point"))]),
         },
     ]);
 }
@@ -751,7 +785,7 @@ fn type_parameters_keep_bounds_and_type_arguments_in_order() {
                     },
                     ContractRef {
                         name: s.qualified_name(23, "eq"),
-                        arguments: Some(vec![s.ty(26, "U")]),
+                        arguments: Some(vec![TypeArgument::Type(s.ty(26, "U"))]),
                     },
                 ],
             },
@@ -878,7 +912,9 @@ fn type_applications_compose_with_members_and_calls() {
                             base: Box::new(source.name(4, "pkg")),
                             name: NameReference {
                                 name: source.id(8, "make"),
-                                type_arguments: Some(vec![source.ty(13, "Panel")]),
+                                type_arguments: Some(vec![TypeArgument::Type(
+                                    source.ty(13, "Panel"),
+                                )]),
                             },
                         },
                         vec![],
@@ -895,8 +931,11 @@ fn type_applications_compose_with_members_and_calls() {
                 Expr::Name(NameReference {
                     name: source.id(34, "measure"),
                     type_arguments: Some(vec![
-                        Type::Union(vec![source.ty(42, "A"), source.ty(46, "B")]),
-                        source.ty(49, "Point"),
+                        TypeArgument::Type(Type::Union(vec![
+                            source.ty(42, "A"),
+                            source.ty(46, "B"),
+                        ])),
+                        TypeArgument::Type(source.ty(49, "Point")),
                     ]),
                 }),
                 vec![source.name(56, "p")],
@@ -911,14 +950,14 @@ fn type_applications_compose_with_members_and_calls() {
                         base: Box::new(source.name(63, "ops")),
                         name: NameReference {
                             name: source.id(67, "make"),
-                            type_arguments: Some(vec![source.ty(72, "Panel")]),
+                            type_arguments: Some(vec![TypeArgument::Type(source.ty(72, "Panel"))]),
                         },
                     },
                     vec![source.name(79, "p")],
                 )),
                 name: NameReference {
                     name: source.id(82, "sizeOf"),
-                    type_arguments: Some(vec![source.ty(89, "Width")]),
+                    type_arguments: Some(vec![TypeArgument::Type(source.ty(89, "Width"))]),
                 },
             }),
         },
@@ -1074,7 +1113,7 @@ fn body_bindings_can_declare_their_own_type_parameters() {
             result: Box::new(call(
                 Expr::Name(NameReference {
                     name: source.id(10, "helper"),
-                    type_arguments: Some(vec![source.ty(17, "Width")]),
+                    type_arguments: Some(vec![TypeArgument::Type(source.ty(17, "Width"))]),
                 }),
                 vec![source.name(24, "w")],
             )),
@@ -1224,8 +1263,8 @@ fn malformed_signatures_report_the_missing_part() {
         ("type Br<T U>", ">", 10),
         ("type Br<T:", "an identifier", 10),
         ("type Br<T: C &>", "an identifier", 14),
-        ("type Br: [X<,>]", type_start, 12),
-        ("type Br: [X<A,,>]", type_start, 14),
+        ("type Br: [X<,>]", "a type argument", 12),
+        ("type Br: [X<A,,>]", "a type argument", 14),
         ("type Br: [X<A]", ">", 13),
         ("type Br:", "{", 8),
         ("type Br: []", "{", 11),

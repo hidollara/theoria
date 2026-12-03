@@ -268,6 +268,7 @@ impl<'a, 's> Checker<'a, 's> {
         &mut self,
         base: &'a syntax::Expr,
         name: &syntax::NameReference,
+        expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         let ResolvedMember {
@@ -275,19 +276,16 @@ impl<'a, 's> Checker<'a, 's> {
             owner_arguments,
             type_parameters,
         } = self.member_reference(base, name, cursor)?;
-        let count = type_parameters.len();
-        let arguments = match self.explicit_type_arguments(name, count, cursor)? {
-            Some(arguments) => arguments,
-            None if count == 0 => vec![],
-            None => {
-                return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
-                    name: name.name.as_str().into(),
-                    expected: count,
-                    actual: 0,
-                    cursor,
-                }));
-            }
-        };
+        let arguments = self.specialize_type_arguments(
+            name,
+            CallTypeParameters {
+                fixed: &owner_arguments,
+                inferred: &type_parameters,
+            },
+            &member.ty,
+            expected,
+            cursor,
+        )?;
         let substitutions = owner_arguments
             .into_iter()
             .chain(arguments.iter().cloned())
@@ -409,12 +407,22 @@ mod tests {
                  {declaration}
                  box: Box<Width> width: Width height: Height
                  inferred = box.pick(height)
-                 explicit = box.pick<Height>(height)"
+                 explicit = box.pick<Height>(height)
+                 placeholder = box.pick<_>(height)
+                 reference = box.pick<_>: [Height] Width"
             ))
             .unwrap();
             let checked = check_bindings(&module).unwrap();
             assert_eq!(checked.bindings[3].ty(), checked.bindings[1].ty());
             assert_eq!(checked.bindings[4].ty(), checked.bindings[1].ty());
+            assert_eq!(checked.bindings[5].ty(), checked.bindings[1].ty());
+            assert_eq!(
+                checked.bindings[6].ty(),
+                &Type::Function {
+                    parameters: vec![named(1)],
+                    result: Box::new(named(0)),
+                }
+            );
         }
     }
 

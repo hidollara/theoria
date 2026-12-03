@@ -608,11 +608,11 @@ impl<'a, 's> Checker<'a, 's> {
             syntax::Expr::Member { base, name }
                 if !self.value_targets.contains_key(&ptr::from_ref(&name.name)) =>
             {
-                self.infer_member(base, name, cursor)?
+                self.infer_member(base, name, expected, cursor)?
             }
             syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } => {
                 if name.type_arguments.is_some() {
-                    let actual = self.infer_specialized_reference(name, cursor)?;
+                    let actual = self.infer_specialized_reference(name, expected, cursor)?;
                     self.check_expected(&actual.ty, expected, cursor)?;
                     return Ok(actual);
                 }
@@ -1111,6 +1111,7 @@ impl<'a, 's> Checker<'a, 's> {
             Type::Function { parameters, result } => {
                 format!("[{}] {}", list(parameters, ", "), self.describe(result))
             }
+            Type::Union(items) if items.is_empty() => "!".into(),
             Type::Union(items) => list(items, " | "),
             Type::Match(ty) => self.describe(ty.upper()),
         }
