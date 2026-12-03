@@ -611,6 +611,12 @@ impl<'a, 's> Checker<'a, 's> {
         expected: Option<&Type>,
         fallback: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        let narrowed = self
+            .binding_solution
+            .as_ref()
+            .and_then(|solution| solution.expected.get(&ptr::from_ref(expr)))
+            .cloned();
+        let expected = narrowed.as_ref().or(expected);
         let cursor = expression_cursor(expr).or(fallback);
         let actual = match expr {
             syntax::Expr::Member { base, name }
