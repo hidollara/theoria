@@ -1,10 +1,12 @@
 //! Name resolution for Oria syntax.
 
+mod check;
 mod values;
 
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt};
 
+pub use self::check::{CheckError, check_bindings};
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
 };
@@ -19,7 +21,7 @@ pub enum TypeTarget {
     Parameter(usize),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     Named {
         target: TypeTarget,
