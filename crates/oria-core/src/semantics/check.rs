@@ -2,6 +2,7 @@ mod branch;
 mod generic;
 mod inference;
 mod members;
+mod tag;
 
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
@@ -237,6 +238,22 @@ pub enum CheckError {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
+    UnknownTagArgument {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    NotTag {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    DuplicateTagArgument {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    MissingTagArgument {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     ArgumentCount {
         expected: usize,
         actual: usize,
@@ -305,6 +322,10 @@ impl fmt::Display for CheckError {
             Self::UnknownMember { owner, name, .. } => {
                 write!(f, "type {owner} has no member {name:?}")
             }
+            Self::UnknownTagArgument { name, .. } => write!(f, "unknown tag argument {name:?}"),
+            Self::NotTag { name, .. } => write!(f, "{name:?} is not marked with @tag"),
+            Self::DuplicateTagArgument { name, .. } => write!(f, "duplicate tag argument {name:?}"),
+            Self::MissingTagArgument { name, .. } => write!(f, "missing tag argument {name:?}"),
             Self::ArgumentCount {
                 expected, actual, ..
             } => {
@@ -778,7 +799,11 @@ impl<'a, 's> Checker<'a, 's> {
                 }
                 let id = match self.value_targets[&ptr::from_ref(&name.name)] {
                     ValueTarget::Binding(id) => id,
-                    ValueTarget::Constructor(id, parameters) => {
+                    ValueTarget::Constructor {
+                        id,
+                        type_parameters: parameters,
+                        ..
+                    } => {
                         if !parameters.is_empty() {
                             return Err(CheckError::Unsupported {
                                 construct: "generic constructor references outside a call",
@@ -817,6 +842,7 @@ impl<'a, 's> Checker<'a, 's> {
                 }
             }
             syntax::Expr::Array(items) => self.infer_array(items, expected, cursor)?,
+            syntax::Expr::Tag(tag) => self.infer_tag(tag, expected, cursor)?,
             syntax::Expr::Lambda(lambda) => self.infer_lambda(lambda, expected, cursor)?,
             syntax::Expr::Match {
                 arguments,
@@ -835,15 +861,17 @@ impl<'a, 's> Checker<'a, 's> {
                         {
                             Some(self.infer_generic_call(id, name, arguments, expected, cursor)?)
                         }
-                        ValueTarget::Constructor(id, parameters)
-                            if !parameters.is_empty() || name.type_arguments.is_some() =>
-                        {
+                        ValueTarget::Constructor {
+                            id,
+                            type_parameters: parameters,
+                            ..
+                        } if !parameters.is_empty() || name.type_arguments.is_some() => {
                             let constructor = self.constructor(id, parameters, cursor)?;
                             Some(self.infer_instantiated_call(
                                 constructor,
                                 parameters,
                                 name,
-                                arguments,
+                                arguments.iter(),
                                 expected,
                                 cursor,
                             )?)
@@ -1167,6 +1195,7 @@ fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
         syntax::Expr::Call { callee, .. } => expression_cursor(callee),
         syntax::Expr::Body(body) => expression_cursor(&body.result),
         syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
+        syntax::Expr::Tag(tag) => tag.name.as_slice().last().and_then(|name| name.cursor),
         syntax::Expr::Match { arguments, .. } => arguments.first().and_then(expression_cursor),
         syntax::Expr::Lambda(lambda) => lambda
             .parameters
