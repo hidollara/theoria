@@ -382,7 +382,7 @@ fn collect_candidates<'a>(
     }
 }
 
-fn has_parameter(ty: &Type, first: usize) -> bool {
+pub(super) fn has_parameter(ty: &Type, first: usize) -> bool {
     let has_parameter = |ty| has_parameter(ty, first);
     match ty {
         Type::Named { target, arguments } => {

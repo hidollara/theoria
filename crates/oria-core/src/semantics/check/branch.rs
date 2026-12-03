@@ -1,8 +1,8 @@
 use super::{
     CheckError, Checker, ExprKind, Type, TypedExpr, collect_alternatives, expression_cursor,
-    is_assignable,
+    generic::has_parameter, is_assignable, same_type,
 };
-use crate::{Cursor, syntax};
+use crate::{Cursor, semantics::TypeTarget, syntax};
 
 // Each region contains all combinations of one alternative from each input.
 type InputRegion = Vec<Vec<Type>>;
@@ -154,11 +154,23 @@ fn split_region(
     let mut intersection = Vec::with_capacity(region.len());
     let mut outside = Vec::with_capacity(region.len());
     for (alternatives, constraint) in region.iter().zip(constraints) {
-        let (inside, rest): (Vec<_>, Vec<_>) = alternatives.iter().cloned().partition(|ty| {
-            constraint
-                .as_ref()
-                .is_none_or(|constraint| is_assignable(ty, constraint))
-        });
+        let (inside, rest) = match constraint {
+            Some(constraint) => {
+                let (mut inside, rest): (Vec<_>, Vec<_>) = alternatives
+                    .iter()
+                    .cloned()
+                    .partition(|ty| is_assignable(ty, constraint));
+                let generic_constraint = has_parameter(constraint, 0);
+                for ty in &rest {
+                    if generic_constraint || has_parameter(ty, 0) {
+                        // A possible match still leaves inputs for later branches.
+                        collect_possible_matches(ty, constraint, &mut inside);
+                    }
+                }
+                (inside, rest)
+            }
+            None => (alternatives.clone(), vec![]),
+        };
         if inside.is_empty() {
             unmatched.push(region);
             return None;
@@ -166,7 +178,7 @@ fn split_region(
         intersection.push(inside);
         outside.push(rest);
     }
-    // Partition the remainder by the first input slot that fails the constraint.
+    // Keep the cases where each input slot could be the first one to miss.
     for (slot, alternatives) in outside.into_iter().enumerate() {
         if !alternatives.is_empty() {
             let mut rest = intersection[..slot].to_vec();
@@ -176,6 +188,75 @@ fn split_region(
         }
     }
     Some(intersection)
+}
+
+fn collect_possible_matches(actual: &Type, constraint: &Type, matches: &mut Vec<Type>) {
+    match constraint {
+        Type::Union(alternatives) => {
+            for alternative in alternatives {
+                collect_possible_matches(actual, alternative, matches);
+            }
+        }
+        _ if may_be_equal(actual, constraint) => {
+            collect_alternatives(matches, constraint.clone());
+        }
+        _ => {}
+    }
+}
+
+fn may_be_equal(left: &Type, right: &Type) -> bool {
+    if same_type(left, right) {
+        return true;
+    }
+    let parameters_may_equal = |left: &[Type], right: &[Type]| {
+        left.len() == right.len()
+            && left
+                .iter()
+                .zip(right)
+                .all(|(left, right)| may_be_equal(left, right))
+    };
+    match (left, right) {
+        (
+            Type::Named {
+                target: TypeTarget::Parameter(_),
+                ..
+            },
+            _,
+        )
+        | (
+            _,
+            Type::Named {
+                target: TypeTarget::Parameter(_),
+                ..
+            },
+        ) => true,
+        (
+            Type::Named {
+                target: left,
+                arguments: left_args,
+            },
+            Type::Named {
+                target: right,
+                arguments: right_args,
+            },
+        ) => left == right && parameters_may_equal(left_args, right_args),
+        (Type::Array(left), Type::Array(right)) => may_be_equal(left, right),
+        (
+            Type::Function {
+                parameters: left,
+                result: left_result,
+            },
+            Type::Function {
+                parameters: right,
+                result: right_result,
+            },
+        ) => parameters_may_equal(left, right) && may_be_equal(left_result, right_result),
+        // A union nested inside an invariant type can change when its parameters are substituted.
+        (Type::Union(_), _) | (_, Type::Union(_)) => {
+            has_parameter(left, 0) || has_parameter(right, 0)
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -193,6 +274,86 @@ mod tests {
             target: TypeTarget::Declaration(TypeId(index)),
             arguments: vec![],
         }
+    }
+
+    #[test]
+    fn a_generic_input_can_reach_a_concrete_branch() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             a: A b: B
+             pick<T> = [x: T] ?(x)[[v: A] v, [v] b]
+             result = pick(a)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert!(checked.warnings.is_empty());
+        let result_type = Type::Union(vec![named(0), named(1)]);
+        assert_eq!(checked.bindings[3].ty(), &result_type);
+        let CheckedBindingBody::Definition(TypedExpr {
+            kind: ExprKind::Lambda { body, .. },
+            ..
+        }) = &checked.bindings[2].body
+        else {
+            panic!("expected a typed lambda");
+        };
+        let ExprKind::Match { branches, .. } = &body.kind else {
+            panic!("expected a typed match");
+        };
+        let parameter = Type::Named {
+            target: TypeTarget::Parameter(0),
+            arguments: vec![],
+        };
+        assert_eq!(
+            branches.iter().map(|branch| &branch.ty).collect::<Vec<_>>(),
+            [
+                &Type::Function {
+                    parameters: vec![named(0)],
+                    result: Box::new(named(0)),
+                },
+                &Type::Function {
+                    parameters: vec![parameter],
+                    result: Box::new(named(1)),
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn generic_arguments_can_overlap_but_different_named_types_cannot() {
+        let module = parse_from_str(
+            "type A: {} type Box<T>: {} type Other<T>: {}
+             a: A
+             pick<T> = [x: Box<T>] ?(x)[[outside: Other<T>] a, [v: Box<A>] v, [v] a]",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let boxed = Type::Named {
+            target: TypeTarget::Declaration(TypeId(1)),
+            arguments: vec![named(0)],
+        };
+        assert_eq!(checked.warnings.len(), 1);
+        assert_eq!(
+            checked.bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![Type::Named {
+                    target: TypeTarget::Declaration(TypeId(1)),
+                    arguments: vec![Type::Named {
+                        target: TypeTarget::Parameter(0),
+                        arguments: vec![],
+                    }],
+                }],
+                result: Box::new(Type::Union(vec![boxed, named(0)])),
+            }
+        );
+    }
+
+    #[test]
+    fn a_possible_match_does_not_make_a_generic_input_exhaustive() {
+        let module = parse_from_str("type A: {} pick<T> = [x: T] ?(x)[[v: A] v]").unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::UncoveredMatchInputs { inputs, .. }) if inputs == ["type parameter 1"]
+        ));
     }
 
     #[test]
