@@ -998,6 +998,26 @@ mod tests {
     }
 
     #[test]
+    fn grouping_a_callee_preserves_argument_driven_inference() {
+        let declarations = "type A: {}
+            type Box<T> = [item: T] {}
+            type Receiver: { id<T>: [T] T }
+            a: A
+            receiver: Receiver
+            id<T>: [T] T";
+        for callee in ["id<_>", "Box<_>", "receiver.id<_>"] {
+            let direct = parse_from_str(&format!("{declarations} value = {callee}(a)")).unwrap();
+            let grouped =
+                parse_from_str(&format!("{declarations} value = (({callee}))(a)")).unwrap();
+            assert_eq!(
+                check_bindings(&grouped).unwrap().bindings.last(),
+                check_bindings(&direct).unwrap().bindings.last(),
+                "{callee}",
+            );
+        }
+    }
+
+    #[test]
     fn a_cycle_between_deferred_lambdas_stays_unresolved() {
         let module = parse_from_str(
             "cycle<X, Y>: [[X] Y, [Y] X] X

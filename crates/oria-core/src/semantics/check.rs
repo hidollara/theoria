@@ -672,15 +672,20 @@ impl<'a, 's> Checker<'a, 's> {
                 branches,
             } => self.infer_match(arguments, branches, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
-                if let syntax::Expr::Member { base, name } = callee.as_ref()
+                let mut callee = callee.as_ref();
+                while let syntax::Expr::Body(body) = callee
+                    && body.bindings.as_ref().is_none_or(Vec::is_empty)
+                {
+                    callee = &body.result;
+                }
+                if let syntax::Expr::Member { base, name } = callee
                     && !self.value_targets.contains_key(&ptr::from_ref(&name.name))
                 {
                     let actual = self.infer_member_call(base, name, arguments, expected, cursor)?;
                     self.check_expected(&actual.ty, expected, cursor)?;
                     return Ok(actual);
                 }
-                if let syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } =
-                    callee.as_ref()
+                if let syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } = callee
                     && let Some(&target) = self.value_targets.get(&ptr::from_ref(&name.name))
                 {
                     let actual = match target {
