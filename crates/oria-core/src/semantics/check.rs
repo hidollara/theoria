@@ -1283,6 +1283,22 @@ mod tests {
     }
 
     #[test]
+    fn qualified_values_and_constructors_must_be_exported() {
+        let declarations = "module ui { type Panel = [] {} local = Panel() @export panel = local }";
+        let exported = parse_from_str(&format!("{declarations} panel = ui.panel")).unwrap();
+        assert!(check_bindings(&exported).is_ok());
+
+        for (expression, private) in [("ui.local", "local"), ("ui.Panel()", "Panel")] {
+            let module = parse_from_str(&format!("{declarations} panel = {expression}")).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::Resolve(ResolveError::PrivateName { name, .. }))
+                    if name.as_ref() == private
+            ));
+        }
+    }
+
+    #[test]
     fn a_body_retains_typed_local_bindings_even_with_forward_references() {
         let module = parse_from_str(
             "type Width: {}

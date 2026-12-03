@@ -106,7 +106,7 @@ mod tests {
     fn a_qualified_tag_orders_named_arguments_and_infers_type_arguments() {
         let module = parse_from_str(
             "type Width: {}
-             module ui { type Height: {} @tag type Panel<T> = [width: T, height: Height] {} }
+             module ui { @export type Height: {} @export @tag type Panel<T> = [width: T, height: Height] {} }
              width: Width height: ui.Height
              panel = <ui.Panel height=(height) width=(width)/>",
         )

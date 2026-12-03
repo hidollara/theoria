@@ -309,7 +309,13 @@ impl<'a, 's> Checker<'a, 's> {
                 name: name.name.as_str().into(),
                 cursor,
             })?;
-        if self.current_file != declared.file && !declaration.exported {
+        let owner_name = self.declarations[owner.0].name.as_ref();
+        let in_declaring_module = self
+            .scope
+            .types
+            .get(owner_name)
+            .is_some_and(|entry| entry.target == *owner);
+        if !in_declaring_module && !declaration.exported {
             return Err(CheckError::Resolve(ResolveError::PrivateName {
                 name: name.name.as_str().into(),
                 cursor,
@@ -446,6 +452,25 @@ mod tests {
         assert_eq!(canvas.expr.kind, ExprKind::Reference(result.id));
         assert_eq!(result.expr.kind, ExprKind::Reference(*width));
         assert_eq!(checked.bindings[1].ty(), &named(0));
+    }
+
+    #[test]
+    fn members_require_export_outside_their_declaring_module() {
+        let source = "module ui {
+            type Width: {}
+            type Panel: { width: Width, @export visible: Width }
+            @export panel: Panel
+            local = panel.width
+        }";
+        let exported = parse_from_str(&format!("{source} visible = ui.panel.visible")).unwrap();
+        assert!(check_bindings(&exported).is_ok());
+
+        let private = parse_from_str(&format!("{source} width = ui.panel.width")).unwrap();
+        assert!(matches!(
+            check_bindings(&private),
+            Err(CheckError::Resolve(ResolveError::PrivateName { name, .. }))
+                if name.as_ref() == "width"
+        ));
     }
 
     #[test]

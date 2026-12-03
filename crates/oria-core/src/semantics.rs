@@ -246,9 +246,9 @@ impl<T> Visibility<T> {
     fn visible_from(
         &self,
         name: &syntax::Identifier,
-        other_file: bool,
+        other_module: bool,
     ) -> Result<&T, ResolveError> {
-        if other_file && !self.exported {
+        if other_module && !self.exported {
             return Err(ResolveError::PrivateName {
                 name: name.as_str().into(),
                 cursor: name.cursor,
@@ -332,7 +332,7 @@ impl<'a> ModuleScope<'a> {
         &'s self,
         name: &syntax::Identifier,
         files: &'s [ModuleScope<'a>],
-        other_file: &mut bool,
+        origin: &Self,
     ) -> Result<&'s ModuleScope<'a>, ResolveError> {
         let module =
             self.modules
@@ -341,12 +341,9 @@ impl<'a> ModuleScope<'a> {
                     name: name.as_str().into(),
                     cursor: name.cursor,
                 })?;
-        match module.visible_from(name, *other_file)? {
+        match module.visible_from(name, !std::ptr::eq(self, origin))? {
             ModuleTarget::Inline(scope) => Ok(scope),
-            ModuleTarget::File(id) => {
-                *other_file = true;
-                Ok(&files[*id])
-            }
+            ModuleTarget::File(id) => Ok(&files[*id]),
         }
     }
 
@@ -508,16 +505,15 @@ fn resolve_type_with(
                 .split_last()
                 .expect("a name has at least one identifier");
             let mut target_scope = scope;
-            let mut other_file = false;
             for part in path {
-                target_scope = target_scope.module_at(part, file_scopes, &mut other_file)?;
+                target_scope = target_scope.module_at(part, file_scopes, scope)?;
             }
             let (target, expected) = if path.is_empty()
                 && let Some(index) = parameter(name.as_str())
             {
                 (TypeTarget::Parameter(index), 0)
             } else if let Some(entry) = target_scope.types.get(name.as_str()) {
-                let id = entry.visible_from(name, other_file)?;
+                let id = entry.visible_from(name, !std::ptr::eq(scope, target_scope))?;
                 (
                     TypeTarget::Declaration(*id),
                     declarations[id.0].parameter_count,
@@ -585,8 +581,8 @@ mod tests {
             "type Width: {}
              value: controls.layout.Width
              module controls {
-                 module layout {
-                     type Width: {}
+                 @export module layout {
+                     @export type Width: {}
                      local: Width
                  }
              }",
@@ -619,6 +615,27 @@ mod tests {
                 }],
             }]
         );
+    }
+
+    #[test]
+    fn qualified_types_require_exports_at_nested_module_boundaries() {
+        for (declarations, private) in [
+            (
+                "module controls { module layout { @export type Width: {} } }",
+                "layout",
+            ),
+            (
+                "module controls { @export module layout { type Width: {} } }",
+                "Width",
+            ),
+        ] {
+            let syntax =
+                parse_from_str(&format!("{declarations} value: controls.layout.Width")).unwrap();
+            assert!(matches!(
+                resolve_binding_types(&syntax),
+                Err(ResolveError::PrivateName { name, .. }) if name.as_ref() == private
+            ));
+        }
     }
 
     #[test]

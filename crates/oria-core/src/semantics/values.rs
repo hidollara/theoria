@@ -175,18 +175,20 @@ impl<'a> Resolver<'a, '_> {
         if self.local_value(head).is_some() || !scope.modules.contains_key(head) {
             return Ok(None);
         }
-        let mut other_file = false;
+        let origin = scope;
         for name in path {
             if scope.values.contains_key(name.as_str()) {
                 return Ok(None);
             }
-            scope = scope.module_at(name, files, &mut other_file)?;
+            scope = scope.module_at(name, files, origin)?;
         }
         let entry = scope
             .values
             .get(member.as_str())
             .ok_or_else(|| unknown_value(member))?;
-        Ok(Some(*entry.visible_from(member, other_file)?))
+        Ok(Some(
+            *entry.visible_from(member, !std::ptr::eq(origin, scope))?,
+        ))
     }
 
     fn reference(
@@ -245,15 +247,15 @@ impl<'a> Resolver<'a, '_> {
             syntax::Expr::Tag(tag) => {
                 if let Some((mut scope, files)) = self.module {
                     let (name, path) = tag.name.as_slice().split_last().expect("a tag has a name");
-                    let mut other_file = false;
+                    let origin = scope;
                     for module in path {
-                        scope = scope.module_at(module, files, &mut other_file)?;
+                        scope = scope.module_at(module, files, origin)?;
                     }
                     let target = scope
                         .values
                         .get(name.as_str())
                         .ok_or_else(|| unknown_value(name))?
-                        .visible_from(name, other_file)?;
+                        .visible_from(name, !std::ptr::eq(origin, scope))?;
                     self.reference(name, *target, references);
                 }
                 for argument in &tag.arguments {
