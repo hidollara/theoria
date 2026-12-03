@@ -679,7 +679,11 @@ impl<'a, 's> Checker<'a, 's> {
                         return Ok(actual);
                     }
                 }
-                let callee = self.infer_expr(callee, None, cursor)?;
+                let callee = if let Some(lambda) = called_lambda(callee) {
+                    self.infer_called_lambda(lambda, arguments, expected, cursor)?
+                } else {
+                    self.infer_expr(callee, None, cursor)?
+                };
                 let Type::Function { parameters, result } = &callee.ty else {
                     return Err(CheckError::NotCallable {
                         actual: self.describe(&callee.ty),
@@ -867,36 +871,90 @@ impl<'a, 's> Checker<'a, 's> {
                         cursor,
                     });
                 }
-                (parameters.as_slice(), Some(result.as_ref()))
+                (Some(parameters.as_slice()), Some(result.as_ref()))
             }
-            _ => (&[][..], None),
+            _ => (None, None),
         };
 
-        let mut parameters = Vec::new();
-        let mut parameter_types = Vec::new();
-        for (index, parameter) in lambda.parameters.iter().enumerate() {
-            let parameter = &parameter.item;
-            let expected = expected_parameters.get(index);
-            let cursor = parameter.name.cursor.or(cursor);
-            let ty = if let Some(annotation) = &parameter.ty {
-                let ty = self.resolve_annotation(annotation)?;
-                if let Some(expected) = expected
-                    && !same_type(&ty, expected)
+        let mut parameter_types = self.lambda_annotations(lambda)?;
+        if let Some(expected_parameters) = expected_parameters {
+            for ((ty, expected), parameter) in parameter_types
+                .iter_mut()
+                .zip(expected_parameters)
+                .zip(&lambda.parameters)
+            {
+                if let Some(ty) = ty
+                    && !same_type(ty, expected)
                 {
                     return Err(CheckError::TypeMismatch {
                         expected: self.describe(expected),
-                        actual: self.describe(&ty),
-                        cursor,
+                        actual: self.describe(ty),
+                        cursor: parameter.item.name.cursor.or(cursor),
                     });
                 }
-                Some(ty)
-            } else {
-                expected.cloned()
-            };
-            parameters.push(self.local_id(&parameter.name));
-            parameter_types.push(ty);
+                ty.get_or_insert_with(|| expected.clone());
+            }
         }
+        self.check_lambda(lambda, parameter_types, expected_result, cursor)
+    }
 
+    fn infer_called_lambda(
+        &mut self,
+        lambda: &'a syntax::Lambda,
+        arguments: &'a [syntax::Expr],
+        expected_result: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        if lambda.parameters.len() != arguments.len() {
+            return Err(CheckError::ArgumentCount {
+                expected: lambda.parameters.len(),
+                actual: arguments.len(),
+                cursor,
+            });
+        }
+        let mut parameter_types = self.lambda_annotations(lambda)?;
+        for (ty, argument) in parameter_types.iter_mut().zip(arguments) {
+            if ty.is_none() {
+                match self.infer_expr(argument, None, cursor) {
+                    Ok(argument) if !self.depends_on_parameter_requirements(&argument) => {
+                        *ty = Some(argument.ty);
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.needs_expected_type() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        self.check_lambda(lambda, parameter_types, expected_result, cursor)
+    }
+
+    fn lambda_annotations(&self, lambda: &syntax::Lambda) -> Result<Vec<Option<Type>>, CheckError> {
+        lambda
+            .parameters
+            .iter()
+            .map(|parameter| {
+                parameter
+                    .item
+                    .ty
+                    .as_ref()
+                    .map(|ty| self.resolve_annotation(ty))
+                    .transpose()
+            })
+            .collect()
+    }
+
+    fn check_lambda(
+        &mut self,
+        lambda: &'a syntax::Lambda,
+        mut parameter_types: Vec<Option<Type>>,
+        expected_result: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let parameters: Vec<_> = lambda
+            .parameters
+            .iter()
+            .map(|parameter| self.local_id(&parameter.item.name))
+            .collect();
         let body = self.check_parameter_scope(
             &lambda.parameters,
             &parameters,
@@ -982,6 +1040,16 @@ impl<'a, 's> Checker<'a, 's> {
             }
             Type::Union(items) => list(items, " | "),
         }
+    }
+}
+
+fn called_lambda(expr: &syntax::Expr) -> Option<&syntax::Lambda> {
+    match expr {
+        syntax::Expr::Lambda(lambda) => Some(lambda),
+        syntax::Expr::Body(body) if body.bindings.as_ref().is_none_or(Vec::is_empty) => {
+            called_lambda(&body.result)
+        }
+        _ => None,
     }
 }
 
@@ -1076,6 +1144,32 @@ mod tests {
                 name: binding.name,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_direct_lambda_call_can_infer_its_parameter_from_the_argument() {
+        let module = parse_from_str(
+            "type Width: {} width: Width
+             value = ([x] x)(width)",
+        )
+        .unwrap();
+        assert_eq!(binding_types(&module)[1].ty, binding_types(&module)[0].ty);
+    }
+
+    #[test]
+    fn a_direct_lambda_call_can_infer_its_argument_from_the_body() {
+        let module = parse_from_str(
+            "type Width: {} use: [*Width] Width
+             value = ([xs] use(xs))(*())",
+        )
+        .unwrap();
+        assert_eq!(
+            binding_types(&module)[1].ty,
+            Type::Named {
+                target: TypeTarget::Declaration(TypeId(0)),
+                arguments: vec![],
+            },
+        );
     }
 
     #[test]
