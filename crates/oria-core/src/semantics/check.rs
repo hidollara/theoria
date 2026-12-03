@@ -713,11 +713,7 @@ impl<'a, 's> Checker<'a, 's> {
                         return Ok(actual);
                     }
                 }
-                let callee = if let Some(lambda) = called_lambda(callee) {
-                    self.infer_called_lambda(lambda, arguments, expected, cursor)?
-                } else {
-                    self.infer_expr(callee, None, cursor)?
-                };
+                let callee = self.infer_callee(callee, arguments, expected, cursor)?;
                 let Type::Function { parameters, result } = &callee.ty else {
                     return Err(CheckError::NotCallable {
                         actual: self.describe(&callee.ty),
@@ -825,16 +821,25 @@ impl<'a, 's> Checker<'a, 's> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        self.check_body(body, |checker, result| {
+            checker.infer_expr(result, expected, cursor)
+        })
+    }
+
+    fn check_body(
+        &mut self,
+        body: &'a syntax::Body,
+        check_result: impl FnOnce(&mut Self, &'a syntax::Expr) -> Result<TypedExpr, CheckError>,
+    ) -> Result<TypedExpr, CheckError> {
         let Some(bindings) = body
             .bindings
             .as_deref()
             .filter(|bindings| !bindings.is_empty())
         else {
-            return self.infer_expr(&body.result, expected, cursor);
+            return check_result(self, &body.result);
         };
-        let (result, bindings) = self.with_local_bindings(bindings, |checker| {
-            checker.infer_expr(&body.result, expected, cursor)
-        })?;
+        let (result, bindings) =
+            self.with_local_bindings(bindings, |checker| check_result(checker, &body.result))?;
         Ok(TypedExpr {
             ty: result.ty.clone(),
             kind: ExprKind::Body {
@@ -942,13 +947,16 @@ impl<'a, 's> Checker<'a, 's> {
         self.check_lambda(lambda, parameter_types, expected_result, cursor)
     }
 
-    fn infer_called_lambda(
+    fn infer_callee(
         &mut self,
-        lambda: &'a syntax::Lambda,
+        callee: &'a syntax::Expr,
         arguments: &'a [syntax::Expr],
         expected_result: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        let Some(lambda) = called_lambda(callee) else {
+            return self.infer_expr(callee, None, cursor);
+        };
         if lambda.parameters.len() != arguments.len() {
             return Err(CheckError::ArgumentCount {
                 expected: lambda.parameters.len(),
@@ -969,7 +977,25 @@ impl<'a, 's> Checker<'a, 's> {
                 }
             }
         }
-        self.check_lambda(lambda, parameter_types, expected_result, cursor)
+        self.check_called_lambda(callee, parameter_types, expected_result, cursor)
+    }
+
+    fn check_called_lambda(
+        &mut self,
+        callee: &'a syntax::Expr,
+        parameter_types: Vec<Option<Type>>,
+        expected_result: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        match callee {
+            syntax::Expr::Body(body) => self.check_body(body, |checker, result| {
+                checker.check_called_lambda(result, parameter_types, expected_result, cursor)
+            }),
+            syntax::Expr::Lambda(lambda) => {
+                self.check_lambda(lambda, parameter_types, expected_result, cursor)
+            }
+            _ => unreachable!("the call target ends in a lambda"),
+        }
     }
 
     fn lambda_annotations(&self, lambda: &syntax::Lambda) -> Result<Vec<Option<Type>>, CheckError> {
@@ -1092,9 +1118,7 @@ impl<'a, 's> Checker<'a, 's> {
 fn called_lambda(expr: &syntax::Expr) -> Option<&syntax::Lambda> {
     match expr {
         syntax::Expr::Lambda(lambda) => Some(lambda),
-        syntax::Expr::Body(body) if body.bindings.as_ref().is_none_or(Vec::is_empty) => {
-            called_lambda(&body.result)
-        }
+        syntax::Expr::Body(body) => called_lambda(&body.result),
         _ => None,
     }
 }
@@ -1210,6 +1234,65 @@ mod tests {
                 name: binding.name,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_call_argument_is_checked_outside_the_callees_auxiliary_scope() {
+        let module = parse_from_str(
+            "type Width: {} type Height: {}
+             width: Width height: Height
+             value = (([x] x) { width = height })(width)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let width = checked.bindings[0].ty().clone();
+        let height = checked.bindings[1].ty().clone();
+        let function = Type::Function {
+            parameters: vec![width.clone()],
+            result: Box::new(width.clone()),
+        };
+        let reference = |id, ty| TypedExpr {
+            ty,
+            kind: ExprKind::Reference(ValueId(id)),
+        };
+        assert_eq!(
+            checked.bindings[2].body,
+            CheckedBindingBody::Definition(TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Call {
+                    callee: Box::new(TypedExpr {
+                        ty: function.clone(),
+                        kind: ExprKind::Body {
+                            result: Box::new(TypedExpr {
+                                ty: function,
+                                kind: ExprKind::Lambda {
+                                    parameters: vec![ValueId(4)],
+                                    body: Box::new(reference(4, width.clone())),
+                                },
+                            }),
+                            bindings: vec![LocalBinding {
+                                id: ValueId(3),
+                                expr: reference(1, height),
+                            }],
+                        },
+                    }),
+                    type_arguments: vec![],
+                    arguments: vec![reference(0, width)],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_called_lambda_can_use_a_binding_from_its_callees_scope() {
+        let module = parse_from_str(
+            "type Width: {}
+             width: Width draw: [Width] Width
+             value = (([x] render(x)) { render = draw })(width)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[2].ty(), checked.bindings[0].ty());
     }
 
     #[test]
