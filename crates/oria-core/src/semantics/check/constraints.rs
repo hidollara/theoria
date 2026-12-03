@@ -27,6 +27,18 @@ struct Requirement {
     expression: Option<*const Expr>,
 }
 
+enum RequirementState {
+    Satisfied,
+    Pending,
+    Conflict,
+}
+
+enum SolveStep {
+    Solved(BindingSolution),
+    Pending { changed: bool },
+    Conflict,
+}
+
 #[derive(Default)]
 struct Bounds {
     lower: Vec<Type>,
@@ -38,6 +50,7 @@ struct Constraints<'expr> {
     terms: Vec<Term>,
     equalities: Vec<(TermId, TermId)>,
     requirements: Vec<Requirement>,
+    expected: HashMap<*const Expr, Type>,
     local_values: HashMap<ValueId, TermId>,
     lambda_parameters: Vec<TermId>,
     local_definitions: HashMap<ValueId, Option<&'expr Expr>>,
@@ -77,7 +90,7 @@ impl Checker<'_, '_> {
                 expression: Some(ptr::from_ref(expr)),
             });
         }
-        Ok(constraints.solve(root))
+        Ok(solve_to_completion(constraints, root))
     }
 
     pub(super) fn solve_call_type_arguments(
@@ -135,7 +148,7 @@ impl<'expr> Constraints<'expr> {
                 expression: None,
             });
         }
-        self.solve(root)?.applications.remove(&key)
+        solve_to_completion(self, root)?.applications.remove(&key)
     }
 
     fn expression(
@@ -498,80 +511,95 @@ impl<'expr> Constraints<'expr> {
         Some(unresolved)
     }
 
-    fn solve(mut self, root: TermId) -> Option<BindingSolution> {
-        let mut expected = HashMap::new();
+    fn step(&mut self, root: TermId) -> SolveStep {
+        let equalities = std::mem::take(&mut self.equalities);
+        let mut linked = false;
+        let Some(unresolved) = self.solve_equalities(equalities, |_| linked = true) else {
+            return SolveStep::Conflict;
+        };
+        if self.requirements.is_empty() && unresolved.is_empty() {
+            return match self.solution(root) {
+                Some(solution) => SolveStep::Solved(solution),
+                None => SolveStep::Pending { changed: false },
+            };
+        }
+
         let mut pending = std::mem::take(&mut self.requirements);
-        loop {
-            let equalities = std::mem::take(&mut self.equalities);
-            let mut linked = false;
-            let unresolved = self.solve_equalities(equalities, |_| linked = true)?;
-            if pending.is_empty() && unresolved.is_empty() {
-                break;
-            }
-            let count = pending.len();
-            pending.retain(|requirement| {
-                let actual = self.representative(requirement.actual);
-                let required = self.representative(requirement.expected);
-                if let Term::Union(alternatives) = &self.terms[required] {
-                    let Some(required_type) = self.concrete_type(required) else {
-                        return true;
-                    };
-                    if let Some(actual_type) = self.concrete_type(actual) {
-                        if !is_assignable(&actual_type, &required_type) {
-                            return true;
-                        }
-                        if !matches!(actual_type, Type::Union(_))
-                            && let Some(expression) = requirement.expression
-                        {
-                            expected.insert(expression, actual_type);
-                        }
-                        return false;
-                    }
-                    if matches!(self.terms[actual], Term::Union(_)) {
-                        return true;
-                    }
-                    let mut matching = alternatives
-                        .clone()
-                        .into_iter()
-                        .filter(|&alternative| self.compatible(actual, alternative));
-                    if let Some(alternative) = matching.next()
-                        && matching.next().is_none()
-                        && let Some(ty) = self.concrete_type(alternative)
-                    {
-                        if let Some(expression) = requirement.expression {
-                            expected.insert(expression, ty);
-                        }
-                        self.equalities.push((actual, alternative));
-                        return false;
-                    }
-                    return true;
-                }
-                if matches!(self.terms[actual], Term::Variable)
-                    || matches!(self.terms[required], Term::Variable)
-                {
-                    return actual != required;
-                }
-                if let (Some(actual), Some(required)) =
-                    (self.concrete_type(actual), self.concrete_type(required))
-                {
-                    return !is_assignable(&actual, &required);
-                }
-                self.equalities.push((actual, required));
+        let count = pending.len();
+        let mut conflict = false;
+        pending.retain(|requirement| match self.satisfy(requirement) {
+            RequirementState::Satisfied => false,
+            RequirementState::Pending => true,
+            RequirementState::Conflict => {
+                conflict = true;
                 false
-            });
-            if pending.len() == count
-                && !linked
-                && !self.add_bound_equalities(&pending)
-                && !self.add_residual_equalities(&pending, &unresolved)
-            {
-                return None;
             }
-            self.equalities.extend(unresolved);
+        });
+        if conflict {
+            return SolveStep::Conflict;
         }
-        if self.applications.is_empty() && expected.is_empty() && self.lambda_parameters.is_empty()
+
+        let changed = linked
+            || pending.len() != count
+            || self.add_bound_equalities(&pending)
+            || self.add_residual_equalities(&pending, &unresolved);
+        self.requirements = pending;
+        self.equalities.extend(unresolved);
+        SolveStep::Pending { changed }
+    }
+
+    fn satisfy(&mut self, requirement: &Requirement) -> RequirementState {
+        let actual = self.representative(requirement.actual);
+        let required = self.representative(requirement.expected);
+        if actual == required {
+            return RequirementState::Satisfied;
+        }
+        if let (Some(actual_type), Some(required_type)) =
+            (self.concrete_type(actual), self.concrete_type(required))
         {
-            return None;
+            if !is_assignable(&actual_type, &required_type) {
+                return RequirementState::Conflict;
+            }
+            if matches!(required_type, Type::Union(_))
+                && !matches!(actual_type, Type::Union(_))
+                && let Some(expression) = requirement.expression
+            {
+                self.expected.insert(expression, actual_type);
+            }
+            return RequirementState::Satisfied;
         }
+        if let Term::Union(alternatives) = &self.terms[required] {
+            if self.concrete_type(required).is_none()
+                || matches!(self.terms[actual], Term::Union(_))
+            {
+                return RequirementState::Pending;
+            }
+            let mut matching = alternatives
+                .clone()
+                .into_iter()
+                .filter(|&alternative| self.compatible(actual, alternative));
+            if let Some(alternative) = matching.next()
+                && matching.next().is_none()
+                && let Some(ty) = self.concrete_type(alternative)
+            {
+                if let Some(expression) = requirement.expression {
+                    self.expected.insert(expression, ty);
+                }
+                self.equalities.push((actual, alternative));
+                return RequirementState::Satisfied;
+            }
+            return RequirementState::Pending;
+        }
+        if matches!(self.terms[actual], Term::Variable)
+            || matches!(self.terms[required], Term::Variable)
+        {
+            return RequirementState::Pending;
+        }
+        self.equalities.push((actual, required));
+        RequirementState::Satisfied
+    }
+
+    fn solution(&mut self, root: TermId) -> Option<BindingSolution> {
         let ty = self.concrete_type(root)?;
         let applications = self
             .applications
@@ -587,7 +615,7 @@ impl<'expr> Constraints<'expr> {
         Some(BindingSolution {
             ty,
             applications,
-            expected,
+            expected: std::mem::take(&mut self.expected),
         })
     }
 
@@ -786,6 +814,21 @@ impl<'expr> Constraints<'expr> {
     }
 }
 
+fn solve_to_completion(mut constraints: Constraints<'_>, root: TermId) -> Option<BindingSolution> {
+    loop {
+        match constraints.step(root) {
+            SolveStep::Solved(solution) => {
+                let useful = !solution.applications.is_empty()
+                    || !solution.expected.is_empty()
+                    || !constraints.lambda_parameters.is_empty();
+                return useful.then_some(solution);
+            }
+            SolveStep::Pending { changed: true } => {}
+            SolveStep::Pending { changed: false } | SolveStep::Conflict => return None,
+        }
+    }
+}
+
 fn add_bounds(existing: &mut Vec<Type>, new: Vec<Type>) -> bool {
     let mut changed = false;
     for ty in new {
@@ -827,10 +870,61 @@ pub(super) fn union_type(mut alternatives: Vec<Type>) -> Type {
 
 #[cfg(test)]
 mod tests {
+    use super::{Constraints, Requirement, SolveStep, Term};
     use crate::{
         parse_from_str,
-        semantics::{CheckError, check_bindings},
+        semantics::{CheckError, Type, TypeId, TypeTarget, check_bindings},
     };
+
+    #[test]
+    fn one_pass_can_make_progress_before_the_requested_type_is_ready() {
+        let mut constraints = Constraints::default();
+        let root = constraints.term(Term::Variable);
+        let known = constraints.term(Term::Named(TypeTarget::Declaration(TypeId(0)), vec![]));
+        constraints.requirements.push(Requirement {
+            actual: root,
+            expected: known,
+            expression: None,
+        });
+        assert!(matches!(
+            constraints.step(root),
+            SolveStep::Pending { changed: true }
+        ));
+        assert!(matches!(
+            constraints.step(root),
+            SolveStep::Pending { changed: true }
+        ));
+        assert!(matches!(
+            constraints.step(root),
+            SolveStep::Solved(solution) if solution.ty == Type::Named {
+                target: TypeTarget::Declaration(TypeId(0)),
+                arguments: vec![],
+            }
+        ));
+    }
+
+    #[test]
+    fn a_stalled_cycle_is_distinct_from_a_type_conflict() {
+        let mut constraints = Constraints::default();
+        let left = constraints.term(Term::Variable);
+        let right = constraints.term(Term::Variable);
+        for (actual, expected) in [(left, right), (right, left)] {
+            constraints.requirements.push(Requirement {
+                actual,
+                expected,
+                expression: None,
+            });
+        }
+        assert!(matches!(
+            constraints.step(left),
+            SolveStep::Pending { changed: false }
+        ));
+
+        let a = constraints.term(Term::Named(TypeTarget::Declaration(TypeId(0)), vec![]));
+        let b = constraints.term(Term::Named(TypeTarget::Declaration(TypeId(1)), vec![]));
+        constraints.equalities.extend([(left, a), (right, b)]);
+        assert!(matches!(constraints.step(left), SolveStep::Conflict));
+    }
 
     #[test]
     fn nested_calls_share_constraints_from_the_enclosing_definition() {
