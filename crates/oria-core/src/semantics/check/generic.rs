@@ -84,6 +84,7 @@ impl Checker<'_> {
                     // The expression can be checked once another argument or the result fixes its type.
                     Err(
                         CheckError::CannotInferArrayElement { .. }
+                        | CheckError::CannotInferLambdaParameter { .. }
                         | CheckError::CannotInferTypeArgument { .. },
                     ) => {}
                     Err(error) => return Err(error),

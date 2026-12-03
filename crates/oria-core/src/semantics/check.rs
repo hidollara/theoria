@@ -55,6 +55,10 @@ pub enum ExprKind {
     Reference(ValueId),
     Ascribed(Box<TypedExpr>),
     Array(Vec<TypedExpr>),
+    Lambda {
+        parameters: Vec<ValueId>,
+        body: Box<TypedExpr>,
+    },
     Call {
         callee: Box<TypedExpr>,
         type_arguments: Vec<Type>,
@@ -84,6 +88,10 @@ pub enum CheckError {
         cursor: Option<Cursor>,
     },
     CannotInferArrayElement {
+        cursor: Option<Cursor>,
+    },
+    CannotInferLambdaParameter {
+        name: Box<str>,
         cursor: Option<Cursor>,
     },
     CannotInferTypeArgument {
@@ -123,6 +131,9 @@ impl fmt::Display for CheckError {
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")
             }
+            Self::CannotInferLambdaParameter { name, .. } => {
+                write!(f, "cannot infer the type of lambda parameter {name:?}")
+            }
             Self::CannotInferTypeArgument { parameter, .. } => {
                 write!(f, "cannot infer type argument {parameter:?}")
             }
@@ -153,13 +164,13 @@ impl Error for CheckError {
     }
 }
 
-/// Check binding definitions made of names, calls, arrays, and type ascriptions in one module.
+/// Check binding definitions in one module.
 pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckError> {
     let (mut types, scope) =
         resolve_binding_types_and_scope(module).map_err(CheckError::Resolve)?;
-    let mut references = HashMap::new();
-    resolve_values_with(module, |reference, target| {
-        references.insert(ptr::from_ref(reference), target);
+    let mut value_ids = HashMap::new();
+    resolve_values_with(module, |name, target| {
+        value_ids.insert(ptr::from_ref(name), target);
     })
     .map_err(CheckError::Resolve)?;
     let mut declared = std::mem::take(&mut types.bindings).into_iter();
@@ -193,7 +204,8 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         types: &types,
         scope: &scope,
         bindings,
-        references,
+        value_ids,
+        local_types: HashMap::new(),
     };
     for index in 0..checker.bindings.len() {
         let binding = &checker.bindings[index];
@@ -236,7 +248,8 @@ struct Checker<'a> {
     types: &'a BindingTypes,
     scope: &'a ModuleScope<'a>,
     bindings: Vec<Binding<'a>>,
-    references: HashMap<*const syntax::NameReference, ValueId>,
+    value_ids: HashMap<*const syntax::Identifier, ValueId>,
+    local_types: HashMap<ValueId, Type>,
 }
 
 impl Checker<'_> {
@@ -288,9 +301,13 @@ impl Checker<'_> {
                         cursor,
                     });
                 }
-                let id = self.references[&ptr::from_ref(name)];
+                let id = self.value_ids[&ptr::from_ref(&name.name)];
+                let ty = match self.local_types.get(&id) {
+                    Some(ty) => ty.clone(),
+                    None => self.infer_binding(id.0, cursor)?,
+                };
                 TypedExpr {
-                    ty: self.infer_binding(id.0, cursor)?,
+                    ty,
                     kind: ExprKind::Reference(id),
                 }
             }
@@ -307,10 +324,15 @@ impl Checker<'_> {
                 }
             }
             syntax::Expr::Array(items) => self.infer_array(items, expected, cursor)?,
+            syntax::Expr::Lambda(lambda) => self.infer_lambda(lambda, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
                 if let syntax::Expr::Name(name) = callee.as_ref() {
-                    let id = self.references[&ptr::from_ref(name)];
-                    if !self.bindings[id.0].parameters.is_empty() {
+                    let id = self.value_ids[&ptr::from_ref(&name.name)];
+                    if self
+                        .bindings
+                        .get(id.0)
+                        .is_some_and(|binding| !binding.parameters.is_empty())
+                    {
                         let actual =
                             self.infer_generic_call(id, name, arguments, expected, cursor)?;
                         self.check_expected(&actual.ty, expected, cursor)?;
@@ -372,6 +394,78 @@ impl Checker<'_> {
             });
         }
         Ok(())
+    }
+
+    fn infer_lambda(
+        &mut self,
+        lambda: &syntax::Lambda,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let (expected_parameters, expected_result) = match expected {
+            Some(Type::Function { parameters, result }) => {
+                if parameters.len() != lambda.parameters.len() {
+                    return Err(CheckError::ArgumentCount {
+                        expected: parameters.len(),
+                        actual: lambda.parameters.len(),
+                        cursor,
+                    });
+                }
+                (parameters.as_slice(), Some(result.as_ref()))
+            }
+            _ => (&[][..], None),
+        };
+
+        let mut parameters = Vec::new();
+        let mut parameter_types = Vec::new();
+        for (index, parameter) in lambda.parameters.iter().enumerate() {
+            let parameter = &parameter.item;
+            let expected = expected_parameters.get(index);
+            let cursor = parameter.name.cursor.or(cursor);
+            let ty = if let Some(annotation) = &parameter.ty {
+                let ty = resolve_type(annotation, &[], self.scope, &self.types.declarations)
+                    .map_err(CheckError::Resolve)?;
+                if let Some(expected) = expected
+                    && !same_type(&ty, expected)
+                {
+                    return Err(CheckError::TypeMismatch {
+                        expected: self.describe(expected),
+                        actual: self.describe(&ty),
+                        cursor,
+                    });
+                }
+                ty
+            } else {
+                expected
+                    .cloned()
+                    .ok_or_else(|| CheckError::CannotInferLambdaParameter {
+                        name: parameter.name.as_str().into(),
+                        cursor,
+                    })?
+            };
+            parameters.push(self.value_ids[&ptr::from_ref(&parameter.name)]);
+            parameter_types.push(ty);
+        }
+
+        for (&id, ty) in parameters.iter().zip(&parameter_types) {
+            self.local_types.insert(id, ty.clone());
+        }
+        let body = self.infer_expr(&lambda.body, expected_result, cursor);
+        for id in &parameters {
+            self.local_types.remove(id);
+        }
+        let body = body?;
+        let result = expected_result.unwrap_or(&body.ty).clone();
+        Ok(TypedExpr {
+            ty: Type::Function {
+                parameters: parameter_types,
+                result: Box::new(result),
+            },
+            kind: ExprKind::Lambda {
+                parameters,
+                body: Box::new(body),
+            },
+        })
     }
 
     fn infer_array(
@@ -452,6 +546,11 @@ fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
         syntax::Expr::Call { callee, .. } => expression_cursor(callee),
         syntax::Expr::Body(body) => expression_cursor(&body.result),
         syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
+        syntax::Expr::Lambda(lambda) => lambda
+            .parameters
+            .first()
+            .and_then(|parameter| parameter.item.name.cursor)
+            .or_else(|| expression_cursor(&lambda.body)),
         _ => None,
     }
 }
@@ -530,6 +629,69 @@ mod tests {
                 name: binding.name,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_lambda_keeps_the_type_and_identity_of_its_parameter() {
+        let module = parse_from_str("type Width: {}\nid = [x: Width] x").unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(0)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            checked.bindings,
+            vec![CheckedBinding {
+                name: "id".into(),
+                body: CheckedBindingBody::Definition(TypedExpr {
+                    ty: Type::Function {
+                        parameters: vec![width.clone()],
+                        result: Box::new(width.clone()),
+                    },
+                    kind: ExprKind::Lambda {
+                        parameters: vec![ValueId(1)],
+                        body: Box::new(TypedExpr {
+                            ty: width,
+                            kind: ExprKind::Reference(ValueId(1))
+                        }),
+                    },
+                }),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_expected_function_type_supplies_the_lambda_parameter_type() {
+        let module = parse_from_str(
+            "type Width: {}
+             apply<T>: [[T] T, T] T
+             width: Width
+             value = apply([x] x, width)",
+        )
+        .unwrap();
+        let width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(0)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            binding_types(&module)[2],
+            BindingType {
+                name: "value".into(),
+                ty: width
+            }
+        );
+    }
+
+    #[test]
+    fn an_unannotated_parameter_without_an_expected_type_is_reported() {
+        let module = parse_from_str("id = [x] x").unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferLambdaParameter {
+                name: "x".into(),
+                cursor: Some(Cursor::default().advanced("id = [".chars())),
+            })
+        );
     }
 
     #[test]
