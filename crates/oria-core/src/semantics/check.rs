@@ -1,5 +1,7 @@
 mod generic;
+mod inference;
 
+use self::inference::ParameterRequirements;
 use super::{
     BindingTypes, ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
     resolve_binding_types_and_scope, resolve_type, values::resolve_values_with,
@@ -276,7 +278,7 @@ struct Checker<'a> {
     bindings: Vec<Binding<'a>>,
     value_ids: HashMap<*const syntax::Identifier, ValueId>,
     local_types: HashMap<ValueId, Type>,
-    lambda_requirements: HashMap<ValueId, Vec<Type>>,
+    lambda_requirements: HashMap<ValueId, ParameterRequirements>,
 }
 
 impl Checker<'_> {
@@ -333,14 +335,7 @@ impl Checker<'_> {
                     Some(ty) => ty.clone(),
                     None => {
                         if let Some(requirements) = self.lambda_requirements.get_mut(&id) {
-                            let ty = expected.cloned().ok_or_else(|| {
-                                CheckError::CannotInferLambdaParameter {
-                                    name: name.name.as_str().into(),
-                                    cursor,
-                                }
-                            })?;
-                            requirements.push(ty.clone());
-                            ty
+                            requirements.use_type(expected, &name.name, cursor)?
                         } else {
                             self.infer_binding(id.0, cursor)?
                         }
@@ -538,69 +533,6 @@ impl Checker<'_> {
                 body: Box::new(body),
             },
         })
-    }
-
-    fn check_lambda_body(
-        &mut self,
-        lambda: &syntax::Lambda,
-        parameters: &[ValueId],
-        parameter_types: &mut [Option<Type>],
-        expected_result: Option<&Type>,
-        cursor: Option<Cursor>,
-    ) -> Result<TypedExpr, CheckError> {
-        if parameter_types.iter().any(Option::is_none) {
-            for (&id, ty) in parameters.iter().zip(parameter_types.iter()) {
-                if ty.is_none() {
-                    self.lambda_requirements.insert(id, Vec::new());
-                }
-            }
-            // Discard the probe's expression. Only its requirements are used in the final check.
-            if let Err(error) = self.infer_expr(&lambda.body, expected_result, cursor)
-                && !error.needs_expected_type()
-            {
-                return Err(error);
-            }
-            for ((&id, ty), parameter) in parameters
-                .iter()
-                .zip(parameter_types)
-                .zip(&lambda.parameters)
-            {
-                if let Some(requirements) = self.lambda_requirements.remove(&id) {
-                    let ty_resolved = self.parameter_type(&parameter.item.name, requirements)?;
-                    self.local_types.insert(id, ty_resolved.clone());
-                    *ty = Some(ty_resolved);
-                }
-            }
-        }
-        self.infer_expr(&lambda.body, expected_result, cursor)
-    }
-
-    fn parameter_type(
-        &self,
-        name: &syntax::Identifier,
-        requirements: Vec<Type>,
-    ) -> Result<Type, CheckError> {
-        let Some((first, rest)) = requirements.split_first() else {
-            return Err(CheckError::CannotInferLambdaParameter {
-                name: name.as_str().into(),
-                cursor: name.cursor,
-            });
-        };
-        let mut alternatives = Vec::new();
-        collect_alternatives(&mut alternatives, first.clone());
-        alternatives.retain(|candidate| {
-            rest.iter()
-                .all(|required| is_assignable(candidate, required))
-        });
-        match alternatives.len() {
-            0 => Err(CheckError::ConflictingLambdaRequirements {
-                name: name.as_str().into(),
-                requirements: requirements.iter().map(|ty| self.describe(ty)).collect(),
-                cursor: name.cursor,
-            }),
-            1 => Ok(alternatives.remove(0)),
-            _ => Ok(Type::Union(alternatives)),
-        }
     }
 
     fn infer_array(
