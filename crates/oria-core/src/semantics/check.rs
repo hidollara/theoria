@@ -65,6 +65,12 @@ pub struct TypedExpr {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+pub struct LocalBinding {
+    pub id: ValueId,
+    pub expr: TypedExpr,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 pub enum ExprKind {
     Reference(ValueId),
     Member {
@@ -74,6 +80,10 @@ pub enum ExprKind {
     },
     Ascribed(Box<TypedExpr>),
     Array(Vec<TypedExpr>),
+    Body {
+        result: Box<TypedExpr>,
+        bindings: Vec<LocalBinding>,
+    },
     Lambda {
         parameters: Vec<ValueId>,
         body: Box<TypedExpr>,
@@ -242,6 +252,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         members: &members,
         scope: &scope,
         bindings,
+        local_bindings: HashMap::new(),
         value_ids,
         local_types: HashMap::new(),
         lambda_requirements: HashMap::new(),
@@ -249,7 +260,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
     for index in 0..checker.bindings.len() {
         let binding = &checker.bindings[index];
         if matches!(binding.state, State::Pending(_)) {
-            checker.infer_binding(index, binding.name.cursor)?;
+            checker.infer_binding(ValueId(index), binding.name.cursor)?;
         }
     }
     let bindings = checker
@@ -345,14 +356,28 @@ struct Checker<'a, 's> {
     scope: &'s ModuleScope<'a>,
 
     bindings: Vec<Binding<'a, 's>>,
+    local_bindings: HashMap<ValueId, Binding<'a, 's>>,
     value_ids: HashMap<*const syntax::Identifier, ValueId>,
     local_types: HashMap<ValueId, Type>,
     lambda_requirements: HashMap<ValueId, ParameterRequirements>,
 }
 
-impl Checker<'_, '_> {
-    fn infer_binding(&mut self, index: usize, cursor: Option<Cursor>) -> Result<Type, CheckError> {
-        let binding = &mut self.bindings[index];
+impl<'a, 's> Checker<'a, 's> {
+    fn binding(&self, id: ValueId) -> Option<&Binding<'a, 's>> {
+        self.bindings
+            .get(id.0)
+            .or_else(|| self.local_bindings.get(&id))
+    }
+
+    fn binding_mut(&mut self, id: ValueId) -> &mut Binding<'a, 's> {
+        self.bindings
+            .get_mut(id.0)
+            .or_else(|| self.local_bindings.get_mut(&id))
+            .expect("a resolved binding is in scope")
+    }
+
+    fn infer_binding(&mut self, id: ValueId, cursor: Option<Cursor>) -> Result<Type, CheckError> {
+        let binding = self.binding_mut(id);
         if !binding.parameters.is_empty() {
             return Err(CheckError::Unsupported {
                 construct: "generic value bindings",
@@ -368,21 +393,23 @@ impl Checker<'_, '_> {
             }),
             State::Pending(expr) => {
                 let expr = *expr;
-                let previous_scope = std::mem::replace(&mut self.scope, binding.scope);
+                let scope = binding.scope;
 
                 let definition_cursor = binding.name.cursor;
                 binding.state = State::Inferring;
+                let previous_scope = std::mem::replace(&mut self.scope, scope);
+
                 let result = self.infer_expr(expr, None, definition_cursor);
                 self.scope = previous_scope;
 
                 match result {
                     Ok(checked) => {
                         let ty = checked.ty.clone();
-                        self.bindings[index].state = State::Checked(checked);
+                        self.binding_mut(id).state = State::Checked(checked);
                         Ok(ty)
                     }
                     Err(error) => {
-                        self.bindings[index].state = State::Pending(expr);
+                        self.binding_mut(id).state = State::Pending(expr);
                         Err(error)
                     }
                 }
@@ -392,7 +419,7 @@ impl Checker<'_, '_> {
 
     fn infer_expr(
         &mut self,
-        expr: &syntax::Expr,
+        expr: &'a syntax::Expr,
         expected: Option<&Type>,
         fallback: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
@@ -422,7 +449,7 @@ impl Checker<'_, '_> {
                         if let Some(requirements) = self.lambda_requirements.get_mut(&id) {
                             requirements.use_type(expected, &name.name, cursor)?
                         } else {
-                            self.infer_binding(id.0, cursor)?
+                            self.infer_binding(id, cursor)?
                         }
                     }
                 };
@@ -431,8 +458,8 @@ impl Checker<'_, '_> {
                     kind: ExprKind::Reference(id),
                 }
             }
-            syntax::Expr::Body(body) if body.bindings.as_ref().is_none_or(Vec::is_empty) => {
-                return self.infer_expr(&body.result, expected, cursor);
+            syntax::Expr::Body(body) => {
+                return self.infer_body(body, expected, cursor);
             }
             syntax::Expr::Ascribed { expr, ty } => {
                 let ty = resolve_type(ty, &[], self.scope, self.declarations)
@@ -450,8 +477,7 @@ impl Checker<'_, '_> {
                     callee.as_ref()
                     && let Some(&id) = self.value_ids.get(&ptr::from_ref(&name.name))
                     && self
-                        .bindings
-                        .get(id.0)
+                        .binding(id)
                         .is_some_and(|binding| !binding.parameters.is_empty())
                 {
                     let actual = self.infer_generic_call(id, name, arguments, expected, cursor)?;
@@ -516,11 +542,11 @@ impl Checker<'_, '_> {
         Ok(())
     }
 
-    fn check_each<T>(
+    fn check_each<T, U>(
         &mut self,
         items: impl IntoIterator<Item = T>,
-        mut check: impl FnMut(&mut Self, T) -> Result<TypedExpr, CheckError>,
-    ) -> Result<Vec<TypedExpr>, CheckError> {
+        mut check: impl FnMut(&mut Self, T) -> Result<U, CheckError>,
+    ) -> Result<Vec<U>, CheckError> {
         let mut checked = Vec::new();
         let mut pending = None;
         for item in items {
@@ -540,9 +566,76 @@ impl Checker<'_, '_> {
         Ok(checked)
     }
 
+    fn infer_body(
+        &mut self,
+        body: &'a syntax::Body,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let Some(bindings) = body
+            .bindings
+            .as_deref()
+            .filter(|bindings| !bindings.is_empty())
+        else {
+            return self.infer_expr(&body.result, expected, cursor);
+        };
+        let mut ids = Vec::with_capacity(bindings.len());
+        for binding in bindings {
+            let binding = &binding.item;
+            let id = self.value_ids[&ptr::from_ref(&binding.name)];
+            self.local_bindings.insert(
+                id,
+                Binding {
+                    name: &binding.name,
+                    parameters: binding.parameters.as_deref().unwrap_or_default(),
+                    scope: self.scope,
+
+                    state: State::Pending(&binding.expr),
+                },
+            );
+            ids.push(id);
+        }
+
+        let result = self.infer_expr(&body.result, expected, cursor);
+        let result = match result {
+            Err(error) if self.lambda_requirements.is_empty() || !error.needs_expected_type() => {
+                Err(error)
+            }
+            result => self
+                .check_each(ids.iter().copied(), |checker, id| {
+                    let cursor = checker
+                        .binding(id)
+                        .expect("a local binding has been registered")
+                        .name
+                        .cursor;
+                    checker.infer_binding(id, cursor).map(|_| ())
+                })
+                .and(result),
+        };
+
+        let mut bindings = Vec::with_capacity(ids.len());
+        for id in ids {
+            let binding = self
+                .local_bindings
+                .remove(&id)
+                .expect("a local binding has been registered");
+            if let State::Checked(expr) = binding.state {
+                bindings.push(LocalBinding { id, expr });
+            }
+        }
+        let result = result?;
+        Ok(TypedExpr {
+            ty: result.ty.clone(),
+            kind: ExprKind::Body {
+                result: Box::new(result),
+                bindings,
+            },
+        })
+    }
+
     fn infer_lambda(
         &mut self,
-        lambda: &syntax::Lambda,
+        lambda: &'a syntax::Lambda,
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
@@ -621,7 +714,7 @@ impl Checker<'_, '_> {
 
     fn infer_array(
         &mut self,
-        items: &[syntax::Expr],
+        items: &'a [syntax::Expr],
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
@@ -774,6 +867,94 @@ mod tests {
                 name: binding.name,
             })
             .collect()
+    }
+
+    #[test]
+    fn a_body_retains_typed_local_bindings_even_with_forward_references() {
+        let module = parse_from_str(
+            "type Width: {}
+             source: Width
+             value = (first) {
+                 first = second
+                 second = source
+             }",
+        )
+        .unwrap();
+        let width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(0)),
+            arguments: vec![],
+        };
+        let reference = |id| TypedExpr {
+            ty: width.clone(),
+            kind: ExprKind::Reference(ValueId(id)),
+        };
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[1].body,
+            CheckedBindingBody::Definition(TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Body {
+                    result: Box::new(reference(2)),
+                    bindings: vec![
+                        LocalBinding {
+                            id: ValueId(2),
+                            expr: reference(3)
+                        },
+                        LocalBinding {
+                            id: ValueId(3),
+                            expr: reference(0)
+                        },
+                    ],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn a_local_initializer_can_supply_a_lambda_parameter_requirement() {
+        let module = parse_from_str(
+            "type Width: {}
+             draw: [Width] Width
+             render = [x] (result) { result = draw(x) }",
+        )
+        .unwrap();
+        let width = Type::Named {
+            target: TypeTarget::Declaration(TypeId(0)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![width.clone()],
+                result: Box::new(width)
+            }
+        );
+    }
+
+    #[test]
+    fn a_local_binding_cycle_reports_the_reference_that_closes_it() {
+        let text = "value = (a) { a = b b = a }";
+        let module = parse_from_str(text).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferCycle {
+                name: "a".into(),
+                cursor: Some(Cursor::default().advanced(text[..text.rfind('a').unwrap()].chars())),
+            })
+        );
+    }
+
+    #[test]
+    fn a_body_result_does_not_supply_the_type_of_a_local_initializer() {
+        let text = "type Width: {}\nvalue = (items) { items = *() }: *Width";
+        let module = parse_from_str(text).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferArrayElement {
+                cursor: Some(
+                    Cursor::default().advanced(text[..text.rfind("items").unwrap()].chars())
+                ),
+            })
+        );
     }
 
     #[test]

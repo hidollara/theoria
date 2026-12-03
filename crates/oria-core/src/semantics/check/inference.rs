@@ -32,10 +32,10 @@ impl ParameterRequirements {
     }
 }
 
-impl Checker<'_, '_> {
+impl<'a> Checker<'a, '_> {
     pub(super) fn check_lambda_body(
         &mut self,
-        lambda: &syntax::Lambda,
+        lambda: &'a syntax::Lambda,
         parameters: &[ValueId],
         parameter_types: &mut [Option<Type>],
         expected_result: Option<&Type>,
@@ -122,7 +122,12 @@ impl Checker<'_, '_> {
             return false;
         }
         match &expr.kind {
-            ExprKind::Reference(id) => self.lambda_requirements.contains_key(id),
+            ExprKind::Reference(id) => {
+                self.lambda_requirements.contains_key(id)
+                    || self.local_bindings.get(id).is_some_and(|binding| {
+                        matches!(&binding.state, super::State::Checked(expr) if self.depends_on_parameter_requirements(expr))
+                    })
+            }
             ExprKind::Member { base, .. } => self.depends_on_parameter_requirements(base),
             ExprKind::Ascribed(inner) | ExprKind::Lambda { body: inner, .. } => {
                 self.depends_on_parameter_requirements(inner)
@@ -130,6 +135,10 @@ impl Checker<'_, '_> {
             ExprKind::Array(items) => items
                 .iter()
                 .any(|item| self.depends_on_parameter_requirements(item)),
+            ExprKind::Body { result, bindings } => {
+                self.depends_on_parameter_requirements(result)
+                    || bindings.iter().any(|binding| self.depends_on_parameter_requirements(&binding.expr))
+            }
             ExprKind::Call {
                 callee, arguments, ..
             } => {
