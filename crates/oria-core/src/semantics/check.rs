@@ -3,11 +3,11 @@ mod inference;
 mod members;
 
 use self::inference::ParameterRequirements;
-use self::members::{DeclaredMembers, collect_members};
-pub use self::members::{MemberDeclaration, MemberId};
+pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
+use self::members::{DeclaredMembers, MemberState, TypeBody, collect_members};
 use super::{
     ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId, resolve_type,
-    values::resolve_definition,
+    values::{resolve_definition, resolve_type_body},
 };
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt, ptr};
@@ -34,6 +34,10 @@ impl CheckedBindings {
             .as_ref()?
             .members
             .get(id.index)
+    }
+
+    pub fn type_definition(&self, id: TypeId) -> Option<&CheckedTypeDefinition> {
+        self.members.get(id.0)?.as_ref()?.definition.as_ref()
     }
 }
 
@@ -124,11 +128,11 @@ pub enum CheckError {
     CannotInferArrayElement {
         cursor: Option<Cursor>,
     },
-    CannotInferLambdaParameter {
+    CannotInferParameter {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
-    ConflictingLambdaRequirements {
+    ConflictingParameterRequirements {
         name: Box<str>,
         requirements: Vec<String>,
         cursor: Option<Cursor>,
@@ -154,7 +158,7 @@ impl CheckError {
         matches!(
             self,
             Self::CannotInferArrayElement { .. }
-                | Self::CannotInferLambdaParameter { .. }
+                | Self::CannotInferParameter { .. }
                 | Self::CannotInferTypeArgument { .. }
         )
     }
@@ -184,15 +188,15 @@ impl fmt::Display for CheckError {
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")
             }
-            Self::CannotInferLambdaParameter { name, .. } => {
-                write!(f, "cannot infer the type of lambda parameter {name:?}")
+            Self::CannotInferParameter { name, .. } => {
+                write!(f, "cannot infer the type of parameter {name:?}")
             }
-            Self::ConflictingLambdaRequirements {
+            Self::ConflictingParameterRequirements {
                 name, requirements, ..
             } => {
                 write!(
                     f,
-                    "lambda parameter {name:?} must satisfy {}",
+                    "parameter {name:?} must satisfy {}",
                     requirements.join(" and ")
                 )
             }
@@ -239,6 +243,20 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
     collect_bindings(module, &scope, &declarations, &mut bindings, &mut members)
         .map_err(CheckError::Resolve)?;
     let mut value_ids = HashMap::new();
+    for member in members.iter().flatten() {
+        if let MemberState::Pending(body) = member {
+            resolve_type_body(
+                body.constructor,
+                body.bindings,
+                body.scope,
+                &mut next_id,
+                |name, target| {
+                    value_ids.insert(ptr::from_ref(name), target);
+                },
+            )
+            .map_err(CheckError::Resolve)?;
+        }
+    }
     for binding in &bindings {
         if let State::Pending(expr) = binding.state {
             resolve_definition(expr, binding.scope, &mut next_id, |name, target| {
@@ -249,14 +267,20 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
     }
     let mut checker = Checker {
         declarations: &declarations,
-        members: &members,
+        members,
         scope: &scope,
+        type_parameters: &[],
         bindings,
         local_bindings: HashMap::new(),
         value_ids,
         local_types: HashMap::new(),
-        lambda_requirements: HashMap::new(),
+        parameter_requirements: HashMap::new(),
     };
+    for index in 0..checker.members.len() {
+        if let Some(MemberState::Pending(body)) = &checker.members[index] {
+            checker.check_type_definition(TypeId(index), body.name.cursor)?;
+        }
+    }
     for index in 0..checker.bindings.len() {
         let binding = &checker.bindings[index];
         if matches!(binding.state, State::Pending(_)) {
@@ -275,6 +299,14 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
             },
         })
         .collect();
+    let members = checker
+        .members
+        .into_iter()
+        .map(|member| match member {
+            Some(MemberState::Checked(members)) => Some(members),
+            _ => unreachable!("each type has been checked"),
+        })
+        .collect();
     Ok(CheckedBindings {
         declarations,
         members,
@@ -288,7 +320,7 @@ fn collect_bindings<'a, 's>(
 
     declarations: &[TypeDeclaration],
     bindings: &mut Vec<Binding<'a, 's>>,
-    members: &mut [Option<DeclaredMembers>],
+    members: &mut [Option<MemberState<'a, 's>>],
 ) -> Result<(), ResolveError> {
     for item in &module.items {
         match &item.item {
@@ -299,14 +331,30 @@ fn collect_bindings<'a, 's>(
                 ..
             } => {
                 let id = scope.types[name.as_str()];
-                members[id.0] = Some(DeclaredMembers {
+                members[id.0] = Some(MemberState::Checked(DeclaredMembers {
                     members: collect_members(
                         parameters.as_deref().unwrap_or_default(),
                         declared,
                         scope,
                         declarations,
                     )?,
-                });
+                    definition: None,
+                }));
+            }
+            syntax::ModuleItem::TypeDefinition {
+                name,
+                parameters,
+                constructor,
+                bindings,
+            } => {
+                let id = scope.types[name.as_str()];
+                members[id.0] = Some(MemberState::Pending(TypeBody {
+                    name,
+                    type_parameters: parameters.as_deref().unwrap_or_default(),
+                    constructor,
+                    bindings,
+                    scope,
+                }));
             }
             syntax::ModuleItem::Binding {
                 name,
@@ -325,6 +373,7 @@ fn collect_bindings<'a, 's>(
                 bindings.push(Binding {
                     name,
                     parameters,
+                    enclosing_type_parameters: &[],
                     scope,
 
                     state,
@@ -339,6 +388,7 @@ fn collect_bindings<'a, 's>(
 struct Binding<'a, 's> {
     name: &'a syntax::Identifier,
     parameters: &'a [syntax::TypeParameter],
+    enclosing_type_parameters: &'a [syntax::TypeParameter],
     scope: &'s ModuleScope<'a>,
     state: State<'a>,
 }
@@ -352,14 +402,15 @@ enum State<'a> {
 
 struct Checker<'a, 's> {
     declarations: &'s [TypeDeclaration],
-    members: &'s [Option<DeclaredMembers>],
+    members: Vec<Option<MemberState<'a, 's>>>,
     scope: &'s ModuleScope<'a>,
 
+    type_parameters: &'a [syntax::TypeParameter],
     bindings: Vec<Binding<'a, 's>>,
     local_bindings: HashMap<ValueId, Binding<'a, 's>>,
     value_ids: HashMap<*const syntax::Identifier, ValueId>,
     local_types: HashMap<ValueId, Type>,
-    lambda_requirements: HashMap<ValueId, ParameterRequirements>,
+    parameter_requirements: HashMap<ValueId, ParameterRequirements>,
 }
 
 impl<'a, 's> Checker<'a, 's> {
@@ -395,13 +446,18 @@ impl<'a, 's> Checker<'a, 's> {
                 let expr = *expr;
                 let scope = binding.scope;
 
+                let type_parameters = binding.enclosing_type_parameters;
                 let definition_cursor = binding.name.cursor;
                 binding.state = State::Inferring;
                 let previous_scope = std::mem::replace(&mut self.scope, scope);
 
+                let previous_parameters =
+                    std::mem::replace(&mut self.type_parameters, type_parameters);
+
                 let result = self.infer_expr(expr, None, definition_cursor);
                 self.scope = previous_scope;
 
+                self.type_parameters = previous_parameters;
                 match result {
                     Ok(checked) => {
                         let ty = checked.ty.clone();
@@ -446,7 +502,7 @@ impl<'a, 's> Checker<'a, 's> {
                 let ty = match self.local_types.get(&id) {
                     Some(ty) => ty.clone(),
                     None => {
-                        if let Some(requirements) = self.lambda_requirements.get_mut(&id) {
+                        if let Some(requirements) = self.parameter_requirements.get_mut(&id) {
                             requirements.use_type(expected, &name.name, cursor)?
                         } else {
                             self.infer_binding(id, cursor)?
@@ -462,8 +518,7 @@ impl<'a, 's> Checker<'a, 's> {
                 return self.infer_body(body, expected, cursor);
             }
             syntax::Expr::Ascribed { expr, ty } => {
-                let ty = resolve_type(ty, &[], self.scope, self.declarations)
-                    .map_err(CheckError::Resolve)?;
+                let ty = self.resolve_annotation(ty)?;
                 let expr = self.infer_expr(expr, Some(&ty), cursor)?;
                 TypedExpr {
                     ty,
@@ -542,6 +597,11 @@ impl<'a, 's> Checker<'a, 's> {
         Ok(())
     }
 
+    fn resolve_annotation(&self, ty: &syntax::Type) -> Result<Type, CheckError> {
+        resolve_type(ty, self.type_parameters, self.scope, self.declarations)
+            .map_err(CheckError::Resolve)
+    }
+
     fn check_each<T, U>(
         &mut self,
         items: impl IntoIterator<Item = T>,
@@ -553,7 +613,7 @@ impl<'a, 's> Checker<'a, 's> {
             match check(self, item) {
                 Ok(expr) => checked.push(expr),
                 Err(error)
-                    if !self.lambda_requirements.is_empty() && error.needs_expected_type() =>
+                    if !self.parameter_requirements.is_empty() && error.needs_expected_type() =>
                 {
                     pending.get_or_insert(error);
                 }
@@ -579,6 +639,23 @@ impl<'a, 's> Checker<'a, 's> {
         else {
             return self.infer_expr(&body.result, expected, cursor);
         };
+        let (result, bindings) = self.with_local_bindings(bindings, |checker| {
+            checker.infer_expr(&body.result, expected, cursor)
+        })?;
+        Ok(TypedExpr {
+            ty: result.ty.clone(),
+            kind: ExprKind::Body {
+                result: Box::new(result),
+                bindings,
+            },
+        })
+    }
+
+    fn with_local_bindings<T>(
+        &mut self,
+        bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
+        check: impl FnOnce(&mut Self) -> Result<T, CheckError>,
+    ) -> Result<(T, Vec<LocalBinding>), CheckError> {
         let mut ids = Vec::with_capacity(bindings.len());
         for binding in bindings {
             let binding = &binding.item;
@@ -588,6 +665,7 @@ impl<'a, 's> Checker<'a, 's> {
                 Binding {
                     name: &binding.name,
                     parameters: binding.parameters.as_deref().unwrap_or_default(),
+                    enclosing_type_parameters: self.type_parameters,
                     scope: self.scope,
 
                     state: State::Pending(&binding.expr),
@@ -596,9 +674,11 @@ impl<'a, 's> Checker<'a, 's> {
             ids.push(id);
         }
 
-        let result = self.infer_expr(&body.result, expected, cursor);
+        let result = check(self);
         let result = match result {
-            Err(error) if self.lambda_requirements.is_empty() || !error.needs_expected_type() => {
+            Err(error)
+                if self.parameter_requirements.is_empty() || !error.needs_expected_type() =>
+            {
                 Err(error)
             }
             result => self
@@ -623,14 +703,7 @@ impl<'a, 's> Checker<'a, 's> {
                 bindings.push(LocalBinding { id, expr });
             }
         }
-        let result = result?;
-        Ok(TypedExpr {
-            ty: result.ty.clone(),
-            kind: ExprKind::Body {
-                result: Box::new(result),
-                bindings,
-            },
-        })
+        Ok((result?, bindings))
     }
 
     fn infer_lambda(
@@ -660,8 +733,7 @@ impl<'a, 's> Checker<'a, 's> {
             let expected = expected_parameters.get(index);
             let cursor = parameter.name.cursor.or(cursor);
             let ty = if let Some(annotation) = &parameter.ty {
-                let ty = resolve_type(annotation, &[], self.scope, self.declarations)
-                    .map_err(CheckError::Resolve)?;
+                let ty = self.resolve_annotation(annotation)?;
                 if let Some(expected) = expected
                     && !same_type(&ty, expected)
                 {
@@ -679,23 +751,12 @@ impl<'a, 's> Checker<'a, 's> {
             parameter_types.push(ty);
         }
 
-        for (&id, ty) in parameters.iter().zip(&parameter_types) {
-            if let Some(ty) = ty {
-                self.local_types.insert(id, ty.clone());
-            }
-        }
-        let body = self.check_lambda_body(
-            lambda,
+        let body = self.check_parameter_scope(
+            &lambda.parameters,
             &parameters,
             &mut parameter_types,
-            expected_result,
-            cursor,
-        );
-        for id in &parameters {
-            self.local_types.remove(id);
-            self.lambda_requirements.remove(id);
-        }
-        let body = body?;
+            |checker| checker.infer_expr(&lambda.body, expected_result, cursor),
+        )?;
         let result = expected_result.unwrap_or(&body.ty).clone();
         Ok(TypedExpr {
             ty: Type::Function {
@@ -1013,7 +1074,7 @@ mod tests {
         let module = parse_from_str("id = [x] x").unwrap();
         assert_eq!(
             check_bindings(&module),
-            Err(CheckError::CannotInferLambdaParameter {
+            Err(CheckError::CannotInferParameter {
                 name: "x".into(),
                 cursor: Some(Cursor::default().advanced("id = [".chars())),
             })
@@ -1124,7 +1185,7 @@ mod tests {
         let module = parse_from_str(text).unwrap();
         assert_eq!(
             check_bindings(&module),
-            Err(CheckError::ConflictingLambdaRequirements {
+            Err(CheckError::ConflictingParameterRequirements {
                 name: "x".into(),
                 requirements: vec!["Width".into(), "Height".into()],
                 cursor: Some(

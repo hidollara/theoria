@@ -93,6 +93,28 @@ pub(super) fn resolve_definition<'a>(
     Ok(())
 }
 
+pub(super) fn resolve_type_body<'a>(
+    parameters: &'a [syntax::Attributed<syntax::Parameter>],
+    bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
+    scope: &ModuleScope<'a>,
+    next_id: &mut usize,
+    mut on_name: impl FnMut(&syntax::Identifier, ValueId),
+) -> Result<(), ResolveError> {
+    let mut resolver = Resolver {
+        declarations: Vec::new(),
+        scopes: vec![HashMap::new()],
+        on_name: &mut on_name,
+        module: Some(scope),
+        first_id: *next_id,
+    };
+    for parameter in parameters {
+        resolver.declare(&parameter.item.name)?;
+    }
+    resolver.resolve_local_bindings(bindings, &mut Vec::new())?;
+    *next_id += resolver.declarations.len();
+    Ok(())
+}
+
 struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
     scopes: Vec<HashMap<&'a str, ValueId>>,
@@ -178,12 +200,7 @@ impl<'a> Resolver<'a, '_> {
             syntax::Expr::Body(body) => {
                 if let Some(bindings) = &body.bindings {
                     self.scopes.push(HashMap::new());
-                    for binding in bindings {
-                        self.declare(&binding.item.name)?;
-                    }
-                    for binding in bindings {
-                        self.resolve(&binding.item.expr, references)?;
-                    }
+                    self.resolve_local_bindings(bindings, references)?;
                     self.resolve(&body.result, references)?;
                     self.scopes.pop();
                 } else {
@@ -203,6 +220,20 @@ impl<'a> Resolver<'a, '_> {
                 }
             }
             syntax::Expr::Literal(_) => {}
+        }
+        Ok(())
+    }
+
+    fn resolve_local_bindings(
+        &mut self,
+        bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
+        references: &mut Vec<ValueReference>,
+    ) -> Result<(), ResolveError> {
+        for binding in bindings {
+            self.declare(&binding.item.name)?;
+        }
+        for binding in bindings {
+            self.resolve(&binding.item.expr, references)?;
         }
         Ok(())
     }

@@ -7,8 +7,8 @@ use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt};
 
 pub use self::check::{
-    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, ExprKind, LocalBinding,
-    MemberDeclaration, MemberId, TypedExpr, check_bindings,
+    CheckError, CheckedBinding, CheckedBindingBody, CheckedBindings, CheckedTypeDefinition,
+    ExprKind, LocalBinding, MemberDeclaration, MemberId, TypedExpr, check_bindings,
 };
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
