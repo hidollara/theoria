@@ -185,19 +185,7 @@ impl<'a> Resolver<'a, '_> {
                     .ok_or_else(|| unknown_value(name))?;
                 self.reference(name, target, references);
             }
-            syntax::Expr::Member { base, .. } => {
-                if let syntax::Expr::Name(reference) = base.as_ref()
-                    && let Some(scope) = self.module
-                    && self.local_value(reference.name.as_str()).is_none()
-                    && !scope.values.contains_key(reference.name.as_str())
-                    && scope.modules.contains_key(reference.name.as_str())
-                {
-                    return Err(ResolveError::ModuleReference {
-                        cursor: reference.name.cursor,
-                    });
-                }
-                self.resolve(base, references)?;
-            }
+            syntax::Expr::Member { base, .. } => self.resolve(base, references)?,
             syntax::Expr::Ascribed { expr, .. } => self.resolve(expr, references)?,
             syntax::Expr::Call { callee, arguments } => {
                 self.resolve(callee, references)?;
@@ -210,14 +198,7 @@ impl<'a> Resolver<'a, '_> {
                     self.resolve(item, references)?;
                 }
             }
-            syntax::Expr::Tag(tag) => {
-                for argument in &tag.arguments {
-                    self.resolve(&argument.value, references)?;
-                }
-                for child in tag.children.iter().flatten() {
-                    self.resolve(child, references)?;
-                }
-            }
+            syntax::Expr::Tag(_) => {}
             syntax::Expr::Body(body) => {
                 if let Some(bindings) = &body.bindings {
                     self.scopes.push(HashMap::new());

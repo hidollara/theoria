@@ -56,14 +56,6 @@ pub struct TypeDeclaration {
 pub struct BindingTypes {
     declarations: Vec<TypeDeclaration>,
     pub bindings: Vec<BindingType>,
-    pub modules: Vec<ModuleBindings>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct ModuleBindings {
-    pub name: Box<str>,
-    pub bindings: Vec<BindingType>,
-    pub modules: Vec<ModuleBindings>,
 }
 
 impl BindingTypes {
@@ -91,10 +83,6 @@ pub enum ResolveError {
         name: Box<str>,
         cursor: Option<Cursor>,
     },
-    DuplicateModule {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
     DuplicateMember {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -112,6 +100,10 @@ pub enum ResolveError {
     ModuleReference {
         cursor: Option<Cursor>,
     },
+    Unsupported {
+        construct: &'static str,
+        cursor: Option<Cursor>,
+    },
 }
 
 impl fmt::Display for ResolveError {
@@ -120,10 +112,12 @@ impl fmt::Display for ResolveError {
             Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),
             Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
-            Self::DuplicateModule { name, .. } => write!(f, "module {name:?} is already declared"),
             Self::DuplicateMember { name, .. } => write!(f, "member {name:?} is already declared"),
             Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
             Self::ModuleReference { .. } => f.write_str("module references are not supported yet"),
+            Self::Unsupported { construct, .. } => {
+                write!(f, "{construct} are not supported yet")
+            }
             Self::TypeArgumentCount {
                 name,
                 expected,
@@ -141,16 +135,32 @@ impl fmt::Display for ResolveError {
 
 impl Error for ResolveError {}
 
-/// Resolve type names in binding declarations in a file and its inline modules.
-/// Each path starts in the module containing the binding.
+/// Resolve type names in the bindings of a single module.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
     let mut declarations = Vec::new();
     let scope = ModuleScope::collect(module, &mut declarations)?;
-    let (bindings, modules) = resolve_module(module, &scope, &declarations)?;
+    let mut bindings = Vec::new();
+    for item in &module.items {
+        if let syntax::ModuleItem::Binding {
+            name,
+            parameters,
+            body: syntax::BindingBody::Declaration(ty),
+        } = &item.item
+        {
+            bindings.push(BindingType {
+                name: name.as_str().into(),
+                ty: resolve_type(
+                    ty,
+                    parameters.as_deref().unwrap_or_default(),
+                    &scope,
+                    &declarations,
+                )?,
+            });
+        }
+    }
     Ok(BindingTypes {
         declarations,
         bindings,
-        modules,
     })
 }
 
@@ -158,7 +168,6 @@ pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, Re
 struct ModuleScope<'a> {
     types: HashMap<&'a str, TypeId>,
     values: HashMap<&'a str, ValueTarget<'a>>,
-    modules: HashMap<&'a str, ModuleScope<'a>>,
 }
 
 impl<'a> ModuleScope<'a> {
@@ -189,14 +198,6 @@ impl<'a> ModuleScope<'a> {
                         parameters.as_deref().unwrap_or_default(),
                     ),
                 ),
-                syntax::ModuleItem::Module { name, body } => {
-                    let child = self
-                        .modules
-                        .get_mut(name.as_str())
-                        .expect("the inline module was collected");
-                    child.register_values(body, next_id)?;
-                    continue;
-                }
                 _ => continue,
             };
             let std::collections::hash_map::Entry::Vacant(entry) = self.values.entry(name.as_str())
@@ -213,12 +214,11 @@ impl<'a> ModuleScope<'a> {
 
     fn collect(
         module: &'a syntax::Module,
-
         declarations: &mut Vec<TypeDeclaration>,
     ) -> Result<Self, ResolveError> {
         let mut scope = Self::default();
         for item in &module.items {
-            match &item.item {
+            let (construct, cursor) = match &item.item {
                 syntax::ModuleItem::TypeDeclaration {
                     name, parameters, ..
                 }
@@ -239,65 +239,28 @@ impl<'a> ModuleScope<'a> {
                         name: name.as_str().into(),
                         parameter_count: parameters.as_deref().unwrap_or_default().len(),
                     });
+                    continue;
                 }
-                syntax::ModuleItem::Module { name, body } => {
-                    let previous = scope
-                        .modules
-                        .insert(name.as_str(), Self::collect(body, declarations)?);
-                    if previous.is_some() {
-                        return Err(ResolveError::DuplicateModule {
-                            name: name.as_str().into(),
-                            cursor: name.cursor,
-                        });
-                    }
+                syntax::ModuleItem::Module { name, .. }
+                | syntax::ModuleItem::ExternalModule { name } => {
+                    ("module declarations", name.cursor)
                 }
-                syntax::ModuleItem::ExternalModule { name } => {
-                    return Err(ResolveError::ModuleReference {
-                        cursor: name.cursor,
-                    });
-                }
-                _ => {}
-            }
+                syntax::ModuleItem::Contract { name, .. } => ("contracts", name.cursor),
+                syntax::ModuleItem::Impl { contract, .. } => (
+                    "contract implementations",
+                    contract
+                        .name
+                        .as_slice()
+                        .first()
+                        .and_then(|name| name.cursor),
+                ),
+                syntax::ModuleItem::Alias { name, .. } => ("aliases", name.cursor),
+                syntax::ModuleItem::Binding { .. } => continue,
+            };
+            return Err(ResolveError::Unsupported { construct, cursor });
         }
         Ok(scope)
     }
-}
-
-fn resolve_module(
-    module: &syntax::Module,
-    scope: &ModuleScope<'_>,
-    declarations: &[TypeDeclaration],
-) -> Result<(Vec<BindingType>, Vec<ModuleBindings>), ResolveError> {
-    let mut bindings = Vec::new();
-    let mut modules = Vec::new();
-    for item in &module.items {
-        match &item.item {
-            syntax::ModuleItem::Binding {
-                name,
-                parameters,
-                body: syntax::BindingBody::Declaration(ty),
-            } => bindings.push(BindingType {
-                name: name.as_str().into(),
-                ty: resolve_type(
-                    ty,
-                    parameters.as_deref().unwrap_or_default(),
-                    scope,
-                    declarations,
-                )?,
-            }),
-            syntax::ModuleItem::Module { name, body } => {
-                let child = &scope.modules[name.as_str()];
-                let (bindings, children) = resolve_module(body, child, declarations)?;
-                modules.push(ModuleBindings {
-                    name: name.as_str().into(),
-                    bindings,
-                    modules: children,
-                });
-            }
-            _ => {}
-        }
-    }
-    Ok((bindings, modules))
 }
 
 fn resolve_type(
@@ -399,7 +362,7 @@ mod tests {
 
     #[test]
     fn a_qualified_type_reports_an_unsupported_module_reference() {
-        let syntax = parse_from_str("module ui { type Width: {} } value: ui.Width").unwrap();
+        let syntax = parse_from_str("value: ui.Width").unwrap();
         assert!(matches!(
             resolve_binding_types(&syntax),
             Err(ResolveError::ModuleReference { .. })

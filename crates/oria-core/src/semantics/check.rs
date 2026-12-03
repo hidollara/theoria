@@ -479,15 +479,6 @@ fn collect_bindings<'a, 's>(
                     state,
                 });
             }
-            syntax::ModuleItem::Module { name, body } => {
-                collect_bindings(
-                    body,
-                    &scope.modules[name.as_str()],
-                    declarations,
-                    bindings,
-                    members,
-                )?;
-            }
             _ => {}
         }
     }
@@ -717,9 +708,15 @@ impl<'a, 's> Checker<'a, 's> {
                     },
                 }
             }
-            _ => {
+            syntax::Expr::Tag(_) => {
                 return Err(CheckError::Unsupported {
-                    construct: "this expression",
+                    construct: "tag expressions",
+                    cursor,
+                });
+            }
+            syntax::Expr::Literal(_) => {
+                return Err(CheckError::Unsupported {
+                    construct: "string literals",
                     cursor,
                 });
             }
@@ -994,6 +991,7 @@ fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
         syntax::Expr::Call { callee, .. } => expression_cursor(callee),
         syntax::Expr::Body(body) => expression_cursor(&body.result),
         syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
+        syntax::Expr::Tag(tag) => tag.name.as_slice().first().and_then(|name| name.cursor),
         syntax::Expr::Match { arguments, .. } => arguments.first().and_then(expression_cursor),
         syntax::Expr::Lambda(lambda) => lambda
             .parameters
@@ -1078,6 +1076,37 @@ mod tests {
                 name: binding.name,
             })
             .collect()
+    }
+
+    #[test]
+    fn deferred_declarations_are_reported_without_checking_their_contents() {
+        for (source, expected) in [
+            ("module ui { bad = missing }", "module declarations"),
+            ("module ui", "module declarations"),
+            ("contract drawing: Canvas", "contracts"),
+            ("impl Panel: drawing = missing", "contract implementations"),
+            ("alias Card = Panel", "aliases"),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::Resolve(ResolveError::Unsupported { construct, cursor: Some(_) }))
+                    if construct == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn tags_are_reported_before_resolving_their_arguments() {
+        let source = "panel = <Panel width=(missing)/>";
+        let module = parse_from_str(source).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::Unsupported {
+                construct: "tag expressions",
+                cursor: Some(Cursor::default().advanced("panel = <".chars())),
+            }),
+        );
     }
 
     #[test]
