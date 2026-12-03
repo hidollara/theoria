@@ -16,6 +16,12 @@ struct Candidates {
     result: Vec<Type>,
 }
 
+#[derive(Clone, Copy)]
+enum Coverage {
+    Required,
+    UpperBound,
+}
+
 struct PartialSubstitutions<'a> {
     fixed: usize,
     inferred: &'a [Option<Type>],
@@ -197,7 +203,7 @@ impl<'a> Checker<'a, '_> {
             return Ok(arguments.to_vec());
         }
         let count = parameters.inferred.len();
-        let explicit = match self.explicit_type_arguments(reference, count, cursor)? {
+        let mut resolved = match self.explicit_type_arguments(reference, count, cursor)? {
             Some(explicit) => explicit,
             None if count == 0 => return Ok(vec![]),
             None => {
@@ -209,31 +215,34 @@ impl<'a> Checker<'a, '_> {
                 }));
             }
         };
-        let mut matches = Vec::new();
-        if explicit.iter().any(Option::is_none)
-            && let Some(expected) = expected
-        {
+        let mut candidates: Vec<_> = (0..count).map(|_| Candidates::default()).collect();
+        if let Some(expected) = expected {
+            let mut matches = Vec::new();
             collect_candidates(actual, expected, parameters.fixed.len(), &mut matches);
+            for (index, ty) in matches {
+                candidates[index].result.push(ty.clone());
+            }
         }
-        explicit
-            .into_iter()
-            .zip(parameters.inferred)
-            .enumerate()
-            .map(|(index, (argument, parameter))| {
-                if let Some(ty) = argument {
-                    return Ok(ty);
-                }
-                let candidates = Candidates {
-                    result: matches
-                        .iter()
-                        .filter(|(matched, _)| *matched == index)
-                        .map(|(_, ty)| (*ty).clone())
-                        .collect(),
-                    ..Candidates::default()
-                };
-                self.select_type_argument(&candidates, parameter, false, cursor)
-            })
-            .collect()
+        loop {
+            let (_, unresolved) = self.select_type_arguments(
+                &mut resolved,
+                &candidates,
+                parameters.inferred,
+                false,
+                cursor,
+            );
+            let Some(error) = unresolved else {
+                return Ok(resolved.into_iter().flatten().collect());
+            };
+            if !add_residual_candidates(
+                expected.map(|expected| (actual, expected, Coverage::UpperBound)),
+                &PartialSubstitutions::new(parameters.fixed, &resolved),
+                &mut candidates,
+                cursor,
+            ) {
+                return Err(error);
+            }
+        }
     }
 
     fn solved_type_arguments(&self, reference: &syntax::NameReference) -> Option<&[Type]> {
@@ -349,31 +358,13 @@ impl<'a> Checker<'a, '_> {
                         false
                     });
                 }
-                let mut unresolved = None;
-                let mut changed = false;
-                for ((argument, candidates), parameter) in resolved
-                    .iter_mut()
-                    .zip(&candidates)
-                    .zip(type_parameters.inferred)
-                {
-                    if argument.is_some() {
-                        continue;
-                    }
-                    match self.select_type_argument(
-                        candidates,
-                        parameter,
-                        result_is_parameter,
-                        cursor,
-                    ) {
-                        Ok(ty) => {
-                            *argument = Some(ty);
-                            changed = true;
-                        }
-                        Err(error) => {
-                            unresolved.get_or_insert(error);
-                        }
-                    }
-                }
+                let (changed, unresolved) = self.select_type_arguments(
+                    &mut resolved,
+                    &candidates,
+                    type_parameters.inferred,
+                    result_is_parameter,
+                    cursor,
+                );
                 let Some(error) = unresolved else { break };
                 if changed && !constraints.is_empty() {
                     continue;
@@ -389,8 +380,16 @@ impl<'a> Checker<'a, '_> {
                     continue;
                 }
                 if !add_residual_candidates(
-                    parameters,
-                    &actual_arguments,
+                    parameters
+                        .iter()
+                        .zip(&actual_arguments)
+                        .filter_map(|(pattern, actual)| {
+                            Some((pattern, &actual.as_ref()?.ty, Coverage::Required))
+                        })
+                        .chain(
+                            expected
+                                .map(|expected| (result.as_ref(), expected, Coverage::UpperBound)),
+                        ),
                     &PartialSubstitutions::new(type_parameters.fixed, &resolved),
                     &mut candidates,
                     cursor,
@@ -439,6 +438,35 @@ impl<'a> Checker<'a, '_> {
                 arguments: checked_arguments,
             },
         })
+    }
+
+    fn select_type_arguments(
+        &self,
+        resolved: &mut [Option<Type>],
+        candidates: &[Candidates],
+        parameters: &[syntax::TypeParameter],
+        result_is_parameter: bool,
+        cursor: Option<Cursor>,
+    ) -> (bool, Option<CheckError>) {
+        let mut unresolved = None;
+        let mut changed = false;
+        for ((argument, candidates), parameter) in
+            resolved.iter_mut().zip(candidates).zip(parameters)
+        {
+            if argument.is_some() {
+                continue;
+            }
+            match self.select_type_argument(candidates, parameter, result_is_parameter, cursor) {
+                Ok(ty) => {
+                    *argument = Some(ty);
+                    changed = true;
+                }
+                Err(error) => {
+                    unresolved.get_or_insert(error);
+                }
+            }
+        }
+        (changed, unresolved)
     }
 
     fn recheck_generic_arguments(
@@ -581,60 +609,67 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
-fn add_residual_candidates(
-    parameters: &[Type],
-    actual_arguments: &[Option<TypedExpr>],
+fn add_residual_candidates<'a>(
+    matches: impl IntoIterator<Item = (&'a Type, &'a Type, Coverage)>,
     substitutions: &PartialSubstitutions<'_>,
     candidates: &mut [Candidates],
     cursor: Option<Cursor>,
 ) -> bool {
     let mut residuals = vec![None::<Vec<Type>>; candidates.len()];
-    for (pattern, actual) in parameters.iter().zip(actual_arguments) {
-        let Some(actual) = actual else { continue };
-        match_type_parts(pattern, &actual.ty, &mut |pattern, actual| {
-            let Type::Union(arms) = pattern else { return };
-            let mut fixed = Vec::new();
-            let mut open = Vec::new();
-            let mut alternatives = Vec::new();
-            for arm in arms {
-                collect_alternatives(&mut alternatives, arm.clone());
-            }
-            for arm in &alternatives {
-                if let Some(ty) = substitutions.resolve(arm) {
-                    collect_alternatives(&mut fixed, ty);
-                } else if let Type::Named {
-                    target: TypeTarget::Parameter(index),
-                    ..
-                } = arm
-                {
-                    open.push(index - substitutions.fixed);
-                } else {
+    for (pattern, known, coverage) in matches {
+        // An expected result is an upper bound, except inside invariant type arguments.
+        match_type_parts(
+            pattern,
+            known,
+            coverage,
+            &mut |pattern, actual, coverage| {
+                if matches!(coverage, Coverage::UpperBound) {
                     return;
                 }
-            }
-            if open.is_empty() {
-                return;
-            }
-            let mut alternatives = Vec::new();
-            collect_alternatives(&mut alternatives, actual.clone());
-            let has_fixed = !fixed.is_empty();
-            let covered = Type::Union(fixed);
-            alternatives.retain(|ty| !is_assignable(ty, &covered));
-            if has_fixed
-                && !alternatives.is_empty()
-                && (has_parameter(&covered, 0)
-                    || alternatives.iter().any(|ty| has_parameter(ty, 0)))
-            {
-                // A caller's type parameter can overlap the fixed arms after specialization.
-                return;
-            }
-            for index in open {
-                let residual = residuals[index].get_or_insert_with(Vec::new);
-                for ty in &alternatives {
-                    collect_alternatives(residual, ty.clone());
+                let Type::Union(arms) = pattern else { return };
+                let mut fixed = Vec::new();
+                let mut open = Vec::new();
+                let mut alternatives = Vec::new();
+                for arm in arms {
+                    collect_alternatives(&mut alternatives, arm.clone());
                 }
-            }
-        });
+                for arm in &alternatives {
+                    if let Some(ty) = substitutions.resolve(arm) {
+                        collect_alternatives(&mut fixed, ty);
+                    } else if let Type::Named {
+                        target: TypeTarget::Parameter(index),
+                        ..
+                    } = arm
+                    {
+                        open.push(index - substitutions.fixed);
+                    } else {
+                        return;
+                    }
+                }
+                if open.is_empty() {
+                    return;
+                }
+                let mut alternatives = Vec::new();
+                collect_alternatives(&mut alternatives, actual.clone());
+                let has_fixed = !fixed.is_empty();
+                let covered = Type::Union(fixed);
+                alternatives.retain(|ty| !is_assignable(ty, &covered));
+                if has_fixed
+                    && !alternatives.is_empty()
+                    && (has_parameter(&covered, 0)
+                        || alternatives.iter().any(|ty| has_parameter(ty, 0)))
+                {
+                    // A caller's type parameter can overlap the fixed arms after specialization.
+                    return;
+                }
+                for index in open {
+                    let residual = residuals[index].get_or_insert_with(Vec::new);
+                    for ty in &alternatives {
+                        collect_alternatives(residual, ty.clone());
+                    }
+                }
+            },
+        );
     }
     let mut changed = false;
     for (residual, candidates) in residuals.into_iter().zip(candidates) {
@@ -662,21 +697,33 @@ fn collect_candidates<'a>(
     first: usize,
     candidates: &mut Vec<(usize, &'a Type)>,
 ) {
-    match_type_parts(pattern, known, &mut |pattern, known| {
-        if let Type::Named {
-            target: TypeTarget::Parameter(index),
-            ..
-        } = pattern
-            && *index >= first
-        {
-            candidates.push((*index - first, known));
-        }
-    });
+    match_type_parts(
+        pattern,
+        known,
+        Coverage::UpperBound,
+        &mut |pattern, known, _| {
+            if let Type::Named {
+                target: TypeTarget::Parameter(index),
+                ..
+            } = pattern
+                && *index >= first
+            {
+                candidates.push((*index - first, known));
+            }
+        },
+    );
 }
 
-fn match_type_parts<'a>(pattern: &Type, known: &'a Type, visit: &mut impl FnMut(&Type, &'a Type)) {
+fn match_type_parts<'a>(
+    pattern: &Type,
+    known: &'a Type,
+    coverage: Coverage,
+    visit: &mut impl FnMut(&Type, &'a Type, Coverage),
+) {
     match (pattern, known) {
-        (Type::Array(left), Type::Array(right)) => match_type_parts(left, right, visit),
+        (Type::Array(left), Type::Array(right)) => {
+            match_type_parts(left, right, Coverage::Required, visit)
+        }
         (
             Type::Named {
                 target: left,
@@ -691,7 +738,7 @@ fn match_type_parts<'a>(pattern: &Type, known: &'a Type, visit: &mut impl FnMut(
             && left_arguments.len() == right_arguments.len() =>
         {
             for (pattern, known) in left_arguments.iter().zip(right_arguments) {
-                match_type_parts(pattern, known, visit);
+                match_type_parts(pattern, known, Coverage::Required, visit);
             }
         }
         (
@@ -705,11 +752,11 @@ fn match_type_parts<'a>(pattern: &Type, known: &'a Type, visit: &mut impl FnMut(
             },
         ) if left.len() == right.len() => {
             for (pattern, known) in left.iter().zip(right) {
-                match_type_parts(pattern, known, visit);
+                match_type_parts(pattern, known, Coverage::Required, visit);
             }
-            match_type_parts(left_result, right_result, visit);
+            match_type_parts(left_result, right_result, Coverage::Required, visit);
         }
-        _ => visit(pattern, known),
+        _ => visit(pattern, known, coverage),
     }
 }
 
@@ -900,6 +947,82 @@ mod tests {
                 arguments: vec![b.clone(), b],
             }
         );
+    }
+
+    #[test]
+    fn a_function_ascription_uses_the_same_residual_as_a_call() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             a: A
+             ab: A | B
+             pick<T>: [A | T] A
+             fromCall = pick(a)
+             empty = pick<_>: [A] A
+             remainder = pick<_>: [A | B] A",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let crate::semantics::CheckedBindingBody::Definition(call) = &checked.bindings[3].body
+        else {
+            panic!("expected a call definition");
+        };
+        let ExprKind::Call {
+            type_arguments: inferred_from_call,
+            ..
+        } = &call.kind
+        else {
+            panic!("expected a call");
+        };
+        let inferred_from_ascription = |index: usize| {
+            let crate::semantics::CheckedBindingBody::Definition(expr) =
+                &checked.bindings[index].body
+            else {
+                panic!("expected a definition");
+            };
+            let ExprKind::Ascribed(expr) = &expr.kind else {
+                panic!("expected an ascription");
+            };
+            let ExprKind::Specialized { type_arguments, .. } = &expr.kind else {
+                panic!("expected a specialized reference");
+            };
+            type_arguments
+        };
+        assert_eq!(inferred_from_call, &[Type::Union(vec![])]);
+        assert_eq!(inferred_from_ascription(4), inferred_from_call);
+        assert_eq!(
+            inferred_from_ascription(5),
+            &[Type::Named {
+                target: TypeTarget::Declaration(TypeId(1)),
+                arguments: vec![],
+            }]
+        );
+    }
+
+    #[test]
+    fn an_invariant_result_type_can_supply_a_union_residual() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type Box<T>: {}
+             expected: Box<A | B>
+             make<T>: [] Box<A | T>
+             value = make(): Box<A | B>",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[2].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn an_upper_bound_does_not_require_every_alternative_in_the_result() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             make<T>: [] (A | T)
+             value = make(): A | B",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "T"
+        ));
     }
 
     #[test]
