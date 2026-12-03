@@ -1,0 +1,526 @@
+use super::{
+    CheckError, Checker, ExprKind, State, TypedExpr, expression_cursor, inference::intersect,
+    is_assignable, same_type,
+};
+use crate::{
+    Cursor,
+    semantics::{ResolveError, Type, TypeTarget, ValueId},
+    syntax,
+};
+
+#[derive(Default)]
+struct Candidates {
+    inputs: Vec<(Type, Option<Cursor>)>,
+    provisional: Vec<Type>,
+    result: Vec<Type>,
+}
+
+impl<'a> Checker<'a, '_> {
+    pub(super) fn infer_generic_call(
+        &mut self,
+        id: ValueId,
+        reference: &syntax::NameReference,
+        arguments: &'a [syntax::Expr],
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let binding = self
+            .binding(id)
+            .expect("a resolved generic binding is in scope");
+        let type_parameters = binding.parameters;
+        if type_parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
+        {
+            return Err(CheckError::Unsupported {
+                construct: "generic bindings with contract bounds",
+                cursor,
+            });
+        }
+        let State::Declared(signature) = &binding.state else {
+            return Err(CheckError::Unsupported {
+                construct: "generic value definitions",
+                cursor,
+            });
+        };
+        self.infer_instantiated_call(
+            TypedExpr {
+                ty: signature.clone(),
+                kind: ExprKind::Reference(id),
+            },
+            type_parameters,
+            reference,
+            arguments,
+            expected,
+            cursor,
+        )
+    }
+
+    pub(super) fn infer_instantiated_call(
+        &mut self,
+        callee: TypedExpr,
+        type_parameters: &[syntax::TypeParameter],
+        reference: &syntax::NameReference,
+        arguments: &'a [syntax::Expr],
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let Type::Function { parameters, result } = callee.ty else {
+            return Err(CheckError::NotCallable {
+                actual: self.describe(&callee.ty),
+                cursor,
+            });
+        };
+        if parameters.len() != arguments.len() {
+            return Err(CheckError::ArgumentCount {
+                expected: parameters.len(),
+                actual: arguments.len(),
+                cursor,
+            });
+        }
+
+        let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
+        let substitutions = if let Some(explicit) = &reference.type_arguments {
+            if explicit.len() != type_parameters.len() {
+                return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
+                    name: reference.name.as_str().into(),
+                    expected: type_parameters.len(),
+                    actual: explicit.len(),
+                    cursor,
+                }));
+            }
+            explicit
+                .iter()
+                .map(|ty| self.resolve_annotation(ty))
+                .collect::<Result<Vec<_>, _>>()?
+        } else {
+            let mut candidates: Vec<_> = type_parameters
+                .iter()
+                .map(|_| Candidates::default())
+                .collect();
+            for ((argument, pattern), actual) in
+                arguments.iter().zip(&parameters).zip(&mut actual_arguments)
+            {
+                if !has_parameter(pattern) {
+                    continue;
+                }
+                match self.infer_expr(argument, None, cursor) {
+                    Ok(expr) => {
+                        let mut matches = Vec::new();
+                        collect_candidates(pattern, &expr.ty, &mut matches);
+                        if self.depends_on_parameter_requirements(&expr) {
+                            for (index, ty) in matches {
+                                candidates[index].provisional.push(ty.clone());
+                            }
+                        } else {
+                            let cursor = expression_cursor(argument).or(cursor);
+                            for (index, ty) in matches {
+                                candidates[index].inputs.push((ty.clone(), cursor));
+                            }
+                            *actual = Some(expr);
+                        }
+                    }
+                    // The expression can be checked once another argument or the result fixes its type.
+                    Err(error) if error.needs_expected_type() => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            if let Some(expected) = expected {
+                let mut matches = Vec::new();
+                collect_candidates(&result, expected, &mut matches);
+                for (index, ty) in matches {
+                    candidates[index].result.push(ty.clone());
+                }
+            }
+            let result_is_parameter = matches!(
+                result.as_ref(),
+                Type::Named {
+                    target: TypeTarget::Parameter(_),
+                    ..
+                }
+            );
+            candidates
+                .into_iter()
+                .zip(type_parameters)
+                .map(|(candidates, parameter)| {
+                    self.select_type_argument(candidates, parameter, result_is_parameter, cursor)
+                })
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let parameters: Vec<_> = parameters
+            .iter()
+            .map(|ty| substitute(ty, &substitutions))
+            .collect();
+        let checked_arguments = self.check_each(
+            arguments.iter().zip(&parameters).zip(actual_arguments),
+            |checker, ((argument, parameter), actual)| {
+                if let Some(actual) = actual
+                    && is_assignable(&actual.ty, parameter)
+                {
+                    Ok(actual)
+                } else {
+                    checker.infer_expr(argument, Some(parameter), cursor)
+                }
+            },
+        )?;
+        let result = substitute(&result, &substitutions);
+        Ok(TypedExpr {
+            ty: result.clone(),
+            kind: ExprKind::Call {
+                callee: Box::new(TypedExpr {
+                    ty: Type::Function {
+                        parameters,
+                        result: Box::new(result),
+                    },
+                    kind: callee.kind,
+                }),
+                type_arguments: substitutions,
+                arguments: checked_arguments,
+            },
+        })
+    }
+
+    fn select_type_argument(
+        &self,
+        mut candidates: Candidates,
+        parameter: &syntax::TypeParameter,
+        result_is_parameter: bool,
+        cursor: Option<Cursor>,
+    ) -> Result<Type, CheckError> {
+        let conflict = |first: &Type, second: &Type, cursor| CheckError::ConflictingTypeArgument {
+            parameter: parameter.name.as_str().into(),
+            first: self.describe(first),
+            second: self.describe(second),
+            cursor,
+        };
+        let accepts_inputs = |ty| {
+            candidates
+                .inputs
+                .iter()
+                .all(|(input, _)| is_assignable(input, ty))
+        };
+
+        let result = candidates.result.first();
+        if let Some(result) = result
+            && !result_is_parameter
+        {
+            if let Some(other) = candidates
+                .result
+                .iter()
+                .find(|other| !same_type(result, other))
+            {
+                return Err(conflict(result, other, cursor));
+            }
+            // The type argument is inside an invariant result type such as Box<T>.
+            return Ok(result.clone());
+        }
+        if let Some((ty, _)) = candidates.inputs.iter().find(|(ty, _)| accepts_inputs(ty)) {
+            return Ok(ty.clone());
+        }
+        if let Some(result) = result
+            && accepts_inputs(result)
+            && (!candidates.inputs.is_empty() || !matches!(result, Type::Union(_)))
+        {
+            return Ok(result.clone());
+        }
+        for (index, (other, cursor)) in candidates.inputs.iter().enumerate() {
+            if let Some((first, _)) = candidates.inputs[..index]
+                .iter()
+                .find(|(first, _)| !is_assignable(first, other) && !is_assignable(other, first))
+            {
+                return Err(conflict(first, other, *cursor));
+            }
+        }
+
+        if let Some(result) = result
+            && !candidates.provisional.is_empty()
+        {
+            candidates.provisional.push(result.clone());
+        }
+        let mut provisional = candidates.provisional.into_iter();
+        if let Some(mut bound) = provisional.next() {
+            for required in provisional {
+                let pair = [bound, required];
+                bound = intersect(&pair).ok_or_else(|| conflict(&pair[0], &pair[1], cursor))?;
+            }
+            return Ok(bound);
+        }
+        Err(CheckError::CannotInferTypeArgument {
+            parameter: parameter.name.as_str().into(),
+            cursor,
+        })
+    }
+}
+
+fn collect_candidates<'a>(
+    pattern: &Type,
+    known: &'a Type,
+    candidates: &mut Vec<(usize, &'a Type)>,
+) {
+    match (pattern, known) {
+        (
+            Type::Named {
+                target: TypeTarget::Parameter(index),
+                ..
+            },
+            _,
+        ) => candidates.push((*index, known)),
+        (Type::Array(left), Type::Array(right)) => collect_candidates(left, right, candidates),
+        (
+            Type::Named {
+                target: left,
+                arguments: left_arguments,
+            },
+            Type::Named {
+                target: right,
+                arguments: right_arguments,
+            },
+        ) if left == right && left_arguments.len() == right_arguments.len() => {
+            for (pattern, known) in left_arguments.iter().zip(right_arguments) {
+                collect_candidates(pattern, known, candidates);
+            }
+        }
+        (
+            Type::Function {
+                parameters: left,
+                result: left_result,
+            },
+            Type::Function {
+                parameters: right,
+                result: right_result,
+            },
+        ) if left.len() == right.len() => {
+            for (pattern, known) in left.iter().zip(right) {
+                collect_candidates(pattern, known, candidates);
+            }
+            collect_candidates(left_result, right_result, candidates);
+        }
+        _ => {}
+    }
+}
+
+fn has_parameter(ty: &Type) -> bool {
+    match ty {
+        Type::Named { target, arguments } => {
+            matches!(target, TypeTarget::Parameter(_)) || arguments.iter().any(has_parameter)
+        }
+        Type::Array(element) => has_parameter(element),
+        Type::Function { parameters, result } => {
+            parameters.iter().any(has_parameter) || has_parameter(result)
+        }
+        Type::Union(items) => items.iter().any(has_parameter),
+    }
+}
+
+pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
+    let many = |types: &[Type]| types.iter().map(|ty| substitute(ty, arguments)).collect();
+    match ty {
+        Type::Named {
+            target: TypeTarget::Parameter(index),
+            ..
+        } => arguments[*index].clone(),
+        Type::Named { target, arguments } => Type::Named {
+            target: *target,
+            arguments: many(arguments),
+        },
+        Type::Array(element) => Type::Array(Box::new(substitute(element, arguments))),
+        Type::Function { parameters, result } => Type::Function {
+            parameters: many(parameters),
+            result: Box::new(substitute(result, arguments)),
+        },
+        Type::Union(items) => Type::Union(many(items)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::binding_types;
+    use super::*;
+    use crate::{
+        parse_from_str,
+        semantics::{BindingType, TypeId, check_bindings},
+    };
+
+    #[test]
+    fn type_arguments_can_come_from_the_result_inputs_or_explicit_arguments() {
+        let module = parse_from_str(
+            "type Width: {}
+             source: Width
+             make<T>: [] T
+             id<T>: [T] T
+             fromResult = make(): Width
+             fromInput = id(source)
+             explicit = make<Width>()",
+        )
+        .unwrap();
+        let width = |name: &str| BindingType {
+            name: name.into(),
+            ty: Type::Named {
+                target: TypeTarget::Declaration(TypeId(0)),
+                arguments: vec![],
+            },
+        };
+        assert_eq!(
+            &binding_types(&module)[3..],
+            [width("fromResult"), width("fromInput"), width("explicit")]
+        );
+    }
+
+    #[test]
+    fn a_later_argument_can_supply_the_expected_type_of_an_empty_array() {
+        let module = parse_from_str(
+            "type Width: {}
+             source: Width
+             pick<T>: [*T, T] T
+             value = pick(*(), source)",
+        )
+        .unwrap();
+        assert_eq!(
+            binding_types(&module)[2],
+            BindingType {
+                name: "value".into(),
+                ty: Type::Named {
+                    target: TypeTarget::Declaration(TypeId(0)),
+                    arguments: vec![],
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn one_call_can_use_both_an_argument_and_the_expected_result() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Height: {}
+             width: Width
+             pick<T, U>: [T, *U] U
+             value = pick(width, *()): Height",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let named = |index| Type::Named {
+            target: TypeTarget::Declaration(TypeId(index)),
+            arguments: vec![],
+        };
+        let width = named(0);
+        let height = named(1);
+        let heights = Type::Array(Box::new(height.clone()));
+        assert_eq!(
+            checked.binding(ValueId(2)).unwrap(),
+            &crate::semantics::CheckedBinding {
+                name: "value".into(),
+                body: crate::semantics::CheckedBindingBody::Definition(TypedExpr {
+                    ty: height.clone(),
+                    kind: ExprKind::Ascribed(Box::new(TypedExpr {
+                        ty: height.clone(),
+                        kind: ExprKind::Call {
+                            callee: Box::new(TypedExpr {
+                                ty: Type::Function {
+                                    parameters: vec![width.clone(), heights.clone()],
+                                    result: Box::new(height.clone()),
+                                },
+                                kind: ExprKind::Reference(ValueId(1)),
+                            }),
+                            type_arguments: vec![width.clone(), height],
+                            arguments: vec![
+                                TypedExpr {
+                                    ty: width,
+                                    kind: ExprKind::Reference(ValueId(0))
+                                },
+                                TypedExpr {
+                                    ty: heights,
+                                    kind: ExprKind::Array(vec![])
+                                },
+                            ],
+                        },
+                    })),
+                }),
+            }
+        );
+    }
+
+    #[test]
+    fn conflicting_arguments_do_not_pick_a_type_by_argument_order() {
+        let text = "type Width: {}\ntype Height: {}\nwidth: Width\nheight: Height\npick<T>: [T, T] T\nvalue = pick(width, height)";
+        let module = parse_from_str(text).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::ConflictingTypeArgument {
+                parameter: "T".into(),
+                first: "Width".into(),
+                second: "Height".into(),
+                cursor: Some(
+                    Cursor::default().advanced(text[..text.rfind("height").unwrap()].chars())
+                ),
+            })
+        );
+    }
+
+    #[test]
+    fn a_call_without_a_type_hint_reports_the_unresolved_parameter() {
+        let text = "make<T>: [] T\nvalue = make()";
+        let module = parse_from_str(text).unwrap();
+        assert_eq!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument {
+                parameter: "T".into(),
+                cursor: Some(Cursor::default().advanced("make<T>: [] T\nvalue = ".chars())),
+            })
+        );
+    }
+
+    #[test]
+    fn a_later_input_can_supply_a_type_that_accepts_other_inputs() {
+        let prefix = "type Width: {}\ntype Height: {}\nwidth: Width\nheight: Height\nwide: Width | Height\npick<T>: [T, T, T] T\n";
+        for arguments in ["width, height, wide", "wide, height, width"] {
+            let module = parse_from_str(&format!("{prefix}value = pick({arguments})")).unwrap();
+            let named = |index| Type::Named {
+                target: TypeTarget::Declaration(TypeId(index)),
+                arguments: vec![],
+            };
+            assert_eq!(
+                check_bindings(&module).unwrap().bindings[4].ty(),
+                &Type::Union(vec![named(0), named(1)])
+            );
+        }
+    }
+
+    #[test]
+    fn an_invariant_result_can_fix_a_type_argument_before_checking_inputs() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Height: {}
+             type Box<T>: {}
+             width: Width
+             wrap<T>: [*T] Box<T>
+             value = wrap(*(width)): Box<Width | Height>",
+        )
+        .unwrap();
+        let named = |index| Type::Named {
+            target: TypeTarget::Declaration(TypeId(index)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[2].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(2)),
+                arguments: vec![Type::Union(vec![named(0), named(1)])],
+            }
+        );
+    }
+
+    #[test]
+    fn an_expected_union_alone_does_not_pick_a_generic_result() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Height: {}
+             make<T>: [] T
+             value = make(): Width | Height",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "T"
+        ));
+    }
+}
