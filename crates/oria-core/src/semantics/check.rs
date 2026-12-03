@@ -855,10 +855,11 @@ impl<'a, 's> Checker<'a, 's> {
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         self.check_body(body, |checker, result| {
-            if body
-                .bindings
-                .as_ref()
-                .is_some_and(|bindings| !bindings.is_empty())
+            if checker.binding_solution.is_none()
+                && body
+                    .bindings
+                    .as_ref()
+                    .is_some_and(|bindings| !bindings.is_empty())
             {
                 checker.infer_expression_with_constraints(result, expected, cursor)
             } else {

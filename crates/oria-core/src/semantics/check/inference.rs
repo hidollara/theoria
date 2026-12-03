@@ -2,18 +2,7 @@ use super::{
     CheckError, Checker, ExprKind, Type, TypedExpr, ValueId, collect_alternatives, is_assignable,
     same_type,
 };
-use crate::{
-    Cursor,
-    semantics::{TypeTarget, values::ValueTarget},
-    syntax,
-};
-use std::{collections::HashMap, ptr};
-
-pub(super) struct LambdaResultConstraint<'p> {
-    pub(super) source: &'p Type,
-    pub(super) target: usize,
-    pub(super) cursor: Option<Cursor>,
-}
+use crate::{Cursor, syntax};
 
 #[derive(Default)]
 pub(super) struct ParameterRequirements {
@@ -44,83 +33,6 @@ impl ParameterRequirements {
 }
 
 impl<'a> Checker<'a, '_> {
-    pub(super) fn lambda_result_constraint<'p>(
-        &self,
-        mut expr: &syntax::Expr,
-        mut expected: &'p Type,
-        first_type_argument: usize,
-    ) -> Option<LambdaResultConstraint<'p>> {
-        let mut types = HashMap::new();
-        loop {
-            match expr {
-                syntax::Expr::Body(body) => {
-                    for binding in body.bindings.iter().flatten() {
-                        let binding = &binding.item;
-                        if binding.parameters.is_some() {
-                            return None;
-                        }
-                        let ty = self.parameter_type_source(&binding.expr, &types)?;
-                        types.insert(self.local_id(&binding.name), ty);
-                    }
-                    expr = &body.result;
-                }
-                syntax::Expr::Lambda(lambda) => {
-                    let Type::Function { parameters, result } = expected else {
-                        return None;
-                    };
-                    if parameters.len() != lambda.parameters.len() {
-                        return None;
-                    }
-                    for (parameter, ty) in lambda.parameters.iter().zip(parameters) {
-                        if parameter.item.ty.is_some() {
-                            return None;
-                        }
-                        types.insert(self.local_id(&parameter.item.name), ty);
-                    }
-                    expr = &lambda.body;
-                    expected = result;
-                }
-                syntax::Expr::Name(reference) => {
-                    let Type::Named {
-                        target: TypeTarget::Parameter(target),
-                        ..
-                    } = expected
-                    else {
-                        return None;
-                    };
-                    return Some(LambdaResultConstraint {
-                        source: self.parameter_type_source(expr, &types)?,
-                        target: target.checked_sub(first_type_argument)?,
-                        cursor: reference.name.cursor,
-                    });
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    fn parameter_type_source<'p>(
-        &self,
-        mut expr: &syntax::Expr,
-        types: &HashMap<ValueId, &'p Type>,
-    ) -> Option<&'p Type> {
-        while let syntax::Expr::Body(body) = expr
-            && body.bindings.as_ref().is_none_or(Vec::is_empty)
-        {
-            expr = &body.result;
-        }
-        let syntax::Expr::Name(reference) = expr else {
-            return None;
-        };
-        if reference.type_arguments.is_some() {
-            return None;
-        }
-        let ValueTarget::Binding(id) = self.value_targets[&ptr::from_ref(&reference.name)] else {
-            return None;
-        };
-        types.get(&id).copied()
-    }
-
     pub(super) fn check_parameter_scope<T>(
         &mut self,
         declarations: &[syntax::Attributed<syntax::Parameter>],

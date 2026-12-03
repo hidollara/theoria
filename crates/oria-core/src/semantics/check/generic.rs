@@ -1,3 +1,4 @@
+use super::constraints::{union_remainder, union_type};
 use super::{
     CheckError, Checker, ExprKind, TypedExpr, ValueTarget, called_lambda, collect_alternatives,
     expression_cursor, inference::intersect, is_assignable, same_type, upper_bound,
@@ -215,6 +216,18 @@ impl<'a> Checker<'a, '_> {
                 }));
             }
         };
+        if resolved.iter().any(Option::is_none)
+            && let Some(expected) = expected
+            && let Some(arguments) = self.solve_reference_type_arguments(
+                reference,
+                actual,
+                parameters.fixed,
+                &resolved,
+                expected,
+            )
+        {
+            return Ok(arguments);
+        }
         let mut candidates: Vec<_> = (0..count).map(|_| Candidates::default()).collect();
         if let Some(expected) = expected {
             let mut matches = Vec::new();
@@ -224,7 +237,7 @@ impl<'a> Checker<'a, '_> {
             }
         }
         loop {
-            let (_, unresolved) = self.select_type_arguments(
+            let unresolved = self.select_type_arguments(
                 &mut resolved,
                 &candidates,
                 parameters.inferred,
@@ -278,12 +291,24 @@ impl<'a> Checker<'a, '_> {
 
         let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
         let fixed = type_parameters.fixed.len();
-        let explicit = if let Some(solved) = self.solved_type_arguments(reference) {
+        let mut explicit = if let Some(solved) = self.solved_type_arguments(reference) {
             solved.iter().cloned().map(Some).collect()
         } else {
             self.explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
                 .unwrap_or_else(|| vec![None; type_parameters.inferred.len()])
         };
+        if explicit.iter().any(Option::is_none)
+            && let Some(arguments) = self.solve_call_type_arguments(
+                reference,
+                &callee.ty,
+                type_parameters.fixed,
+                &explicit,
+                arguments,
+                expected,
+            )?
+        {
+            explicit = arguments.into_iter().map(Some).collect();
+        }
         let arguments_for_parameters = if explicit.iter().any(Option::is_none) {
             let mut candidates: Vec<_> = type_parameters
                 .inferred
@@ -291,7 +316,6 @@ impl<'a> Checker<'a, '_> {
                 .map(|_| Candidates::default())
                 .collect();
             let mut deferred = Vec::new();
-            let mut constraints = Vec::new();
             for (index, ((argument, pattern), actual)) in arguments
                 .iter()
                 .zip(parameters)
@@ -299,10 +323,6 @@ impl<'a> Checker<'a, '_> {
                 .enumerate()
             {
                 if !has_parameter(pattern, fixed) {
-                    continue;
-                }
-                if let Some(constraint) = self.lambda_result_constraint(argument, pattern, fixed) {
-                    constraints.push(constraint);
                     continue;
                 }
                 match self.infer_expr(argument, None, cursor) {
@@ -343,22 +363,7 @@ impl<'a> Checker<'a, '_> {
             );
             let mut resolved = explicit;
             loop {
-                if !constraints.is_empty() {
-                    let substitutions = PartialSubstitutions::new(type_parameters.fixed, &resolved);
-                    constraints.retain(|constraint| {
-                        if resolved[constraint.target].is_some() {
-                            return false;
-                        }
-                        let Some(ty) = substitutions.resolve(constraint.source) else {
-                            return true;
-                        };
-                        candidates[constraint.target]
-                            .inputs
-                            .push((ty, constraint.cursor.or(cursor)));
-                        false
-                    });
-                }
-                let (changed, unresolved) = self.select_type_arguments(
+                let unresolved = self.select_type_arguments(
                     &mut resolved,
                     &candidates,
                     type_parameters.inferred,
@@ -366,9 +371,6 @@ impl<'a> Checker<'a, '_> {
                     cursor,
                 );
                 let Some(error) = unresolved else { break };
-                if changed && !constraints.is_empty() {
-                    continue;
-                }
                 if self.recheck_generic_arguments(
                     &mut deferred,
                     type_parameters.fixed,
@@ -447,9 +449,8 @@ impl<'a> Checker<'a, '_> {
         parameters: &[syntax::TypeParameter],
         result_is_parameter: bool,
         cursor: Option<Cursor>,
-    ) -> (bool, Option<CheckError>) {
+    ) -> Option<CheckError> {
         let mut unresolved = None;
-        let mut changed = false;
         for ((argument, candidates), parameter) in
             resolved.iter_mut().zip(candidates).zip(parameters)
         {
@@ -459,14 +460,13 @@ impl<'a> Checker<'a, '_> {
             match self.select_type_argument(candidates, parameter, result_is_parameter, cursor) {
                 Ok(ty) => {
                     *argument = Some(ty);
-                    changed = true;
                 }
                 Err(error) => {
                     unresolved.get_or_insert(error);
                 }
             }
         }
-        (changed, unresolved)
+        unresolved
     }
 
     fn recheck_generic_arguments(
@@ -635,7 +635,7 @@ fn add_residual_candidates<'a>(
                 }
                 for arm in &alternatives {
                     if let Some(ty) = substitutions.resolve(arm) {
-                        collect_alternatives(&mut fixed, ty);
+                        fixed.push(ty);
                     } else if let Type::Named {
                         target: TypeTarget::Parameter(index),
                         ..
@@ -649,19 +649,9 @@ fn add_residual_candidates<'a>(
                 if open.is_empty() {
                     return;
                 }
-                let mut alternatives = Vec::new();
-                collect_alternatives(&mut alternatives, actual.clone());
-                let has_fixed = !fixed.is_empty();
-                let covered = Type::Union(fixed);
-                alternatives.retain(|ty| !is_assignable(ty, &covered));
-                if has_fixed
-                    && !alternatives.is_empty()
-                    && (has_parameter(&covered, 0)
-                        || alternatives.iter().any(|ty| has_parameter(ty, 0)))
-                {
-                    // A caller's type parameter can overlap the fixed arms after specialization.
+                let Some(alternatives) = union_remainder(actual, fixed) else {
                     return;
-                }
+                };
                 for index in open {
                     let residual = residuals[index].get_or_insert_with(Vec::new);
                     for ty in &alternatives {
@@ -674,10 +664,7 @@ fn add_residual_candidates<'a>(
     let mut changed = false;
     for (residual, candidates) in residuals.into_iter().zip(candidates) {
         if let Some(residual) = residual {
-            let ty = match residual.as_slice() {
-                [ty] => ty.clone(),
-                _ => Type::Union(residual),
-            };
+            let ty = union_type(residual);
             if !candidates
                 .inputs
                 .iter()
