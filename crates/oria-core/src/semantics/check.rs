@@ -3,6 +3,7 @@ mod generic;
 mod inference;
 mod members;
 
+pub use self::branch::MatchType;
 use self::generic::CallTypeParameters;
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
@@ -714,7 +715,7 @@ impl<'a, 's> Checker<'a, 's> {
                     }
                 }
                 let callee = self.infer_callee(callee, arguments, expected, cursor)?;
-                let Type::Function { parameters, result } = &callee.ty else {
+                let Type::Function { parameters, result } = upper_bound(&callee.ty) else {
                     return Err(CheckError::NotCallable {
                         actual: self.describe(&callee.ty),
                         cursor,
@@ -1111,6 +1112,7 @@ impl<'a, 's> Checker<'a, 's> {
                 format!("[{}] {}", list(parameters, ", "), self.describe(result))
             }
             Type::Union(items) => list(items, " | "),
+            Type::Match(ty) => self.describe(ty.upper()),
         }
     }
 }
@@ -1170,10 +1172,23 @@ fn collect_alternatives(alternatives: &mut Vec<Type>, ty: Type) {
     }
 }
 
+fn upper_bound(ty: &Type) -> &Type {
+    match ty {
+        Type::Match(ty) => upper_bound(ty.upper()),
+        _ => ty,
+    }
+}
+
 fn is_assignable(actual: &Type, expected: &Type) -> bool {
     match (actual, expected) {
         (Type::Union(items), _) => items.iter().all(|item| is_assignable(item, expected)),
+        (Type::Match(actual_match), Type::Union(items)) => {
+            is_assignable(actual_match.upper(), expected)
+                || items.iter().any(|item| is_assignable(actual, item))
+        }
         (_, Type::Union(items)) => items.iter().any(|item| is_assignable(actual, item)),
+        (Type::Match(actual), Type::Match(expected)) if actual == expected => true,
+        (Type::Match(actual), _) => is_assignable(actual.upper(), expected),
         _ => same_type(actual, expected),
     }
 }
@@ -1183,6 +1198,7 @@ fn same_type(left: &Type, right: &Type) -> bool {
         (Type::Union(_), _) | (_, Type::Union(_)) => {
             is_assignable(left, right) && is_assignable(right, left)
         }
+        (Type::Match(left), Type::Match(right)) => left == right,
         (Type::Array(actual), Type::Array(expected)) => same_type(actual, expected),
         (
             Type::Named {

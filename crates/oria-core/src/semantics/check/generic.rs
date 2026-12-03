@@ -1,6 +1,6 @@
 use super::{
     CheckError, Checker, ExprKind, TypedExpr, ValueTarget, expression_cursor, inference::intersect,
-    is_assignable, same_type,
+    is_assignable, same_type, upper_bound,
 };
 use crate::{
     Cursor,
@@ -146,7 +146,7 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        let Type::Function { parameters, result } = callee.ty else {
+        let Type::Function { parameters, result } = upper_bound(&callee.ty) else {
             return Err(CheckError::NotCallable {
                 actual: self.describe(&callee.ty),
                 cursor,
@@ -173,7 +173,7 @@ impl<'a> Checker<'a, '_> {
                 .map(|_| Candidates::default())
                 .collect();
             for ((argument, pattern), actual) in
-                arguments.iter().zip(&parameters).zip(&mut actual_arguments)
+                arguments.iter().zip(parameters).zip(&mut actual_arguments)
             {
                 if !has_parameter(pattern, fixed) {
                     continue;
@@ -201,7 +201,7 @@ impl<'a> Checker<'a, '_> {
             }
             if let Some(expected) = expected {
                 let mut matches = Vec::new();
-                collect_candidates(&result, expected, fixed, &mut matches);
+                collect_candidates(result, expected, fixed, &mut matches);
                 for (index, ty) in matches {
                     candidates[index].result.push(ty.clone());
                 }
@@ -243,7 +243,7 @@ impl<'a> Checker<'a, '_> {
                 }
             },
         )?;
-        let result = substitute(&result, &substitutions);
+        let result = substitute(result, &substitutions);
         Ok(TypedExpr {
             ty: result.clone(),
             kind: ExprKind::Call {
@@ -394,6 +394,7 @@ pub(super) fn has_parameter(ty: &Type, first: usize) -> bool {
             parameters.iter().any(has_parameter) || has_parameter(result)
         }
         Type::Union(items) => items.iter().any(has_parameter),
+        Type::Match(ty) => ty.has_parameter(first),
     }
 }
 
@@ -414,6 +415,7 @@ pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
             result: Box::new(substitute(result, arguments)),
         },
         Type::Union(items) => Type::Union(many(items)),
+        Type::Match(ty) => ty.substitute(arguments),
     }
 }
 

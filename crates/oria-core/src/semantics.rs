@@ -9,8 +9,8 @@ use std::{collections::HashMap, error::Error, fmt};
 
 pub use self::check::{
     CheckError, CheckWarning, CheckedBinding, CheckedBindingBody, CheckedBindings,
-    CheckedTypeDefinition, ExprKind, LocalBinding, MemberDeclaration, MemberId, TypedExpr,
-    check_bindings,
+    CheckedTypeDefinition, ExprKind, LocalBinding, MatchType, MemberDeclaration, MemberId,
+    TypedExpr, check_bindings,
 };
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
@@ -38,6 +38,8 @@ pub enum Type {
         result: Box<Type>,
     },
     Union(Vec<Type>),
+    /// A type computed by a match whose inputs depend on type parameters.
+    Match(Box<MatchType>),
 }
 
 #[derive(Debug, PartialEq, Eq)]

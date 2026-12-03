@@ -1,6 +1,7 @@
 use super::{
     CheckError, Checker, ExprKind, LocalBinding, TypedExpr,
     generic::{CallTypeParameters, substitute},
+    upper_bound,
 };
 use crate::{
     Cursor,
@@ -331,9 +332,9 @@ impl<'a, 's> Checker<'a, 's> {
         let Type::Named {
             target: TypeTarget::Declaration(owner),
             arguments: owner_arguments,
-        } = &base.ty
+        } = upper_bound(&base.ty)
         else {
-            if matches!(base.ty, Type::Union(_)) {
+            if matches!(upper_bound(&base.ty), Type::Union(_)) {
                 return Err(CheckError::Unsupported {
                     construct: "members of union values",
                     cursor,

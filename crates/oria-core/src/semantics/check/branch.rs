@@ -1,11 +1,130 @@
 use super::{
     CheckError, Checker, ExprKind, Type, TypedExpr, collect_alternatives, expression_cursor,
-    generic::has_parameter, is_assignable, same_type,
+    generic::{has_parameter, substitute},
+    is_assignable, same_type,
 };
 use crate::{Cursor, semantics::TypeTarget, syntax};
 
 // Each region contains all combinations of one alternative from each input.
 type InputRegion = Vec<Vec<Type>>;
+type Pattern = Vec<Option<Type>>;
+
+/// A match type that is evaluated once the input types and patterns are concrete.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatchType {
+    inputs: Vec<Type>,
+    patterns: Vec<Pattern>,
+    projection: Projection,
+    upper: Type,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Projection {
+    Parameter(usize),
+    Result(Vec<Option<Type>>),
+}
+
+impl MatchType {
+    pub(super) fn upper(&self) -> &Type {
+        &self.upper
+    }
+
+    pub(super) fn has_parameter(&self, first: usize) -> bool {
+        has_parameter(&self.upper, first)
+            || self.inputs.iter().any(|ty| has_parameter(ty, first))
+            || self
+                .patterns
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|ty| has_parameter(ty, first))
+    }
+
+    pub(super) fn substitute(&self, arguments: &[Type]) -> Type {
+        let inputs: Vec<_> = self
+            .inputs
+            .iter()
+            .map(|ty| substitute(ty, arguments))
+            .collect();
+        let patterns: Vec<Pattern> = self
+            .patterns
+            .iter()
+            .map(|pattern| {
+                pattern
+                    .iter()
+                    .map(|ty| ty.as_ref().map(|ty| substitute(ty, arguments)))
+                    .collect()
+            })
+            .collect();
+        let map_results = |types: &[Option<Type>]| {
+            types
+                .iter()
+                .map(|ty| ty.as_ref().map(|ty| substitute(ty, arguments)))
+                .collect()
+        };
+        if has_generic_patterns(&inputs, &patterns) {
+            return Type::Match(Box::new(Self {
+                inputs,
+                patterns,
+                projection: match &self.projection {
+                    Projection::Parameter(index) => Projection::Parameter(*index),
+                    Projection::Result(types) => Projection::Result(map_results(types)),
+                },
+                upper: substitute(&self.upper, arguments),
+            }));
+        }
+
+        let mut remaining = input_regions(&inputs);
+        let mut results = Vec::new();
+        for (index, pattern) in patterns.iter().enumerate() {
+            let matched = match_regions(&mut remaining, pattern);
+            if let Some(matched) = matched {
+                match &self.projection {
+                    Projection::Parameter(parameter) if index + 1 == patterns.len() => {
+                        return union(matched.into_iter().nth(*parameter).unwrap());
+                    }
+                    Projection::Parameter(_) => {}
+                    Projection::Result(types) => {
+                        if let Some(ty) = &types[index] {
+                            collect_alternatives(&mut results, substitute(ty, arguments));
+                        }
+                    }
+                }
+            }
+        }
+        union(results)
+    }
+}
+
+fn has_generic_patterns(inputs: &[Type], patterns: &[Pattern]) -> bool {
+    inputs
+        .iter()
+        .chain(patterns.iter().flatten().flatten())
+        .any(|ty| has_parameter(ty, 0))
+}
+
+fn input_regions(inputs: &[Type]) -> Vec<InputRegion> {
+    fn alternatives(ty: &Type, types: &mut Vec<Type>) {
+        match ty {
+            Type::Union(items) => items.iter().for_each(|ty| alternatives(ty, types)),
+            Type::Match(ty) => alternatives(ty.upper(), types),
+            _ => collect_alternatives(types, ty.clone()),
+        }
+    }
+    let region: InputRegion = inputs
+        .iter()
+        .map(|ty| {
+            let mut types = Vec::new();
+            alternatives(ty, &mut types);
+            types
+        })
+        .collect();
+    if region.iter().all(|alternatives| !alternatives.is_empty()) {
+        vec![region]
+    } else {
+        vec![]
+    }
+}
 
 impl<'a> Checker<'a, '_> {
     pub(super) fn infer_match(
@@ -18,18 +137,11 @@ impl<'a> Checker<'a, '_> {
         let arguments = self.check_each(arguments, |checker, argument| {
             checker.infer_expr(argument, None, cursor)
         })?;
-        let inputs: InputRegion = arguments
-            .iter()
-            .map(|arg| {
-                let mut alternatives = Vec::new();
-                collect_alternatives(&mut alternatives, arg.ty.clone());
-                alternatives
-            })
-            .collect();
-        let mut remaining = Vec::new();
-        if inputs.iter().all(|alternatives| !alternatives.is_empty()) {
-            remaining.push(inputs);
-        }
+        let inputs: Vec<_> = arguments.iter().map(|arg| arg.ty.clone()).collect();
+        let mut remaining = input_regions(&inputs);
+        let mut patterns = Vec::new();
+        let mut branch_results = Vec::new();
+        let mut deferred = has_generic_patterns(&inputs, &[]);
         let mut checked_branches = Vec::new();
         let mut unreachable_branches = Vec::new();
         let mut results = Vec::new();
@@ -60,20 +172,10 @@ impl<'a> Checker<'a, '_> {
                         .transpose()
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut matched = None;
-            let mut unmatched = Vec::new();
-            for region in remaining {
-                if let Some(intersection) = split_region(region, &constraints, &mut unmatched) {
-                    let parameters =
-                        matched.get_or_insert_with(|| vec![Vec::new(); constraints.len()]);
-                    for (parameter, alternatives) in parameters.iter_mut().zip(intersection) {
-                        for ty in alternatives {
-                            collect_alternatives(parameter, ty);
-                        }
-                    }
-                }
-            }
-            remaining = unmatched;
+            deferred |= constraints.iter().flatten().any(|ty| has_parameter(ty, 0));
+            let matched = match_regions(&mut remaining, &constraints);
+            patterns.push(constraints);
+            branch_results.push(None);
             let Some(matched) = matched else {
                 unreachable_branches.push(branch_cursor);
                 continue;
@@ -85,7 +187,20 @@ impl<'a> Checker<'a, '_> {
                 .collect();
             let mut parameter_types: Vec<_> = matched
                 .into_iter()
-                .map(|alternatives| Some(union(alternatives)))
+                .enumerate()
+                .map(|(index, alternatives)| {
+                    let upper = union(alternatives);
+                    Some(if deferred && may_narrow(&upper) {
+                        Type::Match(Box::new(MatchType {
+                            inputs: inputs.clone(),
+                            patterns: patterns.clone(),
+                            projection: Projection::Parameter(index),
+                            upper,
+                        }))
+                    } else {
+                        upper
+                    })
+                })
                 .collect();
             let body = self.check_parameter_scope(
                 &branch.parameters,
@@ -104,6 +219,7 @@ impl<'a> Checker<'a, '_> {
                 Err(error) => return Err(error),
             };
             collect_alternatives(&mut results, body.ty.clone());
+            *branch_results.last_mut().unwrap() = Some(body.ty.clone());
             checked_branches.push(TypedExpr {
                 ty: Type::Function {
                     parameters: parameter_types.into_iter().map(Option::unwrap).collect(),
@@ -127,8 +243,19 @@ impl<'a> Checker<'a, '_> {
                 cursor,
             });
         }
+        let upper = union(results);
+        let ty = if deferred {
+            Type::Match(Box::new(MatchType {
+                inputs,
+                patterns,
+                projection: Projection::Result(branch_results),
+                upper,
+            }))
+        } else {
+            upper
+        };
         Ok(TypedExpr {
-            ty: union(results),
+            ty,
             kind: ExprKind::Match {
                 arguments,
                 branches: checked_branches,
@@ -144,6 +271,35 @@ fn union(mut alternatives: Vec<Type>) -> Type {
     } else {
         Type::Union(alternatives)
     }
+}
+
+fn may_narrow(ty: &Type) -> bool {
+    matches!(
+        ty,
+        Type::Named {
+            target: TypeTarget::Parameter(_),
+            ..
+        } | Type::Union(_)
+            | Type::Match(_)
+    )
+}
+
+fn match_regions(
+    remaining: &mut Vec<InputRegion>,
+    pattern: &[Option<Type>],
+) -> Option<InputRegion> {
+    let mut matched = None;
+    for region in std::mem::take(remaining) {
+        if let Some(intersection) = split_region(region, pattern, remaining) {
+            let parameters = matched.get_or_insert_with(|| vec![Vec::new(); pattern.len()]);
+            for (parameter, alternatives) in parameters.iter_mut().zip(intersection) {
+                for ty in alternatives {
+                    collect_alternatives(parameter, ty);
+                }
+            }
+        }
+    }
+    matched
 }
 
 fn split_region(
@@ -255,6 +411,7 @@ fn may_be_equal(left: &Type, right: &Type) -> bool {
         (Type::Union(_), _) | (_, Type::Union(_)) => {
             has_parameter(left, 0) || has_parameter(right, 0)
         }
+        (Type::Match(_), _) | (_, Type::Match(_)) => true,
         _ => false,
     }
 }
@@ -287,8 +444,7 @@ mod tests {
         .unwrap();
         let checked = check_bindings(&module).unwrap();
         assert!(checked.warnings.is_empty());
-        let result_type = Type::Union(vec![named(0), named(1)]);
-        assert_eq!(checked.bindings[3].ty(), &result_type);
+        assert_eq!(checked.bindings[3].ty(), &named(0));
         let CheckedBindingBody::Definition(TypedExpr {
             kind: ExprKind::Lambda { body, .. },
             ..
@@ -303,19 +459,15 @@ mod tests {
             target: TypeTarget::Parameter(0),
             arguments: vec![],
         };
-        assert_eq!(
-            branches.iter().map(|branch| &branch.ty).collect::<Vec<_>>(),
-            [
-                &Type::Function {
-                    parameters: vec![named(0)],
-                    result: Box::new(named(0)),
-                },
-                &Type::Function {
-                    parameters: vec![parameter],
-                    result: Box::new(named(1)),
-                },
-            ],
-        );
+        assert_eq!(branches.len(), 2);
+        let Type::Function { parameters, result } = &branches[1].ty else {
+            panic!("expected the fallback lambda");
+        };
+        let Type::Match(residual) = &parameters[0] else {
+            panic!("expected a deferred residual");
+        };
+        assert_eq!(residual.upper(), &parameter);
+        assert_eq!(**result, named(1));
     }
 
     #[test]
@@ -323,7 +475,8 @@ mod tests {
         let module = parse_from_str(
             "type A: {} type Box<T>: {} type Other<T>: {}
              a: A
-             pick<T> = [x: Box<T>] ?(x)[[outside: Other<T>] a, [v: Box<A>] v, [v] a]",
+             pick<T> = [x: Box<T>] ?(x)[[outside: Other<T>] a, [v: Box<A>] v, [v] a]
+             result = pick<A>",
         )
         .unwrap();
         let checked = check_bindings(&module).unwrap();
@@ -333,18 +486,80 @@ mod tests {
         };
         assert_eq!(checked.warnings.len(), 1);
         assert_eq!(
-            checked.bindings[1].ty(),
+            checked.bindings[2].ty(),
             &Type::Function {
-                parameters: vec![Type::Named {
-                    target: TypeTarget::Declaration(TypeId(1)),
-                    arguments: vec![Type::Named {
-                        target: TypeTarget::Parameter(0),
-                        arguments: vec![],
-                    }],
-                }],
-                result: Box::new(Type::Union(vec![boxed, named(0)])),
+                parameters: vec![boxed.clone()],
+                result: Box::new(boxed),
             }
         );
+    }
+
+    #[test]
+    fn a_generic_match_returns_the_residual_at_each_instantiation() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type Z: {} type Box<T>: {}
+             a: A b: B mixed: A | B z: Z
+             wrap<T>: [T] Box<T>
+             mapA<T> = [x: T] ?(x)[[v: A] z, [rest] rest]
+             first = mapA(a)
+             second = mapA(b)
+             both = mapA(mixed)
+             mapped = mapA<A>
+             lift<T> = [x: T] wrap(mapA(x))
+             nested = lift(mixed)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let combined = Type::Union(vec![named(2), named(1)]);
+        assert!(checked.warnings.is_empty());
+        assert_eq!(checked.bindings[6].ty(), &named(2));
+        assert_eq!(checked.bindings[7].ty(), &named(1));
+        assert_eq!(checked.bindings[8].ty(), &combined);
+        assert_eq!(
+            checked.bindings[9].ty(),
+            &Type::Function {
+                parameters: vec![named(0)],
+                result: Box::new(named(2))
+            },
+        );
+        assert_eq!(
+            checked.bindings[11].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(3)),
+                arguments: vec![combined]
+            },
+        );
+    }
+
+    #[test]
+    fn a_generic_match_projects_its_residual_across_multiple_inputs() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type C: {} type Z: {}
+             input: A | C b: B c: C z: Z
+             map<T, U> = [x: T, y: U] ?(x, y)[[v: A, w: B] z, [rest, other] rest]
+             matched = map(input, b)
+             missed = map(input, c)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(
+            checked.bindings[5].ty(),
+            &Type::Union(vec![named(3), named(2)]),
+        );
+        assert_eq!(checked.bindings[6].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_generic_match_can_be_used_as_a_function_when_its_signature_is_known() {
+        let module = parse_from_str(
+            "type A: {} type Panel: { width: A }
+             a: A draw: [A] Panel
+             render<T> = [x: T] (?(x)[[v] draw])(a).width
+             result = render(a)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), &named(0));
     }
 
     #[test]
