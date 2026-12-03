@@ -1,12 +1,13 @@
 use super::{
-    CheckError, Checker, ExprKind, State, TypedExpr, expression_cursor, inference::intersect,
-    is_assignable, same_type,
+    CheckError, Checker, ExprKind, State, TypedExpr, ValueTarget, expression_cursor,
+    inference::intersect, is_assignable, same_type,
 };
 use crate::{
     Cursor,
     semantics::{ResolveError, Type, TypeTarget, ValueId},
     syntax,
 };
+use std::ptr;
 
 #[derive(Default)]
 struct Candidates {
@@ -24,6 +25,50 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        let (target, parameters) = self.generic_reference(id, cursor)?;
+        self.infer_instantiated_call(target, parameters, reference, arguments, expected, cursor)
+    }
+
+    pub(super) fn infer_specialized_reference(
+        &mut self,
+        reference: &syntax::NameReference,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let (target, parameters) = match self.value_targets[&ptr::from_ref(&reference.name)] {
+            ValueTarget::Binding(id)
+                if self
+                    .binding(id)
+                    .is_some_and(|binding| !binding.parameters.is_empty()) =>
+            {
+                self.generic_reference(id, cursor)?
+            }
+            ValueTarget::Binding(_) => {
+                return Err(CheckError::Unsupported {
+                    construct: "type arguments on a non-generic value",
+                    cursor,
+                });
+            }
+            ValueTarget::Constructor(id, parameters) => {
+                (self.constructor(id, parameters, cursor)?, parameters)
+            }
+        };
+        let type_arguments = self
+            .explicit_type_arguments(reference, parameters.len(), cursor)?
+            .expect("a specialized reference has explicit arguments");
+        Ok(TypedExpr {
+            ty: substitute(&target.ty, &type_arguments),
+            kind: ExprKind::Specialized {
+                target: Box::new(target),
+                type_arguments,
+            },
+        })
+    }
+
+    fn generic_reference(
+        &self,
+        id: ValueId,
+        cursor: Option<Cursor>,
+    ) -> Result<(TypedExpr, &'a [syntax::TypeParameter]), CheckError> {
         let binding = self
             .binding(id)
             .expect("a resolved generic binding is in scope");
@@ -43,17 +88,37 @@ impl<'a> Checker<'a, '_> {
                 cursor,
             });
         };
-        self.infer_instantiated_call(
+        Ok((
             TypedExpr {
                 ty: signature.clone(),
                 kind: ExprKind::Reference(id),
             },
             type_parameters,
-            reference,
-            arguments,
-            expected,
-            cursor,
-        )
+        ))
+    }
+
+    fn explicit_type_arguments(
+        &self,
+        reference: &syntax::NameReference,
+        count: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Option<Vec<Type>>, CheckError> {
+        let Some(explicit) = &reference.type_arguments else {
+            return Ok(None);
+        };
+        if explicit.len() != count {
+            return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
+                name: reference.name.as_str().into(),
+                expected: count,
+                actual: explicit.len(),
+                cursor,
+            }));
+        }
+        explicit
+            .iter()
+            .map(|ty| self.resolve_annotation(ty))
+            .collect::<Result<_, _>>()
+            .map(Some)
     }
 
     pub(super) fn infer_instantiated_call(
@@ -80,19 +145,10 @@ impl<'a> Checker<'a, '_> {
         }
 
         let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
-        let substitutions = if let Some(explicit) = &reference.type_arguments {
-            if explicit.len() != type_parameters.len() {
-                return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
-                    name: reference.name.as_str().into(),
-                    expected: type_parameters.len(),
-                    actual: explicit.len(),
-                    cursor,
-                }));
-            }
+        let substitutions = if let Some(explicit) =
+            self.explicit_type_arguments(reference, type_parameters.len(), cursor)?
+        {
             explicit
-                .iter()
-                .map(|ty| self.resolve_annotation(ty))
-                .collect::<Result<Vec<_>, _>>()?
         } else {
             let mut candidates: Vec<_> = type_parameters
                 .iter()
@@ -523,4 +579,40 @@ mod tests {
             Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "T"
         ));
     }
+}
+#[test]
+fn explicit_type_arguments_turn_generic_functions_and_constructors_into_values() {
+    let module = crate::parse_from_str(
+        "type Width: {} type Box<T> = [item: T] {}
+             identity<T>: [T] T
+             width: Width
+             copy = identity<Width>
+             make = Box<Width>
+             result = make(copy(width))",
+    )
+    .unwrap();
+    let result = crate::semantics::check_bindings(&module).unwrap();
+    let width = Type::Named {
+        target: TypeTarget::Declaration(crate::semantics::TypeId(0)),
+        arguments: vec![],
+    };
+    let boxed = Type::Named {
+        target: TypeTarget::Declaration(crate::semantics::TypeId(1)),
+        arguments: vec![width.clone()],
+    };
+    assert_eq!(
+        result.bindings[2].ty(),
+        &Type::Function {
+            parameters: vec![width.clone()],
+            result: Box::new(width.clone()),
+        }
+    );
+    assert_eq!(
+        result.bindings[3].ty(),
+        &Type::Function {
+            parameters: vec![width],
+            result: Box::new(boxed.clone()),
+        }
+    );
+    assert_eq!(result.bindings[4].ty(), &boxed);
 }

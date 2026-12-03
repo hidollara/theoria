@@ -76,6 +76,7 @@ impl TypedExpr {
             ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
             ExprKind::Member { base: inner, .. }
             | ExprKind::Ascribed(inner)
+            | ExprKind::Specialized { target: inner, .. }
             | ExprKind::Lambda { body: inner, .. } => {
                 inner.collect_warnings(warnings);
                 return;
@@ -126,6 +127,10 @@ pub struct LocalBinding {
 pub enum ExprKind {
     Reference(ValueId),
     Constructor(TypeId),
+    Specialized {
+        target: Box<TypedExpr>,
+        type_arguments: Vec<Type>,
+    },
     Member {
         base: Box<TypedExpr>,
         member: MemberId,
@@ -595,10 +600,9 @@ impl<'a, 's> Checker<'a, 's> {
             }
             syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } => {
                 if name.type_arguments.is_some() {
-                    return Err(CheckError::Unsupported {
-                        construct: "value type arguments",
-                        cursor,
-                    });
+                    let actual = self.infer_specialized_reference(name, cursor)?;
+                    self.check_expected(&actual.ty, expected, cursor)?;
+                    return Ok(actual);
                 }
                 let id = match self.value_targets[&ptr::from_ref(&name.name)] {
                     ValueTarget::Binding(id) => id,
