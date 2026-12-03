@@ -434,6 +434,18 @@ mod tests {
     }
 
     #[test]
+    fn a_deferred_member_argument_can_use_the_receivers_type_argument() {
+        let module = parse_from_str(
+            "type Width: {}
+             type Box<T>: { apply<U>: [[T] U] U }
+             box: Box<Width>
+             result = box.apply([x] x)",
+        )
+        .unwrap();
+        assert_eq!(check_bindings(&module).unwrap().bindings[1].ty(), &named(0));
+    }
+
+    #[test]
     fn a_member_reference_keeps_its_receiver_and_declaration() {
         let module = parse_from_str(
             "type Width: {}

@@ -1,6 +1,6 @@
 use super::{
-    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, expression_cursor, inference::intersect,
-    is_assignable, same_type, upper_bound,
+    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, called_lambda, expression_cursor,
+    inference::intersect, is_assignable, same_type, upper_bound,
 };
 use crate::{
     Cursor,
@@ -193,7 +193,7 @@ impl<'a> Checker<'a, '_> {
                         .collect(),
                     ..Candidates::default()
                 };
-                self.select_type_argument(candidates, parameter, false, cursor)
+                self.select_type_argument(&candidates, parameter, false, cursor)
             })
             .collect()
     }
@@ -232,6 +232,7 @@ impl<'a> Checker<'a, '_> {
                 .iter()
                 .map(|_| Candidates::default())
                 .collect();
+            let mut deferred = Vec::new();
             for ((argument, pattern), actual) in
                 arguments.iter().zip(parameters).zip(&mut actual_arguments)
             {
@@ -254,8 +255,7 @@ impl<'a> Checker<'a, '_> {
                             *actual = Some(expr);
                         }
                     }
-                    // The expression can be checked once another argument or the result fixes its type.
-                    Err(error) if error.needs_expected_type() => {}
+                    Err(error) if error.needs_expected_type() => deferred.push((argument, pattern)),
                     Err(error) => return Err(error),
                 }
             }
@@ -273,24 +273,43 @@ impl<'a> Checker<'a, '_> {
                     ..
                 }
             );
-            candidates
-                .into_iter()
-                .zip(type_parameters.inferred)
-                .zip(explicit)
-                .map(|((candidates, parameter), argument)| {
-                    argument.map_or_else(
-                        || {
-                            self.select_type_argument(
-                                candidates,
-                                parameter,
-                                result_is_parameter,
-                                cursor,
-                            )
-                        },
-                        Ok,
-                    )
-                })
-                .collect::<Result<Vec<_>, _>>()?
+            let mut resolved = explicit;
+            loop {
+                let mut unresolved = None;
+                for ((argument, candidates), parameter) in resolved
+                    .iter_mut()
+                    .zip(&candidates)
+                    .zip(type_parameters.inferred)
+                {
+                    if argument.is_some() {
+                        continue;
+                    }
+                    match self.select_type_argument(
+                        candidates,
+                        parameter,
+                        result_is_parameter,
+                        cursor,
+                    ) {
+                        Ok(ty) => {
+                            *argument = Some(ty);
+                        }
+                        Err(error) => {
+                            unresolved.get_or_insert(error);
+                        }
+                    }
+                }
+                let Some(error) = unresolved else { break };
+                if !self.recheck_generic_arguments(
+                    &mut deferred,
+                    type_parameters.fixed,
+                    &resolved,
+                    &mut candidates,
+                    cursor,
+                )? {
+                    return Err(error);
+                }
+            }
+            resolved.into_iter().flatten().collect()
         } else {
             explicit.into_iter().flatten().collect()
         };
@@ -333,9 +352,90 @@ impl<'a> Checker<'a, '_> {
         })
     }
 
+    fn recheck_generic_arguments(
+        &mut self,
+        deferred: &mut Vec<(&'a syntax::Expr, &Type)>,
+        fixed: &[Type],
+        resolved: &[Option<Type>],
+        candidates: &mut [Candidates],
+        cursor: Option<Cursor>,
+    ) -> Result<bool, CheckError> {
+        let is_unresolved =
+            |index: usize| index >= fixed.len() && resolved[index - fixed.len()].is_none();
+        let substitutions: Vec<_> = fixed
+            .iter()
+            .cloned()
+            .chain(resolved.iter().enumerate().map(|(index, ty)| {
+                ty.clone().unwrap_or(Type::Named {
+                    target: TypeTarget::Parameter(fixed.len() + index),
+                    arguments: vec![],
+                })
+            }))
+            .collect();
+        let resolve = |pattern: &Type| {
+            (!references_parameter(pattern, &is_unresolved))
+                .then(|| substitute(pattern, &substitutions))
+        };
+        let mut found = false;
+        let mut pending = Vec::new();
+        for (argument, pattern) in deferred.drain(..) {
+            if !references_parameter(pattern, &is_unresolved) {
+                continue;
+            }
+            let (Some(lambda), Type::Function { parameters, result }) =
+                (called_lambda(argument), pattern)
+            else {
+                continue;
+            };
+            if parameters.len() != lambda.parameters.len() {
+                return Err(CheckError::ArgumentCount {
+                    expected: parameters.len(),
+                    actual: lambda.parameters.len(),
+                    cursor: expression_cursor(argument).or(cursor),
+                });
+            }
+            let mut hints = self.lambda_annotations(lambda)?;
+            let mut informative = false;
+            for (hint, parameter) in hints.iter_mut().zip(parameters) {
+                if hint.is_none() {
+                    *hint = resolve(parameter);
+                    informative |= hint.is_some();
+                }
+            }
+            let expected_result = resolve(result);
+            if !informative && expected_result.is_none() {
+                pending.push((argument, pattern));
+                continue;
+            }
+            let cursor = expression_cursor(argument).or(cursor);
+            match self.check_called_lambda(argument, hints, expected_result.as_ref(), cursor) {
+                Ok(expr) => {
+                    let mut matches = Vec::new();
+                    collect_candidates(pattern, &expr.ty, fixed.len(), &mut matches);
+                    let provisional = self.depends_on_parameter_requirements(&expr);
+                    for (index, ty) in matches {
+                        if resolved[index].is_some() {
+                            continue;
+                        }
+                        found = true;
+                        if provisional {
+                            candidates[index].provisional.push(ty.clone());
+                        } else {
+                            candidates[index].inputs.push((ty.clone(), cursor));
+                        }
+                    }
+                }
+                Err(error) if error.needs_expected_type() => pending.push((argument, pattern)),
+                Err(error) => return Err(error),
+            }
+        }
+        *deferred = pending;
+        Ok(found)
+    }
+
     fn select_type_argument(
         &self,
-        mut candidates: Candidates,
+        candidates: &Candidates,
         parameter: &syntax::TypeParameter,
         result_is_parameter: bool,
         cursor: Option<Cursor>,
@@ -385,13 +485,9 @@ impl<'a> Checker<'a, '_> {
             }
         }
 
-        if let Some(result) = result
-            && !candidates.provisional.is_empty()
-        {
-            candidates.provisional.push(result.clone());
-        }
-        let mut provisional = candidates.provisional.into_iter();
+        let mut provisional = candidates.provisional.iter().cloned();
         if let Some(mut bound) = provisional.next() {
+            let provisional = provisional.chain(result.cloned());
             for required in provisional {
                 let pair = [bound, required];
                 bound = intersect(&pair).ok_or_else(|| conflict(&pair[0], &pair[1], cursor))?;
@@ -456,10 +552,14 @@ fn collect_candidates<'a>(
 }
 
 pub(super) fn has_parameter(ty: &Type, first: usize) -> bool {
-    let has_parameter = |ty| has_parameter(ty, first);
+    references_parameter(ty, &|index| index >= first)
+}
+
+pub(super) fn references_parameter(ty: &Type, matches: &impl Fn(usize) -> bool) -> bool {
+    let has_parameter = |ty| references_parameter(ty, matches);
     match ty {
         Type::Named { target, arguments } => {
-            matches!(target, TypeTarget::Parameter(index) if *index >= first)
+            matches!(target, TypeTarget::Parameter(index) if matches(*index))
                 || arguments.iter().any(has_parameter)
         }
         Type::Array(element) => has_parameter(element),
@@ -467,7 +567,7 @@ pub(super) fn has_parameter(ty: &Type, first: usize) -> bool {
             parameters.iter().any(has_parameter) || has_parameter(result)
         }
         Type::Union(items) => items.iter().any(has_parameter),
-        Type::Match(ty) => ty.has_parameter(first),
+        Type::Match(ty) => ty.references_parameter(matches),
     }
 }
 
@@ -656,6 +756,45 @@ mod tests {
                 },
             }
         );
+    }
+
+    #[test]
+    fn deferred_lambdas_supply_type_arguments_once_their_inputs_are_known() {
+        let module = parse_from_str(
+            "type Width: {}
+             width: Width
+             apply<I, O>: [[I] O, I] O
+             chain<X, Y, Z>: [[Y] Z, [X] Y, X] Z
+             inferred = apply([x] x, width)
+             explicit = apply<Width, _>([x] x, width)
+             chained = chain([y] y, ([x] (local) { local = x }), width)",
+        )
+        .unwrap();
+        let checked = binding_types(&module);
+        let width = |name: &str| BindingType {
+            name: name.into(),
+            ty: Type::Named {
+                target: TypeTarget::Declaration(TypeId(0)),
+                arguments: vec![],
+            },
+        };
+        assert_eq!(
+            &checked[3..],
+            [width("inferred"), width("explicit"), width("chained")]
+        );
+    }
+
+    #[test]
+    fn a_cycle_between_deferred_lambdas_stays_unresolved() {
+        let module = parse_from_str(
+            "cycle<X, Y>: [[X] Y, [Y] X] X
+             value = cycle([x] x, [y] y)",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "X"
+        ));
     }
 
     #[test]

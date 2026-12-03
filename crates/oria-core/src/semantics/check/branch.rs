@@ -1,6 +1,6 @@
 use super::{
     CheckError, Checker, ExprKind, Type, TypedExpr, collect_alternatives, expression_cursor,
-    generic::{has_parameter, substitute},
+    generic::{has_parameter, references_parameter, substitute},
     is_assignable, same_type,
 };
 use crate::{Cursor, semantics::TypeTarget, syntax};
@@ -29,15 +29,20 @@ impl MatchType {
         &self.upper
     }
 
-    pub(super) fn has_parameter(&self, first: usize) -> bool {
-        has_parameter(&self.upper, first)
-            || self.inputs.iter().any(|ty| has_parameter(ty, first))
+    pub(super) fn references_parameter(&self, matches: &impl Fn(usize) -> bool) -> bool {
+        references_parameter(&self.upper, matches)
+            || self
+                .inputs
+                .iter()
+                .any(|ty| references_parameter(ty, matches))
             || self
                 .patterns
                 .iter()
                 .flatten()
                 .flatten()
-                .any(|ty| has_parameter(ty, first))
+                .any(|ty| references_parameter(ty, matches))
+            || matches!(&self.projection, Projection::Result(types)
+                if types.iter().flatten().any(|ty| references_parameter(ty, matches)))
     }
 
     pub(super) fn substitute(&self, arguments: &[Type]) -> Type {
