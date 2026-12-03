@@ -78,23 +78,23 @@ fn empty_input_returns_an_empty_module() {
 
 #[test]
 fn type_arguments_distinguish_bottom_inference_and_type_expressions() {
-    let source = Source("value = mapIf<Width, !, _>");
+    let source = Source("value = mapIf<_Width, !, _>");
     source.assert_items(vec![ModuleItem::Binding {
         name: source.id(0, "value"),
         parameters: None,
         body: BindingBody::Definition(Expr::Name(NameReference {
             name: source.id(8, "mapIf"),
             type_arguments: Some(vec![
-                TypeArgument::Type(source.ty(14, "Width")),
+                TypeArgument::Type(source.ty(14, "_Width")),
                 TypeArgument::Bottom,
-                TypeArgument::Infer(source.cursor(24)),
+                TypeArgument::Infer(source.cursor(25)),
             ]),
         })),
     }]);
 }
 
 #[test]
-fn bottom_is_allowed_only_as_a_complete_type_argument() {
+fn bottom_and_inference_are_allowed_only_as_complete_type_arguments() {
     for source in [
         "x: !",
         "x: [!] A",
@@ -102,6 +102,8 @@ fn bottom_is_allowed_only_as_a_complete_type_argument() {
         "x: *!",
         "x: Box<A | !>",
         "x: Box<(!)>",
+        "x: Box<A | _>",
+        "x: Box<(_)>",
     ] {
         assert!(parse_from_str(source).is_err(), "{source}");
     }
@@ -1319,6 +1321,7 @@ fn invalid_identifiers_report_the_violated_rule_at_the_word_start() {
     let spelling = "an identifier containing only ASCII letters, digits, or '_'";
     for (text, expected, offset) in [
         ("type 2D", start, 5),
+        ("type _: {}", "an identifier other than '_'", 5),
         ("type A: {} type 9幅", start, 16),
         ("type A;", spelling, 5),
         ("type A-B", spelling, 5),

@@ -2,8 +2,8 @@ use super::attribute::attributed;
 use super::identifier::{IDENTIFIER, QUALIFIED_NAME};
 use super::rule::{
     AMPERSAND, ASTERISK, CLOSE_ANGLE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, EXCLAMATION,
-    OPEN_ANGLE, OPEN_BRACKET, OPEN_PAREN, PIPE, Rule, choice, expecting, list, map, optional,
-    repeated, sequence,
+    OPEN_ANGLE, OPEN_BRACKET, OPEN_PAREN, PIPE, Rule, choice, expecting, keyword, list, map,
+    optional, repeated, sequence,
 };
 use super::util::{delimited, separated};
 use crate::syntax::{ContractRef, NamedType, Type, TypeArgument, TypeParameter};
@@ -59,19 +59,8 @@ pub(super) static TYPE_ARGUMENTS: &dyn Rule<Output = Vec<TypeArgument>> = &list(
     expecting(
         choice([
             &map(EXCLAMATION, |_| TypeArgument::Bottom),
-            &map(&TYPE, |ty| {
-                if let Type::Named(NamedType {
-                    name,
-                    arguments: None,
-                }) = &ty
-                    && let [name] = name.as_slice()
-                    && name.as_str() == "_"
-                {
-                    TypeArgument::Infer(name.cursor.expect("a parsed identifier has a cursor"))
-                } else {
-                    TypeArgument::Type(ty)
-                }
-            }),
+            &map(keyword("_"), TypeArgument::Infer),
+            &map(&TYPE, TypeArgument::Type),
         ]),
         "a type argument",
     ),
