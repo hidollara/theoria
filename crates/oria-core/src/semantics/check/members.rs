@@ -1,4 +1,7 @@
-use super::{CheckError, Checker, ExprKind, LocalBinding, TypedExpr, generic::substitute};
+use super::{
+    CheckError, Checker, ExprKind, LocalBinding, TypedExpr,
+    generic::{CallTypeParameters, substitute},
+};
 use crate::{
     Cursor,
     semantics::{
@@ -18,10 +21,8 @@ pub struct MemberId {
 #[derive(Debug, PartialEq, Eq)]
 pub struct MemberDeclaration {
     pub name: Box<str>,
-    pub type_parameter_count: usize,
+    pub type_parameters: Vec<syntax::TypeParameter>,
     pub ty: Type,
-
-    has_bounds: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -35,6 +36,12 @@ pub(super) struct DeclaredMembers {
 pub struct CheckedTypeDefinition {
     pub parameters: Vec<(ValueId, Type)>,
     pub bindings: Vec<LocalBinding>,
+}
+
+struct ResolvedMember {
+    target: TypedExpr,
+    owner_arguments: Vec<Type>,
+    type_parameters: Vec<syntax::TypeParameter>,
 }
 
 #[derive(Clone, Copy)]
@@ -56,7 +63,6 @@ pub(super) fn collect_members(
     owner_parameters: &[syntax::TypeParameter],
     members: &[syntax::Attributed<syntax::TypeMember>],
     scope: &ModuleScope<'_>,
-
     declarations: &[TypeDeclaration],
 ) -> Result<Vec<MemberDeclaration>, ResolveError> {
     let mut names = HashSet::new();
@@ -84,12 +90,8 @@ pub(super) fn collect_members(
             };
             Ok(MemberDeclaration {
                 name: name.as_str().into(),
-                type_parameter_count: parameters.len(),
+                type_parameters: parameters.to_vec(),
                 ty: resolve_type_with(&member.item.ty, &lookup, scope, declarations)?,
-
-                has_bounds: parameters
-                    .iter()
-                    .any(|parameter| !parameter.bounds.is_empty()),
             })
         })
         .collect()
@@ -239,10 +241,8 @@ impl<'a, 's> Checker<'a, 's> {
             .zip(&bindings)
             .map(|(item, binding)| MemberDeclaration {
                 name: item.item.name.as_str().into(),
-                type_parameter_count: item.item.parameters.as_deref().unwrap_or_default().len(),
+                type_parameters: item.item.parameters.clone().unwrap_or_default(),
                 ty: binding.expr.ty.clone(),
-
-                has_bounds: false,
             })
             .collect();
         let parameters = parameters
@@ -269,6 +269,64 @@ impl<'a, 's> Checker<'a, 's> {
         name: &syntax::NameReference,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        let ResolvedMember {
+            target: mut member,
+            owner_arguments,
+            type_parameters,
+        } = self.member_reference(base, name, cursor)?;
+        let count = type_parameters.len();
+        let arguments = match self.explicit_type_arguments(name, count, cursor)? {
+            Some(arguments) => arguments,
+            None if count == 0 => vec![],
+            None => {
+                return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
+                    name: name.name.as_str().into(),
+                    expected: count,
+                    actual: 0,
+                    cursor,
+                }));
+            }
+        };
+        let substitutions = owner_arguments
+            .into_iter()
+            .chain(arguments.iter().cloned())
+            .collect::<Vec<_>>();
+        member.ty = substitute(&member.ty, &substitutions);
+        let ExprKind::Member { type_arguments, .. } = &mut member.kind else {
+            unreachable!("a member reference has a member kind");
+        };
+        *type_arguments = arguments;
+        Ok(member)
+    }
+
+    pub(super) fn infer_member_call(
+        &mut self,
+        base: &'a syntax::Expr,
+        name: &syntax::NameReference,
+        arguments: &'a [syntax::Expr],
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let member = self.member_reference(base, name, cursor)?;
+        self.infer_instantiated_call(
+            member.target,
+            CallTypeParameters {
+                fixed: &member.owner_arguments,
+                inferred: &member.type_parameters,
+            },
+            name,
+            arguments,
+            expected,
+            cursor,
+        )
+    }
+
+    fn member_reference(
+        &mut self,
+        base: &'a syntax::Expr,
+        name: &syntax::NameReference,
+        cursor: Option<Cursor>,
+    ) -> Result<ResolvedMember, CheckError> {
         let base = self.infer_expr(base, None, cursor)?;
         let Type::Named {
             target: TypeTarget::Declaration(owner),
@@ -301,42 +359,32 @@ impl<'a, 's> Checker<'a, 's> {
                 name: name.name.as_str().into(),
                 cursor,
             })?;
-        if declaration.has_bounds {
+        if declaration
+            .type_parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
+        {
             return Err(CheckError::Unsupported {
                 construct: "members with contract bounds",
                 cursor,
             });
         }
-        let arguments = name.type_arguments.as_deref().unwrap_or_default();
-        if arguments.len() != declaration.type_parameter_count {
-            return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
-                name: name.name.as_str().into(),
-                expected: declaration.type_parameter_count,
-                actual: arguments.len(),
-                cursor,
-            }));
-        }
-        let type_arguments = arguments
-            .iter()
-            .map(|ty| self.resolve_annotation(ty))
-            .collect::<Result<Vec<_>, _>>()?;
-        let substitutions: Vec<_> = owner_arguments
-            .iter()
-            .chain(&type_arguments)
-            .cloned()
-            .collect();
-        let ty = substitute(&declaration.ty, &substitutions);
+        let owner_arguments = owner_arguments.clone();
         let member = MemberId {
             owner: *owner,
             index,
         };
-        Ok(TypedExpr {
-            ty,
-            kind: ExprKind::Member {
-                base: Box::new(base),
-                member,
-                type_arguments,
+        Ok(ResolvedMember {
+            target: TypedExpr {
+                ty: declaration.ty.clone(),
+                kind: ExprKind::Member {
+                    base: Box::new(base),
+                    member,
+                    type_arguments: vec![],
+                },
             },
+            owner_arguments,
+            type_parameters: declaration.type_parameters.clone(),
         })
     }
 }
@@ -348,6 +396,26 @@ mod tests {
         parse_from_str,
         semantics::{CheckedBindingBody, check_bindings},
     };
+
+    #[test]
+    fn a_member_call_infers_its_type_arguments_without_changing_the_receivers() {
+        for declaration in [
+            "type Box<T>: { pick<U>: [U] T }",
+            "type Box<T> = [item: T] { pick<U> = [other: U] item }",
+        ] {
+            let module = parse_from_str(&format!(
+                "type Width: {{}} type Height: {{}}
+                 {declaration}
+                 box: Box<Width> width: Width height: Height
+                 inferred = box.pick(height)
+                 explicit = box.pick<Height>(height)"
+            ))
+            .unwrap();
+            let checked = check_bindings(&module).unwrap();
+            assert_eq!(checked.bindings[3].ty(), checked.bindings[1].ty());
+            assert_eq!(checked.bindings[4].ty(), checked.bindings[1].ty());
+        }
+    }
 
     fn named(index: usize) -> Type {
         Type::Named {

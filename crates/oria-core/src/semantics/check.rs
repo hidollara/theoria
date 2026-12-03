@@ -671,6 +671,13 @@ impl<'a, 's> Checker<'a, 's> {
                 branches,
             } => self.infer_match(arguments, branches, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
+                if let syntax::Expr::Member { base, name } = callee.as_ref()
+                    && !self.value_targets.contains_key(&ptr::from_ref(&name.name))
+                {
+                    let actual = self.infer_member_call(base, name, arguments, expected, cursor)?;
+                    self.check_expected(&actual.ty, expected, cursor)?;
+                    return Ok(actual);
+                }
                 if let syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } =
                     callee.as_ref()
                     && let Some(&target) = self.value_targets.get(&ptr::from_ref(&name.name))

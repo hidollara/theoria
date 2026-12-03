@@ -113,7 +113,7 @@ impl<'a> Checker<'a, '_> {
         ))
     }
 
-    fn explicit_type_arguments(
+    pub(super) fn explicit_type_arguments(
         &self,
         reference: &syntax::NameReference,
         count: usize,
