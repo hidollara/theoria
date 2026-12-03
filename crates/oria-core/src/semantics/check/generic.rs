@@ -268,6 +268,7 @@ impl<'a> Checker<'a, '_> {
                 .map(|_| Candidates::default())
                 .collect();
             let mut deferred = Vec::new();
+            let mut constraints = Vec::new();
             for (index, ((argument, pattern), actual)) in arguments
                 .iter()
                 .zip(parameters)
@@ -275,6 +276,10 @@ impl<'a> Checker<'a, '_> {
                 .enumerate()
             {
                 if !has_parameter(pattern, fixed) {
+                    continue;
+                }
+                if let Some(constraint) = self.lambda_result_constraint(argument, pattern, fixed) {
+                    constraints.push(constraint);
                     continue;
                 }
                 match self.infer_expr(argument, None, cursor) {
@@ -315,7 +320,23 @@ impl<'a> Checker<'a, '_> {
             );
             let mut resolved = explicit;
             loop {
+                if !constraints.is_empty() {
+                    let substitutions = PartialSubstitutions::new(type_parameters.fixed, &resolved);
+                    constraints.retain(|constraint| {
+                        if resolved[constraint.target].is_some() {
+                            return false;
+                        }
+                        let Some(ty) = substitutions.resolve(constraint.source) else {
+                            return true;
+                        };
+                        candidates[constraint.target]
+                            .inputs
+                            .push((ty, constraint.cursor.or(cursor)));
+                        false
+                    });
+                }
                 let mut unresolved = None;
+                let mut changed = false;
                 for ((argument, candidates), parameter) in resolved
                     .iter_mut()
                     .zip(&candidates)
@@ -332,6 +353,7 @@ impl<'a> Checker<'a, '_> {
                     ) {
                         Ok(ty) => {
                             *argument = Some(ty);
+                            changed = true;
                         }
                         Err(error) => {
                             unresolved.get_or_insert(error);
@@ -339,6 +361,9 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 let Some(error) = unresolved else { break };
+                if changed && !constraints.is_empty() {
+                    continue;
+                }
                 if self.recheck_generic_arguments(
                     &mut deferred,
                     type_parameters.fixed,
@@ -1015,6 +1040,25 @@ mod tests {
                 "{callee}",
             );
         }
+    }
+
+    #[test]
+    fn a_nested_callback_result_can_depend_on_an_outer_callback_parameter() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             a: A
+             b: B
+             apply<I, J, O>: [[I] [J] O, I, J] O
+             value = apply([x] [y] x, a, b)",
+        )
+        .unwrap();
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[3].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(0)),
+                arguments: vec![],
+            }
+        );
     }
 
     #[test]
