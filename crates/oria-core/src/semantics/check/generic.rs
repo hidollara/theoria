@@ -1,6 +1,6 @@
 use super::{
-    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, called_lambda, expression_cursor,
-    inference::intersect, is_assignable, same_type, upper_bound,
+    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, called_lambda, collect_alternatives,
+    expression_cursor, inference::intersect, is_assignable, same_type, upper_bound,
 };
 use crate::{
     Cursor,
@@ -14,6 +14,41 @@ struct Candidates {
     inputs: Vec<(Type, Option<Cursor>)>,
     provisional: Vec<Type>,
     result: Vec<Type>,
+}
+
+struct PartialSubstitutions<'a> {
+    fixed: usize,
+    inferred: &'a [Option<Type>],
+    arguments: Vec<Type>,
+}
+
+impl<'a> PartialSubstitutions<'a> {
+    fn new(fixed: &[Type], inferred: &'a [Option<Type>]) -> Self {
+        let arguments = fixed
+            .iter()
+            .cloned()
+            .chain(inferred.iter().enumerate().map(|(index, ty)| {
+                ty.clone().unwrap_or(Type::Named {
+                    target: TypeTarget::Parameter(fixed.len() + index),
+                    arguments: vec![],
+                })
+            }))
+            .collect();
+        Self {
+            fixed: fixed.len(),
+            inferred,
+            arguments,
+        }
+    }
+
+    fn is_unresolved(&self, index: usize) -> bool {
+        index >= self.fixed && self.inferred[index - self.fixed].is_none()
+    }
+
+    fn resolve(&self, ty: &Type) -> Option<Type> {
+        (!references_parameter(ty, &|index| self.is_unresolved(index)))
+            .then(|| substitute(ty, &self.arguments))
+    }
 }
 
 pub(super) struct CallTypeParameters<'a> {
@@ -233,8 +268,11 @@ impl<'a> Checker<'a, '_> {
                 .map(|_| Candidates::default())
                 .collect();
             let mut deferred = Vec::new();
-            for ((argument, pattern), actual) in
-                arguments.iter().zip(parameters).zip(&mut actual_arguments)
+            for (index, ((argument, pattern), actual)) in arguments
+                .iter()
+                .zip(parameters)
+                .zip(&mut actual_arguments)
+                .enumerate()
             {
                 if !has_parameter(pattern, fixed) {
                     continue;
@@ -255,7 +293,9 @@ impl<'a> Checker<'a, '_> {
                             *actual = Some(expr);
                         }
                     }
-                    Err(error) if error.needs_expected_type() => deferred.push((argument, pattern)),
+                    Err(error) if error.needs_expected_type() => {
+                        deferred.push((index, argument, pattern));
+                    }
                     Err(error) => return Err(error),
                 }
             }
@@ -299,13 +339,23 @@ impl<'a> Checker<'a, '_> {
                     }
                 }
                 let Some(error) = unresolved else { break };
-                if !self.recheck_generic_arguments(
+                if self.recheck_generic_arguments(
                     &mut deferred,
                     type_parameters.fixed,
                     &resolved,
                     &mut candidates,
+                    &mut actual_arguments,
                     cursor,
                 )? {
+                    continue;
+                }
+                if !add_residual_candidates(
+                    parameters,
+                    &actual_arguments,
+                    &PartialSubstitutions::new(type_parameters.fixed, &resolved),
+                    &mut candidates,
+                    cursor,
+                ) {
                     return Err(error);
                 }
             }
@@ -354,32 +404,18 @@ impl<'a> Checker<'a, '_> {
 
     fn recheck_generic_arguments(
         &mut self,
-        deferred: &mut Vec<(&'a syntax::Expr, &Type)>,
+        deferred: &mut Vec<(usize, &'a syntax::Expr, &Type)>,
         fixed: &[Type],
         resolved: &[Option<Type>],
         candidates: &mut [Candidates],
+        actual_arguments: &mut [Option<TypedExpr>],
         cursor: Option<Cursor>,
     ) -> Result<bool, CheckError> {
-        let is_unresolved =
-            |index: usize| index >= fixed.len() && resolved[index - fixed.len()].is_none();
-        let substitutions: Vec<_> = fixed
-            .iter()
-            .cloned()
-            .chain(resolved.iter().enumerate().map(|(index, ty)| {
-                ty.clone().unwrap_or(Type::Named {
-                    target: TypeTarget::Parameter(fixed.len() + index),
-                    arguments: vec![],
-                })
-            }))
-            .collect();
-        let resolve = |pattern: &Type| {
-            (!references_parameter(pattern, &is_unresolved))
-                .then(|| substitute(pattern, &substitutions))
-        };
+        let substitutions = PartialSubstitutions::new(fixed, resolved);
         let mut found = false;
         let mut pending = Vec::new();
-        for (argument, pattern) in deferred.drain(..) {
-            if !references_parameter(pattern, &is_unresolved) {
+        for (index, argument, pattern) in deferred.drain(..) {
+            if !references_parameter(pattern, &|index| substitutions.is_unresolved(index)) {
                 continue;
             }
             let (Some(lambda), Type::Function { parameters, result }) =
@@ -398,13 +434,13 @@ impl<'a> Checker<'a, '_> {
             let mut informative = false;
             for (hint, parameter) in hints.iter_mut().zip(parameters) {
                 if hint.is_none() {
-                    *hint = resolve(parameter);
+                    *hint = substitutions.resolve(parameter);
                     informative |= hint.is_some();
                 }
             }
-            let expected_result = resolve(result);
+            let expected_result = substitutions.resolve(result);
             if !informative && expected_result.is_none() {
-                pending.push((argument, pattern));
+                pending.push((index, argument, pattern));
                 continue;
             }
             let cursor = expression_cursor(argument).or(cursor);
@@ -424,8 +460,13 @@ impl<'a> Checker<'a, '_> {
                             candidates[index].inputs.push((ty.clone(), cursor));
                         }
                     }
+                    if !provisional {
+                        actual_arguments[index] = Some(expr);
+                    }
                 }
-                Err(error) if error.needs_expected_type() => pending.push((argument, pattern)),
+                Err(error) if error.needs_expected_type() => {
+                    pending.push((index, argument, pattern))
+                }
                 Err(error) => return Err(error),
             }
         }
@@ -501,23 +542,102 @@ impl<'a> Checker<'a, '_> {
     }
 }
 
+fn add_residual_candidates(
+    parameters: &[Type],
+    actual_arguments: &[Option<TypedExpr>],
+    substitutions: &PartialSubstitutions<'_>,
+    candidates: &mut [Candidates],
+    cursor: Option<Cursor>,
+) -> bool {
+    let mut residuals = vec![None::<Vec<Type>>; candidates.len()];
+    for (pattern, actual) in parameters.iter().zip(actual_arguments) {
+        let Some(actual) = actual else { continue };
+        match_type_parts(pattern, &actual.ty, &mut |pattern, actual| {
+            let Type::Union(arms) = pattern else { return };
+            let mut fixed = Vec::new();
+            let mut open = Vec::new();
+            let mut alternatives = Vec::new();
+            for arm in arms {
+                collect_alternatives(&mut alternatives, arm.clone());
+            }
+            for arm in &alternatives {
+                if let Some(ty) = substitutions.resolve(arm) {
+                    collect_alternatives(&mut fixed, ty);
+                } else if let Type::Named {
+                    target: TypeTarget::Parameter(index),
+                    ..
+                } = arm
+                {
+                    open.push(index - substitutions.fixed);
+                } else {
+                    return;
+                }
+            }
+            if open.is_empty() {
+                return;
+            }
+            let mut alternatives = Vec::new();
+            collect_alternatives(&mut alternatives, actual.clone());
+            let has_fixed = !fixed.is_empty();
+            let covered = Type::Union(fixed);
+            alternatives.retain(|ty| !is_assignable(ty, &covered));
+            if has_fixed
+                && !alternatives.is_empty()
+                && (has_parameter(&covered, 0)
+                    || alternatives.iter().any(|ty| has_parameter(ty, 0)))
+            {
+                // A caller's type parameter can overlap the fixed arms after specialization.
+                return;
+            }
+            for index in open {
+                let residual = residuals[index].get_or_insert_with(Vec::new);
+                for ty in &alternatives {
+                    collect_alternatives(residual, ty.clone());
+                }
+            }
+        });
+    }
+    let mut changed = false;
+    for (residual, candidates) in residuals.into_iter().zip(candidates) {
+        if let Some(residual) = residual {
+            let ty = match residual.as_slice() {
+                [ty] => ty.clone(),
+                _ => Type::Union(residual),
+            };
+            if !candidates
+                .inputs
+                .iter()
+                .any(|(input, _)| same_type(input, &ty))
+            {
+                candidates.inputs.push((ty, cursor));
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn collect_candidates<'a>(
     pattern: &Type,
     known: &'a Type,
     first: usize,
     candidates: &mut Vec<(usize, &'a Type)>,
 ) {
-    match (pattern, known) {
-        (
-            Type::Named {
-                target: TypeTarget::Parameter(index),
-                ..
-            },
-            _,
-        ) if *index >= first => candidates.push((*index - first, known)),
-        (Type::Array(left), Type::Array(right)) => {
-            collect_candidates(left, right, first, candidates)
+    match_type_parts(pattern, known, &mut |pattern, known| {
+        if let Type::Named {
+            target: TypeTarget::Parameter(index),
+            ..
+        } = pattern
+            && *index >= first
+        {
+            candidates.push((*index - first, known));
         }
+    });
+}
+
+fn match_type_parts<'a>(pattern: &Type, known: &'a Type, visit: &mut impl FnMut(&Type, &'a Type)) {
+    match (pattern, known) {
+        (Type::Array(left), Type::Array(right)) => match_type_parts(left, right, visit),
         (
             Type::Named {
                 target: left,
@@ -527,9 +647,12 @@ fn collect_candidates<'a>(
                 target: right,
                 arguments: right_arguments,
             },
-        ) if left == right && left_arguments.len() == right_arguments.len() => {
+        ) if left == right
+            && !matches!(left, TypeTarget::Parameter(_))
+            && left_arguments.len() == right_arguments.len() =>
+        {
             for (pattern, known) in left_arguments.iter().zip(right_arguments) {
-                collect_candidates(pattern, known, first, candidates);
+                match_type_parts(pattern, known, visit);
             }
         }
         (
@@ -543,11 +666,11 @@ fn collect_candidates<'a>(
             },
         ) if left.len() == right.len() => {
             for (pattern, known) in left.iter().zip(right) {
-                collect_candidates(pattern, known, first, candidates);
+                match_type_parts(pattern, known, visit);
             }
-            collect_candidates(left_result, right_result, first, candidates);
+            match_type_parts(left_result, right_result, visit);
         }
-        _ => {}
+        _ => visit(pattern, known),
     }
 }
 
@@ -680,6 +803,96 @@ mod tests {
                 arguments: vec![],
             }
         );
+    }
+
+    #[test]
+    fn union_remainders_exclude_concrete_and_inferred_fixed_arms() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type Z: {}
+             a: A
+             ab: A | B
+             toZ: [A] Z
+             rest<R>: [A | R] R
+             mapIf<T, Rest, Out> = [value: T | Rest, map: [T] Out]
+                 ?(value)[[hit: T] map(hit), [rest] rest]
+             remainder = rest(ab)
+             empty = rest(a)
+             mapped = mapIf(ab, toZ)
+             mappedAll = mapIf(a, toZ)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let named = |id| Type::Named {
+            target: TypeTarget::Declaration(TypeId(id)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            checked.bindings[5..]
+                .iter()
+                .map(|binding| binding.ty().clone())
+                .collect::<Vec<_>>(),
+            [
+                named(1),
+                Type::Union(vec![]),
+                Type::Union(vec![named(2), named(1)]),
+                named(2)
+            ]
+        );
+    }
+
+    #[test]
+    fn all_open_union_arms_receive_the_same_residual() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             type Pair<T, U>: {}
+             ab: A | B
+             pair<T, U>: [A | T | U] Pair<T, U>
+             value = pair(ab)",
+        )
+        .unwrap();
+        let b = Type::Named {
+            target: TypeTarget::Declaration(TypeId(1)),
+            arguments: vec![],
+        };
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[2].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(2)),
+                arguments: vec![b.clone(), b],
+            }
+        );
+    }
+
+    #[test]
+    fn a_deferred_lambda_can_supply_the_input_union() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             ab: A | B
+             use<T, Rest>: [[T] A | Rest, T] Rest
+             value = use([x] ab, ab)",
+        )
+        .unwrap();
+        assert_eq!(
+            check_bindings(&module).unwrap().bindings[2].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(1)),
+                arguments: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn a_caller_type_parameter_is_not_treated_as_disjoint_from_fixed_arms() {
+        let module = parse_from_str(
+            "type A: {}
+             rest<R>: [A | R] R
+             outer<T> = [x: T] rest(x)",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "R"
+        ));
     }
 
     #[test]
