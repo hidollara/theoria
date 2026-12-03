@@ -862,6 +862,7 @@ impl<'a, 's> Checker<'a, 's> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        let expected = unique_expected(expected, |ty| matches!(ty, Type::Function { .. }));
         let (expected_parameters, expected_result) = match expected {
             Some(Type::Function { parameters, result }) => {
                 if parameters.len() != lambda.parameters.len() {
@@ -983,7 +984,9 @@ impl<'a, 's> Checker<'a, 's> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        if let Some(Type::Array(element)) = expected {
+        if let Some(Type::Array(element)) =
+            unique_expected(expected, |ty| matches!(ty, Type::Array(_)))
+        {
             let items = self.check_each(items, |checker, item| {
                 checker.infer_expr(item, Some(element), cursor)
             })?;
@@ -1051,6 +1054,26 @@ fn called_lambda(expr: &syntax::Expr) -> Option<&syntax::Lambda> {
         }
         _ => None,
     }
+}
+
+fn unique_expected(expected: Option<&Type>, matches: impl Fn(&Type) -> bool) -> Option<&Type> {
+    fn collect<'a>(
+        ty: &'a Type,
+        matches: &impl Fn(&Type) -> bool,
+        found: &mut Option<&'a Type>,
+    ) -> bool {
+        if let Type::Union(items) = ty {
+            items.iter().all(|item| collect(item, matches, found))
+        } else if matches(ty) {
+            same_type(found.get_or_insert(ty), ty)
+        } else {
+            true
+        }
+    }
+    let mut found = None;
+    collect(expected?, &matches, &mut found)
+        .then_some(found)
+        .flatten()
 }
 
 fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
@@ -1168,6 +1191,29 @@ mod tests {
             Type::Named {
                 target: TypeTarget::Declaration(TypeId(0)),
                 arguments: vec![],
+            },
+        );
+    }
+
+    #[test]
+    fn a_unique_array_alternative_supplies_a_literal_type() {
+        let module = parse_from_str("type A: {} type B: {} value = *(): (*A | (B | *A))").unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let CheckedBindingBody::Definition(TypedExpr {
+            kind: ExprKind::Ascribed(array),
+            ..
+        }) = &checked.bindings[0].body
+        else {
+            panic!("expected an ascribed array");
+        };
+        assert_eq!(
+            **array,
+            TypedExpr {
+                ty: Type::Array(Box::new(Type::Named {
+                    target: TypeTarget::Declaration(TypeId(0)),
+                    arguments: vec![],
+                })),
+                kind: ExprKind::Array(vec![]),
             },
         );
     }
