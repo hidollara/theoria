@@ -1,3 +1,4 @@
+mod branch;
 mod generic;
 mod inference;
 mod members;
@@ -17,6 +18,7 @@ pub struct CheckedBindings {
     declarations: Vec<TypeDeclaration>,
     members: Vec<Option<DeclaredMembers>>,
     pub bindings: Vec<CheckedBinding>,
+    pub warnings: Vec<CheckWarning>,
 }
 
 impl CheckedBindings {
@@ -68,6 +70,52 @@ pub struct TypedExpr {
     pub kind: ExprKind,
 }
 
+impl TypedExpr {
+    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
+        let children = match &self.kind {
+            ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
+            ExprKind::Member { base: inner, .. }
+            | ExprKind::Ascribed(inner)
+            | ExprKind::Lambda { body: inner, .. } => {
+                inner.collect_warnings(warnings);
+                return;
+            }
+            ExprKind::Body { result, bindings } => {
+                result.collect_warnings(warnings);
+                for binding in bindings {
+                    binding.expr.collect_warnings(warnings);
+                }
+                return;
+            }
+            ExprKind::Call {
+                callee, arguments, ..
+            } => {
+                callee.collect_warnings(warnings);
+                arguments
+            }
+            ExprKind::Match {
+                arguments,
+                branches,
+                unreachable_branches,
+            } => {
+                for argument in arguments {
+                    argument.collect_warnings(warnings);
+                }
+                warnings.extend(
+                    unreachable_branches
+                        .iter()
+                        .map(|&cursor| CheckWarning::UnreachableBranch { cursor }),
+                );
+                branches
+            }
+            ExprKind::Array(items) => items,
+        };
+        for child in children {
+            child.collect_warnings(warnings);
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct LocalBinding {
     pub id: ValueId,
@@ -98,6 +146,24 @@ pub enum ExprKind {
         type_arguments: Vec<Type>,
         arguments: Vec<TypedExpr>,
     },
+    Match {
+        arguments: Vec<TypedExpr>,
+        branches: Vec<TypedExpr>,
+        unreachable_branches: Vec<Option<Cursor>>,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CheckWarning {
+    UnreachableBranch { cursor: Option<Cursor> },
+}
+
+impl fmt::Display for CheckWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnreachableBranch { .. } => f.write_str("unreachable match branch"),
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -119,6 +185,10 @@ pub enum CheckError {
     ArgumentCount {
         expected: usize,
         actual: usize,
+        cursor: Option<Cursor>,
+    },
+    UncoveredMatchInputs {
+        inputs: Vec<String>,
         cursor: Option<Cursor>,
     },
     TypeMismatch {
@@ -180,6 +250,9 @@ impl fmt::Display for CheckError {
                 expected, actual, ..
             } => {
                 write!(f, "expected {expected} arguments, got {actual}")
+            }
+            Self::UncoveredMatchInputs { inputs, .. } => {
+                write!(f, "no branch covers ({})", inputs.join(", "))
             }
             Self::TypeMismatch {
                 expected, actual, ..
@@ -288,6 +361,22 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
             checker.infer_binding(ValueId(index), binding.name.cursor)?;
         }
     }
+    // Inference may check an expression more than once. Report only the final trees.
+    let mut warnings = Vec::new();
+    for binding in &checker.bindings {
+        if let State::Checked(expr) = &binding.state {
+            expr.collect_warnings(&mut warnings);
+        }
+    }
+    for state in checker.members.iter().flatten() {
+        if let MemberState::Checked(members) = state
+            && let Some(definition) = &members.definition
+        {
+            for binding in &definition.bindings {
+                binding.expr.collect_warnings(&mut warnings);
+            }
+        }
+    }
     let bindings = checker
         .bindings
         .into_iter()
@@ -312,6 +401,7 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         declarations,
         members,
         bindings,
+        warnings,
     })
 }
 
@@ -552,6 +642,10 @@ impl<'a, 's> Checker<'a, 's> {
             }
             syntax::Expr::Array(items) => self.infer_array(items, expected, cursor)?,
             syntax::Expr::Lambda(lambda) => self.infer_lambda(lambda, expected, cursor)?,
+            syntax::Expr::Match {
+                arguments,
+                branches,
+            } => self.infer_match(arguments, branches, expected, cursor)?,
             syntax::Expr::Call { callee, arguments } => {
                 if let syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } =
                     callee.as_ref()
@@ -617,12 +711,6 @@ impl<'a, 's> Checker<'a, 's> {
             syntax::Expr::Tag(_) => {
                 return Err(CheckError::Unsupported {
                     construct: "tag expressions",
-                    cursor,
-                });
-            }
-            syntax::Expr::Match { .. } => {
-                return Err(CheckError::Unsupported {
-                    construct: "match expressions",
                     cursor,
                 });
             }
@@ -904,6 +992,7 @@ fn expression_cursor(expr: &syntax::Expr) -> Option<Cursor> {
         syntax::Expr::Body(body) => expression_cursor(&body.result),
         syntax::Expr::Ascribed { expr, .. } => expression_cursor(expr),
         syntax::Expr::Tag(tag) => tag.name.as_slice().first().and_then(|name| name.cursor),
+        syntax::Expr::Match { arguments, .. } => arguments.first().and_then(expression_cursor),
         syntax::Expr::Lambda(lambda) => lambda
             .parameters
             .first()

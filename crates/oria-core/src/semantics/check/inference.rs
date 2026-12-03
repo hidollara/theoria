@@ -154,6 +154,14 @@ impl<'a> Checker<'a, '_> {
             ExprKind::Array(items) => items
                 .iter()
                 .any(|item| self.depends_on_parameter_requirements(item)),
+            ExprKind::Match {
+                arguments,
+                branches,
+                ..
+            } => arguments
+                .iter()
+                .chain(branches)
+                .any(|expr| self.depends_on_parameter_requirements(expr)),
             ExprKind::Body { result, bindings } => {
                 self.depends_on_parameter_requirements(result)
                     || bindings.iter().any(|binding| self.depends_on_parameter_requirements(&binding.expr))
