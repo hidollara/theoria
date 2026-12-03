@@ -82,11 +82,7 @@ impl Checker<'_> {
                         *actual = Some(expr);
                     }
                     // The expression can be checked once another argument or the result fixes its type.
-                    Err(
-                        CheckError::CannotInferArrayElement { .. }
-                        | CheckError::CannotInferLambdaParameter { .. }
-                        | CheckError::CannotInferTypeArgument { .. },
-                    ) => {}
+                    Err(error) if error.needs_expected_type() => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -122,22 +118,21 @@ impl Checker<'_> {
             .iter()
             .map(|ty| substitute(ty, &substitutions))
             .collect();
-        let mut checked_arguments = Vec::new();
-        for ((argument, parameter), actual) in
-            arguments.iter().zip(&parameters).zip(actual_arguments)
-        {
-            let checked = if let Some(actual) = actual {
-                self.check_expected(
-                    &actual.ty,
-                    Some(parameter),
-                    expression_cursor(argument).or(cursor),
-                )?;
-                actual
-            } else {
-                self.infer_expr(argument, Some(parameter), cursor)?
-            };
-            checked_arguments.push(checked);
-        }
+        let checked_arguments = self.check_each(
+            arguments.iter().zip(&parameters).zip(actual_arguments),
+            |checker, ((argument, parameter), actual)| {
+                if let Some(actual) = actual {
+                    checker.check_expected(
+                        &actual.ty,
+                        Some(parameter),
+                        expression_cursor(argument).or(cursor),
+                    )?;
+                    Ok(actual)
+                } else {
+                    checker.infer_expr(argument, Some(parameter), cursor)
+                }
+            },
+        )?;
         let result = substitute(&result, &substitutions);
         Ok(TypedExpr {
             ty: result.clone(),
