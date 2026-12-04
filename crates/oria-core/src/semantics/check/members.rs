@@ -239,6 +239,12 @@ impl<'a, 's> Checker<'a, 's> {
             .map(|parameter| self.local_id(&parameter.item.name))
             .collect();
         let mut parameter_types = self.constructor_parameter_types(body)?;
+        if parameter_types.iter().any(Option::is_none)
+            && let Some(inferred) =
+                self.solve_constructor_parameters(&parameters, &parameter_types, body.bindings)?
+        {
+            parameter_types = inferred.into_iter().map(Some).collect();
+        }
         let (_, bindings) = self.check_parameter_scope(
             body.constructor,
             &parameters,

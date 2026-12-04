@@ -1020,6 +1020,15 @@ impl<'a, 's> Checker<'a, 's> {
             });
         }
         let mut parameter_types = self.lambda_annotations(lambda)?;
+        if let Some(inferred) = self
+            .binding_solution
+            .as_ref()
+            .and_then(|solution| solution.lambda_parameters.get(&ptr::from_ref(lambda)))
+        {
+            for (ty, inferred) in parameter_types.iter_mut().zip(inferred) {
+                ty.get_or_insert_with(|| inferred.clone());
+            }
+        }
         for (ty, argument) in parameter_types.iter_mut().zip(arguments) {
             if ty.is_none() {
                 match self.infer_expr(argument, None, cursor) {

@@ -6,9 +6,9 @@ use super::{
     collect_alternatives, contains_match_type, is_assignable, same_type,
 };
 use crate::semantics::TypeId;
-use crate::syntax::{Expr, Identifier, Lambda, NameReference};
+use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ptr,
 };
 
@@ -30,6 +30,7 @@ impl ExprUse {
     }
 }
 
+#[derive(Clone)]
 enum Term {
     Variable,
     Link(TermId),
@@ -44,6 +45,7 @@ enum Term {
     },
 }
 
+#[derive(Clone, Copy)]
 struct Requirement {
     actual: TermId,
     expected: TermId,
@@ -56,6 +58,11 @@ enum Operation<'expr> {
         coverage: Option<Box<MatchCoverage>>,
         present: Vec<bool>,
     },
+    Local {
+        plan: Option<Box<Constraints<'expr>>>,
+        root: TermId,
+        type_parameters: Vec<&'expr crate::syntax::TypeParameter>,
+    },
     Member(&'expr NameReference, bool),
     Call(&'expr [Expr]),
 }
@@ -63,6 +70,19 @@ enum Operation<'expr> {
 struct PendingOperation<'expr> {
     result: TermId,
     operation: Operation<'expr>,
+}
+
+#[derive(Clone, Copy)]
+struct ScopedDefinition<'expr> {
+    syntax: &'expr BindingDefinition,
+    enclosing: usize,
+}
+
+#[derive(Clone)]
+struct LocalScheme {
+    signature: Type,
+    enclosing: usize,
+    parameters: usize,
 }
 
 enum RequirementState {
@@ -87,17 +107,28 @@ struct Bounds {
 #[derive(Default)]
 struct Constraints<'expr> {
     terms: Vec<Term>,
+    frozen_terms: usize,
     equalities: Vec<(TermId, TermId)>,
     requirements: Vec<Requirement>,
     expected: HashMap<*const Expr, Type>,
     local_values: HashMap<ValueId, TermId>,
+    scope_parameters: Vec<TermId>,
     lambda_parameters: HashMap<*const Lambda, Vec<TermId>>,
-    local_definitions: HashMap<ValueId, Option<&'expr Expr>>,
-    array_elements: Vec<TermId>,
+    local_definitions: HashMap<ValueId, Option<ScopedDefinition<'expr>>>,
+    local_schemes: HashMap<ValueId, LocalScheme>,
+    array_items: BTreeMap<TermId, Vec<TermId>>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
     pending_matches: Vec<TermId>,
     pending_operations: Vec<PendingOperation<'expr>>,
     dependency_error: Option<CheckError>,
+}
+
+struct ScopeStart {
+    terms: usize,
+    equalities: usize,
+    requirements: usize,
+    matches: usize,
+    operations: usize,
 }
 
 pub(super) struct BindingSolution {
@@ -107,10 +138,46 @@ pub(super) struct BindingSolution {
     pub(super) lambda_parameters: HashMap<*const Lambda, Vec<Type>>,
 }
 
-impl Checker<'_, '_> {
+impl<'a> Checker<'a, '_> {
+    pub(super) fn solve_constructor_parameters(
+        &mut self,
+        parameters: &[ValueId],
+        annotations: &[Option<Type>],
+        bindings: &'a [Attributed<BindingDefinition>],
+    ) -> Result<Option<Vec<Type>>, CheckError> {
+        let mut constraints = Constraints::default();
+        for (&id, annotation) in parameters.iter().zip(annotations) {
+            let term = if let Some(ty) = annotation {
+                let Some(term) = constraints.type_term(ty, None) else {
+                    return Ok(None);
+                };
+                term
+            } else {
+                constraints.term(Term::Variable)
+            };
+            constraints.local_values.insert(id, term);
+            constraints.scope_parameters.push(term);
+        }
+        let collected = constraints.collect_bindings(self, bindings);
+        if let Some(error) = constraints.dependency_error {
+            return Err(error);
+        }
+        if collected.is_none() {
+            return Ok(None);
+        }
+        let result = constraints.term(Term::Union(vec![]));
+        let root = constraints.term(Term::Function(constraints.scope_parameters.clone(), result));
+        Ok(
+            solve_to_completion(self, constraints, root)?.map(|solution| match solution.ty {
+                Type::Function { parameters, .. } => parameters,
+                _ => unreachable!("constructor parameters were collected as a signature"),
+            }),
+        )
+    }
+
     pub(super) fn solve_expression_constraints(
         &mut self,
-        expr: &Expr,
+        expr: &'a Expr,
         expected: Option<&Type>,
     ) -> Result<Option<BindingSolution>, CheckError> {
         if !self.parameter_requirements.is_empty() {
@@ -146,7 +213,7 @@ impl Checker<'_, '_> {
         signature: &Type,
         fixed: &[Type],
         explicit: &[Option<Type>],
-        arguments: &[Expr],
+        arguments: &'a [Expr],
         expected: Option<&Type>,
     ) -> Result<Option<Vec<Type>>, CheckError> {
         if !self.parameter_requirements.is_empty() {
@@ -185,7 +252,7 @@ impl Checker<'_, '_> {
 impl<'expr> Constraints<'expr> {
     fn solve_application(
         mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         key: *const Identifier,
         root: TermId,
         expected: Option<&Type>,
@@ -206,7 +273,7 @@ impl<'expr> Constraints<'expr> {
 
     fn expression(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         expr: &'expr Expr,
         usage: ExprUse,
     ) -> Option<TermId> {
@@ -224,19 +291,7 @@ impl<'expr> Constraints<'expr> {
                 }
             }
             Expr::Body(body) => {
-                let mut bindings = Vec::new();
-                for binding in body.bindings.iter().flatten() {
-                    let binding = &binding.item;
-                    if binding.parameters.is_some() {
-                        return None;
-                    }
-                    let id = checker.local_id(&binding.name);
-                    self.local_definitions.insert(id, Some(&binding.expr));
-                    bindings.push(id);
-                }
-                for id in bindings {
-                    self.local_definition(checker, id)?;
-                }
+                self.collect_bindings(checker, body.bindings.as_deref().unwrap_or_default())?;
                 self.expression(checker, &body.result, usage)
             }
             Expr::Lambda(lambda) => {
@@ -282,9 +337,32 @@ impl<'expr> Constraints<'expr> {
         }
     }
 
+    fn collect_bindings(
+        &mut self,
+        checker: &mut Checker<'expr, '_>,
+        bindings: &'expr [Attributed<BindingDefinition>],
+    ) -> Option<()> {
+        for binding in bindings {
+            let binding = &binding.item;
+            let id = checker.local_id(&binding.name);
+            self.local_definitions.insert(
+                id,
+                Some(ScopedDefinition {
+                    syntax: binding,
+                    enclosing: checker.type_parameters.len(),
+                }),
+            );
+        }
+        for binding in bindings {
+            let id = checker.local_id(&binding.item.name);
+            self.local_definition(checker, id)?;
+        }
+        Some(())
+    }
+
     fn match_expression(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         arguments: &'expr [Expr],
         branches: &'expr [Lambda],
         usage: ExprUse,
@@ -305,7 +383,7 @@ impl<'expr> Constraints<'expr> {
 
     fn collect_branch_results(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         inputs: &[Type],
         branches: &'expr [Lambda],
         usage: ExprUse,
@@ -353,7 +431,7 @@ impl<'expr> Constraints<'expr> {
         }
     }
 
-    fn resolve_operations(&mut self, checker: &mut Checker<'_, '_>) -> Option<bool> {
+    fn resolve_operations(&mut self, checker: &mut Checker<'expr, '_>) -> Option<bool> {
         let mut changed = false;
         for mut pending in std::mem::take(&mut self.pending_operations) {
             let Term::Pending(terms) = &self.terms[pending.result] else {
@@ -378,6 +456,34 @@ impl<'expr> Constraints<'expr> {
                             .expect("a pending projection has coverage")
                             .result(results);
                         Some(self.type_term(&ty, None)?)
+                    } else {
+                        None
+                    }
+                }
+                Operation::Local {
+                    plan,
+                    root,
+                    type_parameters,
+                } => {
+                    if let Some(captures) = self.branch_inputs(terms) {
+                        let mut plan = *plan.take().expect("a pending local definition has a plan");
+                        for (&captured, ty) in terms.iter().zip(captures) {
+                            let term = plan.type_term(&ty, None)?;
+                            plan.terms[captured] = Term::Link(term);
+                        }
+                        let enclosing = std::mem::replace(
+                            &mut checker.type_parameters,
+                            std::mem::take(type_parameters),
+                        );
+                        let solution = solve_to_completion(checker, plan, *root);
+                        checker.type_parameters = enclosing;
+                        match solution {
+                            Ok(solution) => Some(self.type_term(&solution?.ty, None)?),
+                            Err(error) => {
+                                self.dependency_error = Some(error);
+                                return None;
+                            }
+                        }
                     } else {
                         None
                     }
@@ -431,7 +537,7 @@ impl<'expr> Constraints<'expr> {
 
     fn call(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         callee: TermId,
         arguments: &'expr [Expr],
     ) -> Option<TermId> {
@@ -475,44 +581,227 @@ impl<'expr> Constraints<'expr> {
 
     fn array(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         items: &'expr [Expr],
         usage: ExprUse,
     ) -> Option<TermId> {
         let element = self.term(Term::Variable);
-        self.array_elements.push(element);
+        let mut item_types = Vec::new();
         for item in items {
             let actual = self.expression(checker, item, usage)?;
+            item_types.push(actual);
             self.requirements.push(Requirement {
                 actual,
                 expected: element,
                 expression: Some(ptr::from_ref(item)),
             });
         }
+        self.array_items.insert(element, item_types);
         Some(self.term(Term::Array(element)))
     }
 
-    fn local_definition(&mut self, checker: &mut Checker<'_, '_>, id: ValueId) -> Option<TermId> {
+    fn local_definition(
+        &mut self,
+        checker: &mut Checker<'expr, '_>,
+        id: ValueId,
+    ) -> Option<TermId> {
         if let Some(&ty) = self.local_values.get(&id) {
             return Some(ty);
         }
         let definition = self.local_definitions.get_mut(&id)?.take()?;
-        let start = self.terms.len();
-        let ty = self.expression(checker, definition, ExprUse::Value)?;
-        if self.terms[start..]
+        let parameters = definition.syntax.parameters.as_deref().unwrap_or_default();
+        if parameters
             .iter()
-            .any(|term| matches!(term, Term::Variable | Term::Pending(_)))
+            .any(|parameter| !parameter.bounds.is_empty())
         {
-            // A local definition with its own unknowns must be solved separately.
             return None;
+        }
+        let start = ScopeStart {
+            terms: self.terms.len(),
+            equalities: self.equalities.len(),
+            requirements: self.requirements.len(),
+            matches: self.pending_matches.len(),
+            operations: self.pending_operations.len(),
+        };
+        let values = self.local_values.clone();
+        let definitions = self.local_definitions.clone();
+        let schemes = self.local_schemes.clone();
+        let type_parameters = checker.type_parameters[..definition.enclosing]
+            .iter()
+            .copied()
+            .chain(parameters)
+            .collect();
+        let enclosing = std::mem::replace(&mut checker.type_parameters, type_parameters);
+        let ty = self.expression(checker, &definition.syntax.expr, ExprUse::Value);
+        let Some(mut ty) = ty else {
+            checker.type_parameters = enclosing;
+            return None;
+        };
+        if !parameters.is_empty()
+            || self.terms[start.terms..]
+                .iter()
+                .any(|term| matches!(term, Term::Variable | Term::Pending(_)))
+        {
+            let isolated = self.isolate_definition(start);
+            self.local_values = values;
+            self.local_definitions = definitions;
+            self.local_schemes = schemes;
+            let captures = isolated.unresolved_captures(ty);
+            if !captures.is_empty() && parameters.is_empty() {
+                if let Some(requirements) = isolated.capture_requirements(checker, ty, &captures) {
+                    for (&actual, requirement) in captures.iter().zip(requirements) {
+                        if let Some(expected) = self.type_term(&requirement, None) {
+                            self.requirements.push(Requirement {
+                                actual,
+                                expected,
+                                expression: None,
+                            });
+                        }
+                    }
+                }
+                let type_parameters = std::mem::replace(&mut checker.type_parameters, enclosing);
+                ty = self.defer(
+                    captures,
+                    Operation::Local {
+                        plan: Some(Box::new(isolated)),
+                        root: ty,
+                        type_parameters,
+                    },
+                );
+                self.local_values.insert(id, ty);
+                return Some(ty);
+            }
+            let result = solve_to_completion(checker, isolated, ty);
+            checker.type_parameters = enclosing;
+            let result = match result {
+                Ok(solution) => solution?,
+                Err(error) => {
+                    self.dependency_error = Some(error);
+                    return None;
+                }
+            };
+            ty = self.type_term(&result.ty, None)?;
+            if !parameters.is_empty() {
+                self.local_schemes.insert(
+                    id,
+                    LocalScheme {
+                        signature: result.ty,
+                        enclosing: definition.enclosing,
+                        parameters: parameters.len(),
+                    },
+                );
+            }
+        } else {
+            checker.type_parameters = enclosing;
         }
         self.local_values.insert(id, ty);
         Some(ty)
     }
 
+    fn capture_requirements(
+        &self,
+        checker: &mut Checker<'expr, '_>,
+        result: TermId,
+        captures: &[TermId],
+    ) -> Option<Vec<Type>> {
+        if !self.pending_operations.is_empty() {
+            return None;
+        }
+        let mut probe = Self {
+            terms: self.terms.clone(),
+            equalities: self.equalities.clone(),
+            requirements: self.requirements.clone(),
+            scope_parameters: captures.to_vec(),
+            lambda_parameters: self.lambda_parameters.clone(),
+            applications: self.applications.clone(),
+            array_items: self.array_items.clone(),
+            pending_matches: self.pending_matches.clone(),
+            ..Self::default()
+        };
+        let root = probe.term(Term::Function(captures.to_vec(), result));
+        match solve_to_completion(checker, probe, root).ok()??.ty {
+            Type::Function { parameters, .. } => Some(parameters),
+            _ => unreachable!("capture requirements were collected as a signature"),
+        }
+    }
+
+    fn unresolved_captures(&self, root: TermId) -> Vec<TermId> {
+        let mut captures = BTreeSet::new();
+        let mut record = |id| {
+            if id < self.frozen_terms && self.concrete_type(id).is_none() {
+                captures.insert(id);
+            }
+        };
+        record(root);
+        for &(left, right) in &self.equalities {
+            record(left);
+            record(right);
+        }
+        for requirement in &self.requirements {
+            record(requirement.actual);
+            record(requirement.expected);
+        }
+        for term in &self.terms[self.frozen_terms..] {
+            match term {
+                Term::Link(id) | Term::Array(id) => record(*id),
+                Term::Named(_, arguments) | Term::Union(arguments) | Term::Pending(arguments) => {
+                    arguments.iter().copied().for_each(&mut record);
+                }
+                Term::Function(parameters, result) => {
+                    parameters.iter().copied().for_each(&mut record);
+                    record(*result);
+                }
+                Term::Match { arguments, .. } => {
+                    arguments
+                        .iter()
+                        .flatten()
+                        .flatten()
+                        .copied()
+                        .for_each(&mut record);
+                }
+                Term::Variable => {}
+            }
+        }
+        captures.into_iter().collect()
+    }
+
+    fn isolate_definition(&mut self, start: ScopeStart) -> Self {
+        let mut applications = HashMap::new();
+        self.applications.retain(|&name, terms| {
+            let outside = terms.iter().all(|&term| term < start.terms);
+            if !outside {
+                applications.insert(name, terms.clone());
+            }
+            outside
+        });
+        let mut lambda_parameters = HashMap::new();
+        self.lambda_parameters.retain(|&lambda, terms| {
+            let outside = terms.iter().all(|&term| term < start.terms);
+            if !outside {
+                lambda_parameters.insert(lambda, terms.clone());
+            }
+            outside
+        });
+        Self {
+            terms: self.terms.clone(),
+            frozen_terms: start.terms,
+            equalities: self.equalities.split_off(start.equalities),
+            requirements: self.requirements.split_off(start.requirements),
+            local_values: self.local_values.clone(),
+            local_definitions: self.local_definitions.clone(),
+            local_schemes: self.local_schemes.clone(),
+            lambda_parameters,
+            applications,
+            array_items: self.array_items.split_off(&start.terms),
+            pending_matches: self.pending_matches.split_off(start.matches),
+            pending_operations: self.pending_operations.split_off(start.operations),
+            ..Self::default()
+        }
+    }
+
     fn reference(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         reference: &NameReference,
         called: bool,
     ) -> Option<TermId> {
@@ -533,10 +822,24 @@ impl<'expr> Constraints<'expr> {
                 );
             }
         };
-        if reference.type_arguments.is_none() {
-            if self.local_definitions.contains_key(&id) {
-                return self.local_definition(checker, id);
+        if self.local_definitions.contains_key(&id) {
+            let ty = self.local_definition(checker, id)?;
+            if let Some(scheme) = self.local_schemes.get(&id).cloned() {
+                let fixed = (0..scheme.enclosing)
+                    .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
+                    .collect();
+                return self.reference_type(
+                    checker,
+                    reference,
+                    &scheme.signature,
+                    fixed,
+                    scheme.parameters,
+                    called,
+                );
             }
+            return reference.type_arguments.is_none().then_some(ty);
+        }
+        if reference.type_arguments.is_none() {
             if let Some(&ty) = self.local_values.get(&id) {
                 return Some(ty);
             }
@@ -589,7 +892,7 @@ impl<'expr> Constraints<'expr> {
 
     fn member(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         receiver: TermId,
         name: &NameReference,
         called: bool,
@@ -606,7 +909,7 @@ impl<'expr> Constraints<'expr> {
 
     fn reference_type(
         &mut self,
-        checker: &Checker<'_, '_>,
+        checker: &Checker<'expr, '_>,
         reference: &NameReference,
         signature: &Type,
         fixed: Vec<TermId>,
@@ -774,11 +1077,13 @@ impl<'expr> Constraints<'expr> {
                 (Term::Pending(_), _) | (_, Term::Pending(_)) => {
                     unresolved.push((left, right));
                 }
-                (Term::Variable, _) if !self.contains(right, left) => {
+                (Term::Variable, _) if left >= self.frozen_terms && !self.contains(right, left) => {
                     self.terms[left] = Term::Link(right);
                     on_link(left);
                 }
-                (_, Term::Variable) if !self.contains(left, right) => {
+                (_, Term::Variable)
+                    if right >= self.frozen_terms && !self.contains(left, right) =>
+                {
                     self.terms[right] = Term::Link(left);
                     on_link(right);
                 }
@@ -810,7 +1115,7 @@ impl<'expr> Constraints<'expr> {
 
     fn step(
         &mut self,
-        checker: &mut Checker<'_, '_>,
+        checker: &mut Checker<'expr, '_>,
         root: TermId,
     ) -> Result<SolveStep, CheckError> {
         let branches = self.resolve_operations(checker);
@@ -1048,38 +1353,93 @@ impl<'expr> Constraints<'expr> {
                 break;
             }
         }
-        let mut changed = false;
+        let mut provisional = BTreeMap::<TermId, Vec<Type>>::new();
+        for (source, target) in &links {
+            let generic = self
+                .applications
+                .values()
+                .flatten()
+                .any(|&argument| self.representative(argument) == *target);
+            if generic
+                && bounds
+                    .get(target)
+                    .is_none_or(|bounds| bounds.lower.is_empty())
+                && let Some(source) = bounds.get(source)
+            {
+                add_bounds(
+                    provisional.entry(*target).or_default(),
+                    source.upper.clone(),
+                );
+            }
+        }
+        for (&target, types) in &provisional {
+            let mut allowed = types.clone();
+            if let Some(target) = bounds.get(&target) {
+                add_bounds(&mut allowed, target.upper.clone());
+            }
+            if let Some(candidate) = intersect(&allowed) {
+                add_bounds(
+                    &mut bounds.entry(target).or_default().upper,
+                    vec![candidate.clone()],
+                );
+                for &(source, destination) in &links {
+                    if destination == target {
+                        add_bounds(
+                            &mut bounds.entry(source).or_default().upper,
+                            vec![candidate.clone()],
+                        );
+                    }
+                }
+            }
+        }
+        let mut from_inputs = Vec::new();
+        let mut from_expectations = Vec::new();
         for (variable, bounds) in bounds {
-            let array_element = self
-                .array_elements
+            let array_items = self
+                .array_items
                 .iter()
-                .any(|&id| self.representative(id) == variable);
+                .filter(|&(&id, _)| self.representative(id) == variable)
+                .flat_map(|(_, items)| items.iter().copied())
+                .collect::<Vec<_>>();
             let parameter = self
                 .lambda_parameters
                 .values()
                 .flatten()
+                .chain(&self.scope_parameters)
                 .any(|&id| self.representative(id) == variable);
-            let fits = |ty| {
+            let fits = |ty: &Type| {
                 bounds.lower.iter().all(|lower| is_assignable(lower, ty))
                     && bounds.upper.iter().all(|upper| is_assignable(ty, upper))
             };
-            let candidate = if array_element && !bounds.lower.is_empty() {
+            let from_lower = if !array_items.is_empty() {
                 let mut alternatives = Vec::new();
-                for ty in &bounds.lower {
-                    collect_alternatives(&mut alternatives, ty.clone());
+                if let Some(items) = self.branch_inputs(&array_items) {
+                    for ty in items {
+                        collect_alternatives(&mut alternatives, ty);
+                    }
+                    Some(union_type(alternatives))
+                } else {
+                    None
                 }
-                Some(union_type(alternatives))
-            } else if let Some(ty) = bounds.lower.iter().find(|ty| fits(ty)) {
-                Some(ty.clone())
             } else {
-                intersect(&bounds.upper).filter(|ty| {
-                    parameter || !matches!(ty, Type::Union(_)) || !bounds.lower.is_empty()
-                })
+                bounds.lower.iter().find(|ty| fits(ty)).cloned()
             };
-            if let Some(candidate) = candidate
-                && fits(&candidate)
-                && let Some(term) = self.type_term(&candidate, None)
-            {
+            if let Some(candidate) = from_lower.filter(|ty| fits(ty)) {
+                from_inputs.push((variable, candidate));
+            } else if let Some(candidate) = intersect(&bounds.upper).filter(|ty| {
+                (parameter || !matches!(ty, Type::Union(_)) || !bounds.lower.is_empty()) && fits(ty)
+            }) {
+                from_expectations.push((variable, candidate));
+            }
+        }
+        let candidates = if from_inputs.is_empty() {
+            from_expectations
+        } else {
+            from_inputs
+        };
+        let mut changed = false;
+        for (variable, candidate) in candidates {
+            if let Some(term) = self.type_term(&candidate, None) {
                 self.equalities.push((variable, term));
                 changed = true;
             }
@@ -1154,6 +1514,13 @@ impl<'expr> Constraints<'expr> {
             .is_some_and(|unresolved| {
                 unresolved.into_iter().all(|(left, right)| {
                     self.fixed_union_arms_fit(left, right) && self.fixed_union_arms_fit(right, left)
+                }) && self.array_items.iter().all(|(&element, items)| {
+                    self.concrete_type(element).is_none_or(|expected| {
+                        items.iter().all(|&item| {
+                            self.concrete_type(item)
+                                .is_none_or(|actual| is_assignable(&actual, &expected))
+                        })
+                    })
                 })
             });
         for id in linked {
@@ -1212,20 +1579,14 @@ impl<'expr> Constraints<'expr> {
     }
 }
 
-fn solve_to_completion(
-    checker: &mut Checker<'_, '_>,
-    mut constraints: Constraints<'_>,
+fn solve_to_completion<'expr>(
+    checker: &mut Checker<'expr, '_>,
+    mut constraints: Constraints<'expr>,
     root: TermId,
 ) -> Result<Option<BindingSolution>, CheckError> {
     loop {
         match constraints.step(checker, root)? {
-            SolveStep::Solved(solution) => {
-                let useful = !solution.applications.is_empty()
-                    || !solution.expected.is_empty()
-                    || !constraints.lambda_parameters.is_empty()
-                    || !constraints.array_elements.is_empty();
-                return Ok(useful.then_some(solution));
-            }
+            SolveStep::Solved(solution) => return Ok(Some(solution)),
             SolveStep::Pending { changed: true } => {}
             SolveStep::Pending { changed: false }
             | SolveStep::Conflict
@@ -1670,5 +2031,61 @@ mod tests {
             check_bindings(&module),
             Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "T"
         ));
+    }
+
+    #[test]
+    fn a_scoped_generic_definition_is_used_at_each_call_site() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             a: A
+             b: B
+             expected: *(A | B)
+             value = (*(local(a), local(b))) {
+                 local<T> = [x: T] x
+             }",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), checked.bindings[2].ty());
+    }
+
+    #[test]
+    fn an_independently_inferred_local_value_can_constrain_the_rest_of_the_body() {
+        let module = parse_from_str(
+            "type A: {}
+             a: A
+             identity<T>: [T] T
+             apply<I, O>: [[I] O, I] O
+             value = (apply(identity<_>, local)) { local = identity(a) }",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn an_independent_local_definition_can_wait_for_a_captured_parameter() {
+        let module = parse_from_str(
+            "type A: {}
+             identity<T>: [T] T
+             touch: [A] A
+             expected: [A] *A
+             value = [x] (*(local, touch(x))) { local = identity(x) }",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), checked.bindings[2].ty());
+    }
+
+    #[test]
+    fn an_independent_local_definition_can_constrain_a_capture_from_its_own_body() {
+        let module = parse_from_str(
+            "type A: {} identity<T>: [T] T
+             expected: [A] A
+             value = [x] (result) { result = identity(x): A }",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[2].ty(), checked.bindings[1].ty());
     }
 }

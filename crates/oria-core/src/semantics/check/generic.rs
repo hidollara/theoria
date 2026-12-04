@@ -1,7 +1,7 @@
 use super::constraints::{union_remainder, union_type};
 use super::{
-    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, called_lambda, collect_alternatives,
-    expression_cursor, inference::intersect, is_assignable, same_type, upper_bound,
+    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, collect_alternatives, expression_cursor,
+    inference::intersect, is_assignable, same_type, upper_bound,
 };
 use crate::{
     Cursor,
@@ -315,12 +315,8 @@ impl<'a> Checker<'a, '_> {
                 .iter()
                 .map(|_| Candidates::default())
                 .collect();
-            let mut deferred = Vec::new();
-            for (index, ((argument, pattern), actual)) in arguments
-                .iter()
-                .zip(parameters)
-                .zip(&mut actual_arguments)
-                .enumerate()
+            for ((argument, pattern), actual) in
+                arguments.iter().zip(parameters).zip(&mut actual_arguments)
             {
                 if !has_parameter(pattern, fixed) {
                     continue;
@@ -341,9 +337,7 @@ impl<'a> Checker<'a, '_> {
                             *actual = Some(expr);
                         }
                     }
-                    Err(error) if error.needs_expected_type() => {
-                        deferred.push((index, argument, pattern));
-                    }
+                    Err(error) if error.needs_expected_type() => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -371,16 +365,6 @@ impl<'a> Checker<'a, '_> {
                     cursor,
                 );
                 let Some(error) = unresolved else { break };
-                if self.recheck_generic_arguments(
-                    &mut deferred,
-                    type_parameters.fixed,
-                    &resolved,
-                    &mut candidates,
-                    &mut actual_arguments,
-                    cursor,
-                )? {
-                    continue;
-                }
                 if !add_residual_candidates(
                     parameters
                         .iter()
@@ -467,78 +451,6 @@ impl<'a> Checker<'a, '_> {
             }
         }
         unresolved
-    }
-
-    fn recheck_generic_arguments(
-        &mut self,
-        deferred: &mut Vec<(usize, &'a syntax::Expr, &Type)>,
-        fixed: &[Type],
-        resolved: &[Option<Type>],
-        candidates: &mut [Candidates],
-        actual_arguments: &mut [Option<TypedExpr>],
-        cursor: Option<Cursor>,
-    ) -> Result<bool, CheckError> {
-        let substitutions = PartialSubstitutions::new(fixed, resolved);
-        let mut found = false;
-        let mut pending = Vec::new();
-        for (index, argument, pattern) in deferred.drain(..) {
-            if !references_parameter(pattern, &|index| substitutions.is_unresolved(index)) {
-                continue;
-            }
-            let (Some(lambda), Type::Function { parameters, result }) =
-                (called_lambda(argument), pattern)
-            else {
-                continue;
-            };
-            if parameters.len() != lambda.parameters.len() {
-                return Err(CheckError::ArgumentCount {
-                    expected: parameters.len(),
-                    actual: lambda.parameters.len(),
-                    cursor: expression_cursor(argument).or(cursor),
-                });
-            }
-            let mut hints = self.lambda_annotations(lambda)?;
-            let mut informative = false;
-            for (hint, parameter) in hints.iter_mut().zip(parameters) {
-                if hint.is_none() {
-                    *hint = substitutions.resolve(parameter);
-                    informative |= hint.is_some();
-                }
-            }
-            let expected_result = substitutions.resolve(result);
-            if !informative && expected_result.is_none() {
-                pending.push((index, argument, pattern));
-                continue;
-            }
-            let cursor = expression_cursor(argument).or(cursor);
-            match self.check_called_lambda(argument, hints, expected_result.as_ref(), cursor) {
-                Ok(expr) => {
-                    let mut matches = Vec::new();
-                    collect_candidates(pattern, &expr.ty, fixed.len(), &mut matches);
-                    let provisional = self.depends_on_parameter_requirements(&expr);
-                    for (index, ty) in matches {
-                        if resolved[index].is_some() {
-                            continue;
-                        }
-                        found = true;
-                        if provisional {
-                            candidates[index].provisional.push(ty.clone());
-                        } else {
-                            candidates[index].inputs.push((ty.clone(), cursor));
-                        }
-                    }
-                    if !provisional {
-                        actual_arguments[index] = Some(expr);
-                    }
-                }
-                Err(error) if error.needs_expected_type() => {
-                    pending.push((index, argument, pattern))
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        *deferred = pending;
-        Ok(found)
     }
 
     fn select_type_argument(
