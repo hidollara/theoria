@@ -262,7 +262,7 @@ impl<'a, 's> Checker<'a, 's> {
                 Ok(())
             }
             Err(error) => {
-                let failure = self.record_failure(body.scope.module, &error);
+                let failure = self.record_failure(&error);
                 self.fail_definition(Definition::Type(owner), failure);
                 Err(error)
             }
@@ -587,7 +587,7 @@ mod tests {
              result = require(paint())",
         )
         .unwrap();
-        let errors = super::super::check_bindings_all(&module).unwrap_err();
+        let errors = super::super::check_library(&module).unwrap_err();
         assert!(
             matches!(errors.as_slice(), [CheckError::CannotInferCycle { .. }]),
             "{errors:?}"

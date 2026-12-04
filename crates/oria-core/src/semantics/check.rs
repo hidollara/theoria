@@ -17,17 +17,17 @@ use super::{
     values::ValueTarget,
 };
 use crate::{Cursor, syntax};
-use std::{collections::HashMap, error::Error, fmt, ops::Range, rc::Rc};
+use std::{collections::HashMap, error::Error, fmt, rc::Rc};
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CheckedBindings {
+pub struct CheckedLibrary {
     declarations: Vec<TypeDeclaration>,
     members: Vec<Option<DeclaredMembers>>,
     pub bindings: Vec<CheckedBinding>,
     pub warnings: Vec<CheckWarning>,
 }
 
-impl CheckedBindings {
+impl CheckedLibrary {
     pub fn binding(&self, id: ValueId) -> Option<&CheckedBinding> {
         self.bindings.get(id.0)
     }
@@ -47,26 +47,6 @@ impl CheckedBindings {
     pub fn type_definition(&self, id: TypeId) -> Option<&CheckedTypeDefinition> {
         self.members.get(id.0)?.as_ref()?.definition.as_ref()
     }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct CheckedLibrary {
-    pub checked: CheckedBindings,
-    modules: Vec<Range<usize>>,
-}
-
-impl CheckedLibrary {
-    /// Bindings belonging to the module at this zero-based input index.
-    pub fn module_bindings(&self, module: usize) -> Option<&[CheckedBinding]> {
-        self.checked.bindings.get(self.modules.get(module)?.clone())
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct LibraryDiagnostic {
-    /// Zero-based index of the module containing the root cause.
-    pub module: usize,
-    pub error: CheckError,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -342,35 +322,22 @@ impl Error for CheckError {
     }
 }
 
-/// Check binding definitions in one module.
-pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckError> {
-    check_bindings_all(module).map_err(|mut errors| errors.remove(0))
+#[cfg(test)]
+pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, CheckError> {
+    check_library(module).map_err(|mut errors| errors.remove(0))
 }
 
-/// Check a module and report the independent causes that prevented type checking.
-pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Vec<CheckError>> {
-    check_library(std::slice::from_ref(module))
-        .map(|library| library.checked)
-        .map_err(|diagnostics| {
-            diagnostics
-                .into_iter()
-                .map(|diagnostic| diagnostic.error)
-                .collect()
-        })
-}
-
-/// Check a library's modules in one analysis, keeping each module's names within its scope.
-pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<LibraryDiagnostic>> {
-    let (declarations, errors) = names::register_declarations(modules);
+/// Check a library from its root module and report independent errors.
+pub fn check_library(root: &syntax::Module) -> Result<CheckedLibrary, Vec<CheckError>> {
+    let (declarations, errors) = names::register_declarations(root);
     let names::ResolvedDefinitions {
         bindings,
         members,
-        module_bindings,
         targets: value_targets,
         dependencies,
         constructor_ids_start,
         errors,
-    } = names::resolve_definitions(modules, &declarations, errors);
+    } = names::resolve_definitions(root, &declarations, errors);
     let binding_count = bindings.len();
     let type_count = declarations.types.len();
     let empty_scope = ModuleScope::default();
@@ -438,13 +405,10 @@ pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<L
         })
         .collect();
     Ok(CheckedLibrary {
-        checked: CheckedBindings {
-            declarations: declarations.types,
-            members,
-            bindings,
-            warnings,
-        },
-        modules: module_bindings,
+        declarations: declarations.types,
+        members,
+        bindings,
+        warnings,
     })
 }
 
@@ -507,13 +471,13 @@ struct Checker<'a, 's> {
     parameter_requirements: HashMap<ValueId, ParameterRequirements>,
     binding_solution: Option<BindingSolution>,
     diagnostic_applications: ApplicationTypes,
-    errors: Vec<LibraryDiagnostic>,
+    errors: Vec<CheckError>,
     propagated_failure: Option<usize>,
 }
 
 impl<'a, 's> Checker<'a, 's> {
     fn fail_module_binding(&mut self, id: ValueId, error: &CheckError) {
-        let failure = self.record_failure(self.bindings[id.0].scope.module, error);
+        let failure = self.record_failure(error);
         self.fail_definition(Definition::Binding(id), failure);
     }
 
@@ -606,19 +570,16 @@ impl<'a, 's> Checker<'a, 's> {
 
     fn propagate_failure(&mut self, failure: usize) -> CheckError {
         self.propagated_failure = Some(failure);
-        self.errors[failure].error.clone()
+        self.errors[failure].clone()
     }
 
-    fn record_failure(&mut self, module: usize, error: &CheckError) -> usize {
+    fn record_failure(&mut self, error: &CheckError) -> usize {
         let id = self
             .propagated_failure
-            .filter(|&id| &self.errors[id].error == error)
+            .filter(|&id| &self.errors[id] == error)
             .unwrap_or_else(|| {
                 let id = self.errors.len();
-                self.errors.push(LibraryDiagnostic {
-                    module,
-                    error: error.clone(),
-                });
+                self.errors.push(error.clone());
                 id
             });
         self.propagated_failure = Some(id);
@@ -1363,50 +1324,17 @@ mod diagnostic_tests {
     use crate::parse_from_str;
 
     #[test]
-    fn a_library_keeps_type_identity_and_binding_ranges_separate_between_modules() {
-        let source = "type Item: {} item: Item
-            use<T>: [T] T
-            value = use(item)";
-        let modules = [
-            parse_from_str(source).unwrap(),
-            parse_from_str(source).unwrap(),
-        ];
-        let library = check_library(&modules).unwrap();
-        let first = library.module_bindings(0).unwrap();
-        let second = library.module_bindings(1).unwrap();
-        assert_eq!(first[2].ty(), first[0].ty());
-        assert_eq!(second[2].ty(), second[0].ty());
-        assert_ne!(first[0].ty(), second[0].ty());
-        assert_eq!(library.module_bindings(2), None);
-    }
+    fn separately_checked_libraries_have_separate_name_scopes() {
+        let provider = parse_from_str("type A: {} shared: A").unwrap();
+        let consumer = parse_from_str("value = shared").unwrap();
 
-    #[test]
-    fn identical_failures_of_separate_modules_keep_their_source_origins() {
-        let source = "type Item: {} item: Item broken = item() dependent = broken";
-        let modules = [
-            parse_from_str(source).unwrap(),
-            parse_from_str(source).unwrap(),
-        ];
-        let errors = check_library(&modules).unwrap_err();
-        assert_eq!(errors.len(), 2);
-        assert_eq!(errors[0].module, 0);
-        assert_eq!(errors[1].module, 1);
-        assert_eq!(errors[0].error, errors[1].error);
-        assert!(matches!(errors[0].error, CheckError::NotCallable { .. }));
-    }
-
-    #[test]
-    fn a_name_in_another_module_is_not_visible_implicitly() {
-        let modules = [
-            parse_from_str("type A: {} shared: A").unwrap(),
-            parse_from_str("value = shared").unwrap(),
-        ];
+        assert_eq!(
+            check_library(&provider).unwrap().bindings[0].name.as_ref(),
+            "shared"
+        );
         assert!(matches!(
-            check_library(&modules).unwrap_err().as_slice(),
-            [LibraryDiagnostic {
-                module: 1,
-                error: CheckError::Resolve(ResolveError::UnknownValue { name, .. })
-            }] if name.as_ref() == "shared"
+            check_library(&consumer).unwrap_err().as_slice(),
+            [CheckError::Resolve(ResolveError::UnknownValue { name, .. })] if name.as_ref() == "shared"
         ));
     }
 
@@ -1421,7 +1349,7 @@ mod diagnostic_tests {
              separate = b: A",
         )
         .unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert_eq!(errors.len(), 2);
         assert!(
             matches!(&errors[0], CheckError::TypeMismatch { expected, actual, .. }
@@ -1448,7 +1376,7 @@ mod diagnostic_tests {
              invalid = a: B",
         )
         .unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert!(matches!(
             errors.as_slice(),
             [
@@ -1469,7 +1397,7 @@ mod diagnostic_tests {
              bad = a()",
         )
         .unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert!(matches!(
             errors.as_slice(),
             [
@@ -1493,7 +1421,7 @@ mod diagnostic_tests {
              typed = a: B",
         )
         .unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert_eq!(errors.len(), 3);
         assert!(errors.iter().any(|error| matches!(
             error, CheckError::Resolve(ResolveError::UnknownValue { name, .. }) if name.as_ref() == "missing"
@@ -1519,7 +1447,7 @@ mod diagnostic_tests {
              separate = a()",
         )
         .unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert_eq!(errors.len(), 2);
         assert!(matches!(errors[0], CheckError::TypeMismatch { .. }));
         assert!(matches!(errors[1], CheckError::NotCallable { .. }));
@@ -1535,7 +1463,7 @@ mod diagnostic_tests {
              separate = a()",
         )
         .unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert_eq!(errors.len(), 2);
         assert!(
             errors
@@ -1557,7 +1485,7 @@ mod diagnostic_tests {
         ] {
             let module =
                 parse_from_str(&format!("type Item: {{}} item: Item {definitions}")).unwrap();
-            let checked = check_bindings_all(&module).unwrap();
+            let checked = check_library(&module).unwrap();
             let item = checked.bindings[0].ty();
             let signature = Type::Function {
                 parameters: vec![item.clone()],
@@ -1579,7 +1507,7 @@ mod diagnostic_tests {
              separate = item()",
         )
         .unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert_eq!(errors.len(), 2, "{errors:?}");
         assert!(errors.iter().any(|error| matches!(
             error, CheckError::CannotInferCycle { name, .. } if name.as_ref() == "f" || name.as_ref() == "g"
@@ -1599,7 +1527,7 @@ mod diagnostic_tests {
              g = [x: Item] [y] f(y)",
         )
         .unwrap();
-        let checked = check_bindings_all(&module).unwrap();
+        let checked = check_library(&module).unwrap();
         let item = checked.bindings[0].ty();
         let f = Type::Function {
             parameters: vec![item.clone()],
@@ -1623,7 +1551,7 @@ mod diagnostic_tests {
              g = [x: Item] (f(x): Item)",
         )
         .unwrap();
-        let checked = check_bindings_all(&module).unwrap();
+        let checked = check_library(&module).unwrap();
         let item = checked.bindings[0].ty();
         let signature = Type::Function {
             parameters: vec![item.clone()],
@@ -1643,7 +1571,7 @@ mod diagnostic_tests {
              second = f(b)",
         )
         .unwrap();
-        let checked = check_bindings_all(&module).unwrap();
+        let checked = check_library(&module).unwrap();
         assert_eq!(checked.bindings[4].ty(), checked.bindings[0].ty());
         assert_eq!(checked.bindings[5].ty(), checked.bindings[1].ty());
     }
@@ -1651,7 +1579,7 @@ mod diagnostic_tests {
     #[test]
     fn a_definition_that_would_require_an_infinite_type_stays_unresolved() {
         let module = parse_from_str("type Item: {} f = [x: Item] f").unwrap();
-        let errors = check_bindings_all(&module).unwrap_err();
+        let errors = check_library(&module).unwrap_err();
         assert!(matches!(
             errors.as_slice(),
             [CheckError::CannotInferCycle { .. }]
@@ -1668,7 +1596,7 @@ mod diagnostic_tests {
                 "type Item: {{}} type Other: {{}} require: [Other] Other {definitions}"
             ))
             .unwrap();
-            let errors = check_bindings_all(&module).unwrap_err();
+            let errors = check_library(&module).unwrap_err();
             assert!(
                 matches!(
                     errors.as_slice(),
@@ -1686,7 +1614,7 @@ mod diagnostic_tests {
              value = ?(a)[[hit: A] hit, [rest] value]",
         )
         .unwrap();
-        let checked = check_bindings_all(&module).unwrap();
+        let checked = check_library(&module).unwrap();
         assert_eq!(checked.bindings[1].ty(), checked.bindings[0].ty());
         assert_eq!(checked.warnings.len(), 1);
     }

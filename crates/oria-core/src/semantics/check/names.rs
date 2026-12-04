@@ -3,24 +3,23 @@ use super::super::{
     values::{ValueTarget, resolve_definition, resolve_type_body},
 };
 use super::members::{DeclaredMembers, MemberState, TypeBody, collect_members};
-use super::{Binding, CheckError, Checker, LibraryDiagnostic, State};
+use super::{Binding, CheckError, Checker, State};
 use crate::syntax;
-use std::{collections::HashMap, ops::Range, ptr};
+use std::{collections::HashMap, ptr};
 
 pub(super) struct Declarations<'a> {
     pub(super) types: Vec<TypeDeclaration>,
-    scopes: Vec<ModuleScope<'a>>,
+    scope: ModuleScope<'a>,
     next_id: usize,
 }
 
 pub(super) struct ResolvedDefinitions<'a, 's> {
     pub(super) bindings: Vec<Binding<'a, 's>>,
     pub(super) members: Vec<Option<MemberState<'a, 's>>>,
-    pub(super) module_bindings: Vec<Range<usize>>,
     pub(super) targets: ValueTargets<'a>,
     pub(super) dependencies: Vec<Vec<ValueId>>,
     pub(super) constructor_ids_start: usize,
-    pub(super) errors: Vec<LibraryDiagnostic>,
+    pub(super) errors: Vec<CheckError>,
 }
 
 pub(super) struct ValueTargets<'a>(HashMap<*const syntax::Identifier, ValueTarget<'a>>);
@@ -32,60 +31,39 @@ impl<'a> ValueTargets<'a> {
 }
 
 pub(super) fn register_declarations<'a>(
-    modules: &'a [syntax::Module],
-) -> (Declarations<'a>, Vec<LibraryDiagnostic>) {
+    root: &'a syntax::Module,
+) -> (Declarations<'a>, Vec<CheckError>) {
     let mut declarations = Vec::new();
     let mut next_id = 0;
     let mut errors = Vec::new();
-    let scopes: Vec<_> = modules
-        .iter()
-        .enumerate()
-        .map(|(index, module)| {
-            let mut scope_errors = Vec::new();
-            let mut scope = ModuleScope::collect_all(module, &mut declarations, &mut scope_errors);
-            scope.module = index;
-            scope.register_values(module, &mut next_id, &mut scope_errors);
-            errors.extend(scope_errors.into_iter().map(|error| LibraryDiagnostic {
-                module: index,
-                error: CheckError::Resolve(error),
-            }));
-            scope
-        })
-        .collect();
+    let mut scope = ModuleScope::collect_all(root, &mut declarations, &mut errors);
+    scope.register_values(root, &mut next_id, &mut errors);
     (
         Declarations {
             types: declarations,
-            scopes,
+            scope,
             next_id,
         },
-        errors,
+        errors.into_iter().map(CheckError::Resolve).collect(),
     )
 }
 
 pub(super) fn resolve_definitions<'a, 's>(
-    modules: &'a [syntax::Module],
+    root: &'a syntax::Module,
     declarations: &'s Declarations<'a>,
-    mut errors: Vec<LibraryDiagnostic>,
+    mut errors: Vec<CheckError>,
 ) -> ResolvedDefinitions<'a, 's> {
     let mut next_id = declarations.next_id;
     let mut bindings = Vec::new();
     let mut members: Vec<_> = (0..declarations.types.len()).map(|_| None).collect();
-    let module_bindings = modules
-        .iter()
-        .zip(&declarations.scopes)
-        .map(|(module, scope)| {
-            let start = bindings.len();
-            collect_bindings(
-                module,
-                scope,
-                &declarations.types,
-                &mut bindings,
-                &mut members,
-                &mut errors,
-            );
-            start..bindings.len()
-        })
-        .collect();
+    collect_bindings(
+        root,
+        &declarations.scope,
+        &declarations.types,
+        &mut bindings,
+        &mut members,
+        &mut errors,
+    );
     let mut value_targets = HashMap::new();
     for member in members.iter_mut().flatten() {
         let MemberState::Pending(body) = member else {
@@ -100,11 +78,7 @@ pub(super) fn resolve_definitions<'a, 's>(
                 value_targets.insert(ptr::from_ref(name), target);
             },
         ) {
-            *member = MemberState::Failed(record_resolve_failure(
-                &mut errors,
-                body.scope.module,
-                error,
-            ));
+            *member = MemberState::Failed(record_resolve_failure(&mut errors, error));
         }
     }
     let binding_count = bindings.len();
@@ -122,17 +96,12 @@ pub(super) fn resolve_definitions<'a, 's>(
                 dependencies.push(id);
             }
         }) {
-            binding.state = State::Failed(record_resolve_failure(
-                &mut errors,
-                binding.scope.module,
-                error,
-            ));
+            binding.state = State::Failed(record_resolve_failure(&mut errors, error));
         }
     }
     ResolvedDefinitions {
         bindings,
         members,
-        module_bindings,
         targets: ValueTargets(value_targets),
         dependencies,
         constructor_ids_start: next_id,
@@ -147,7 +116,7 @@ fn collect_bindings<'a, 's>(
     declarations: &[TypeDeclaration],
     bindings: &mut Vec<Binding<'a, 's>>,
     members: &mut [Option<MemberState<'a, 's>>],
-    errors: &mut Vec<LibraryDiagnostic>,
+    errors: &mut Vec<CheckError>,
 ) {
     for item in &module.items {
         match &item.item {
@@ -181,9 +150,7 @@ fn collect_bindings<'a, 's>(
                 })();
                 members[id.0] = Some(match declared {
                     Ok(declared) => MemberState::Checked(declared),
-                    Err(error) => {
-                        MemberState::Failed(record_resolve_failure(errors, scope.module, error))
-                    }
+                    Err(error) => MemberState::Failed(record_resolve_failure(errors, error)),
                 });
             }
             syntax::ModuleItem::TypeDefinition {
@@ -219,17 +186,13 @@ fn collect_bindings<'a, 's>(
                 }
                 debug_assert_eq!(id.0, bindings.len());
                 let state = if let Some(error) = scope.value_errors.get(name.as_str()) {
-                    State::Failed(record_resolve_failure(errors, scope.module, error.clone()))
+                    State::Failed(record_resolve_failure(errors, error.clone()))
                 } else {
                     match body {
                         syntax::BindingBody::Declaration(ty) => {
                             match resolve_type(ty, parameters, scope, declarations) {
                                 Ok(ty) => State::Declared(ty),
-                                Err(error) => State::Failed(record_resolve_failure(
-                                    errors,
-                                    scope.module,
-                                    error,
-                                )),
+                                Err(error) => State::Failed(record_resolve_failure(errors, error)),
                             }
                         }
                         syntax::BindingBody::Definition(expr) => State::Pending(expr),
@@ -253,7 +216,7 @@ fn skip_type_declaration(
     scope: &ModuleScope<'_>,
     name: &syntax::Identifier,
     member: &mut Option<MemberState<'_, '_>>,
-    errors: &mut Vec<LibraryDiagnostic>,
+    errors: &mut Vec<CheckError>,
 ) -> bool {
     if member.is_some() {
         return true;
@@ -261,7 +224,6 @@ fn skip_type_declaration(
     if let Some(error) = scope.type_errors.get(name.as_str()) {
         *member = Some(MemberState::Failed(record_resolve_failure(
             errors,
-            scope.module,
             error.clone(),
         )));
         return true;
@@ -269,11 +231,7 @@ fn skip_type_declaration(
     false
 }
 
-fn record_resolve_failure(
-    errors: &mut Vec<LibraryDiagnostic>,
-    module: usize,
-    error: ResolveError,
-) -> usize {
+fn record_resolve_failure(errors: &mut Vec<CheckError>, error: ResolveError) -> usize {
     let error = CheckError::Resolve(error);
     if matches!(
         &error,
@@ -282,14 +240,12 @@ fn record_resolve_failure(
                 | ResolveError::DuplicateValue { .. }
                 | ResolveError::Unsupported { .. }
         )
-    ) && let Some(id) = errors
-        .iter()
-        .position(|reported| reported.module == module && reported.error == error)
+    ) && let Some(id) = errors.iter().position(|reported| reported == &error)
     {
         return id;
     }
     let id = errors.len();
-    errors.push(LibraryDiagnostic { module, error });
+    errors.push(error);
     id
 }
 
