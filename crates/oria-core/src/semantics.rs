@@ -10,7 +10,7 @@ use std::{collections::HashMap, error::Error, fmt};
 pub use self::check::{
     CheckError, CheckWarning, CheckedBinding, CheckedBindingBody, CheckedBindings,
     CheckedTypeDefinition, ExprKind, LocalBinding, MatchType, MemberDeclaration, MemberId,
-    TypedExpr, check_bindings,
+    TypedExpr, check_bindings, check_bindings_all,
 };
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
@@ -71,7 +71,7 @@ impl BindingTypes {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
     DuplicateValue {
         name: Box<str>,

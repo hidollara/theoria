@@ -87,9 +87,9 @@ pub(super) fn resolve_definition<'a>(
         module: Some(scope),
         first_id: *next_id,
     };
-    resolver.resolve(expr, &mut Vec::new())?;
+    let result = resolver.resolve(expr, &mut Vec::new());
     *next_id += resolver.declarations.len();
-    Ok(())
+    result
 }
 
 pub(super) fn resolve_type_body<'a>(
@@ -106,12 +106,14 @@ pub(super) fn resolve_type_body<'a>(
         module: Some(scope),
         first_id: *next_id,
     };
-    for parameter in parameters {
-        resolver.declare(&parameter.item.name)?;
-    }
-    resolver.resolve_local_bindings(bindings, &mut Vec::new())?;
+    let result = (|| {
+        for parameter in parameters {
+            resolver.declare(&parameter.item.name)?;
+        }
+        resolver.resolve_local_bindings(bindings, &mut Vec::new())
+    })();
     *next_id += resolver.declarations.len();
-    Ok(())
+    result
 }
 
 struct Resolver<'a, 'callback> {

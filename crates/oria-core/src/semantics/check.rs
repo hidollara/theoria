@@ -5,7 +5,7 @@ mod inference;
 mod members;
 
 pub use self::branch::MatchType;
-use self::constraints::BindingSolution;
+use self::constraints::{BindingSolution, ConstraintWork, SolveStep};
 use self::generic::CallTypeParameters;
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
@@ -176,7 +176,7 @@ impl fmt::Display for CheckWarning {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckError {
     Resolve(ResolveError),
     CannotInferCycle {
@@ -316,37 +316,64 @@ impl Error for CheckError {
 
 /// Check binding definitions in one module.
 pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckError> {
+    check_bindings_all(module).map_err(|mut errors| errors.remove(0))
+}
+
+/// Check a module and report the independent causes that prevented type checking.
+pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Vec<CheckError>> {
     let mut declarations = Vec::new();
-    let mut scope = ModuleScope::collect(module, &mut declarations).map_err(CheckError::Resolve)?;
+    let mut scope = ModuleScope::collect(module, &mut declarations)
+        .map_err(|error| vec![CheckError::Resolve(error)])?;
     let mut next_id = 0;
     scope
         .register_values(module, &mut next_id)
-        .map_err(CheckError::Resolve)?;
+        .map_err(|error| vec![CheckError::Resolve(error)])?;
+    let mut errors = Vec::new();
     let mut bindings = Vec::new();
     let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
-    collect_bindings(module, &scope, &declarations, &mut bindings, &mut members)
-        .map_err(CheckError::Resolve)?;
+    collect_bindings(
+        module,
+        &scope,
+        &declarations,
+        &mut bindings,
+        &mut members,
+        &mut errors,
+    );
     let mut value_targets = HashMap::new();
-    for member in members.iter().flatten() {
-        if let MemberState::Pending(body) = member {
-            resolve_type_body(
-                body.constructor,
-                body.bindings,
-                body.scope,
-                &mut next_id,
-                |name, target| {
-                    value_targets.insert(ptr::from_ref(name), target);
-                },
-            )
-            .map_err(CheckError::Resolve)?;
+    for member in members.iter_mut().flatten() {
+        let MemberState::Pending(body) = member else {
+            continue;
+        };
+        if let Err(error) = resolve_type_body(
+            body.constructor,
+            body.bindings,
+            body.scope,
+            &mut next_id,
+            |name, target| {
+                value_targets.insert(ptr::from_ref(name), target);
+            },
+        ) {
+            *member = MemberState::Failed(errors.len());
+            errors.push(CheckError::Resolve(error));
         }
     }
-    for binding in &bindings {
-        if let State::Pending(expr) = binding.state {
-            resolve_definition(expr, binding.scope, &mut next_id, |name, target| {
-                value_targets.insert(ptr::from_ref(name), target);
-            })
-            .map_err(CheckError::Resolve)?;
+    let binding_count = bindings.len();
+    let mut dependencies = vec![Vec::new(); binding_count];
+    for (binding, dependencies) in bindings.iter_mut().zip(&mut dependencies) {
+        let State::Pending(expr) = binding.state else {
+            continue;
+        };
+        if let Err(error) = resolve_definition(expr, binding.scope, &mut next_id, |name, target| {
+            value_targets.insert(ptr::from_ref(name), target);
+            if let ValueTarget::Binding(id) = target
+                && id.0 < binding_count
+                && !dependencies.contains(&id)
+            {
+                dependencies.push(id);
+            }
+        }) {
+            binding.state = State::Failed(errors.len());
+            errors.push(CheckError::Resolve(error));
         }
     }
     let mut checker = Checker {
@@ -360,19 +387,14 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
         local_types: HashMap::new(),
         parameter_requirements: HashMap::new(),
         binding_solution: None,
+        errors,
+        propagated_failure: None,
     };
-    for index in 0..checker.members.len() {
-        if let Some(MemberState::Pending(body)) = &checker.members[index] {
-            checker.check_type_definition(TypeId(index), body.name.cursor)?;
-        }
+    checker.check_definitions(&dependencies);
+    if !checker.errors.is_empty() {
+        return Err(checker.errors);
     }
-    for index in 0..checker.bindings.len() {
-        let binding = &checker.bindings[index];
-        if matches!(binding.state, State::Pending(_)) {
-            checker.infer_binding(ValueId(index), binding.name.cursor)?;
-        }
-    }
-    // Inference may check an expression more than once. Report only the final trees.
+    // Warnings come from the final typed trees.
     let mut warnings = Vec::new();
     for binding in &checker.bindings {
         if let State::Checked(expr) = &binding.state {
@@ -423,7 +445,8 @@ fn collect_bindings<'a, 's>(
     declarations: &[TypeDeclaration],
     bindings: &mut Vec<Binding<'a, 's>>,
     members: &mut [Option<MemberState<'a, 's>>],
-) -> Result<(), ResolveError> {
+    errors: &mut Vec<CheckError>,
+) {
     for item in &module.items {
         match &item.item {
             syntax::ModuleItem::TypeDeclaration {
@@ -434,21 +457,31 @@ fn collect_bindings<'a, 's>(
             } => {
                 let id = scope.types[name.as_str()];
                 let parameters = parameters.as_deref().unwrap_or_default();
-                members[id.0] = Some(MemberState::Checked(DeclaredMembers {
-                    native_constructor: constructor
-                        .as_ref()
-                        .map(|inputs| {
-                            inputs
-                                .iter()
-                                .map(|input| {
-                                    resolve_type(&input.item, parameters, scope, declarations)
-                                })
-                                .collect::<Result<Vec<_>, _>>()
-                        })
-                        .transpose()?,
-                    members: collect_members(parameters, declared, scope, declarations)?,
-                    definition: None,
-                }));
+                let declared = (|| {
+                    Ok(DeclaredMembers {
+                        native_constructor: constructor
+                            .as_ref()
+                            .map(|inputs| {
+                                inputs
+                                    .iter()
+                                    .map(|input| {
+                                        resolve_type(&input.item, parameters, scope, declarations)
+                                    })
+                                    .collect::<Result<Vec<_>, _>>()
+                            })
+                            .transpose()?,
+                        members: collect_members(parameters, declared, scope, declarations)?,
+                        definition: None,
+                    })
+                })();
+                members[id.0] = Some(match declared {
+                    Ok(declared) => MemberState::Checked(declared),
+                    Err(error) => {
+                        let id = errors.len();
+                        errors.push(CheckError::Resolve(error));
+                        MemberState::Failed(id)
+                    }
+                });
             }
             syntax::ModuleItem::TypeDefinition {
                 name,
@@ -477,7 +510,14 @@ fn collect_bindings<'a, 's>(
                 debug_assert_eq!(id.0, bindings.len());
                 let state = match body {
                     syntax::BindingBody::Declaration(ty) => {
-                        State::Declared(resolve_type(ty, parameters, scope, declarations)?)
+                        match resolve_type(ty, parameters, scope, declarations) {
+                            Ok(ty) => State::Declared(ty),
+                            Err(error) => {
+                                let id = errors.len();
+                                errors.push(CheckError::Resolve(error));
+                                State::Failed(id)
+                            }
+                        }
                     }
                     syntax::BindingBody::Definition(expr) => State::Pending(expr),
                 };
@@ -493,7 +533,6 @@ fn collect_bindings<'a, 's>(
             _ => {}
         }
     }
-    Ok(())
 }
 
 struct Binding<'a, 's> {
@@ -509,6 +548,7 @@ enum State<'a> {
     Inferring,
     Declared(Type),
     Checked(TypedExpr),
+    Failed(usize),
 }
 
 struct Checker<'a, 's> {
@@ -523,9 +563,122 @@ struct Checker<'a, 's> {
     local_types: HashMap<ValueId, Type>,
     parameter_requirements: HashMap<ValueId, ParameterRequirements>,
     binding_solution: Option<BindingSolution>,
+    errors: Vec<CheckError>,
+    propagated_failure: Option<usize>,
 }
 
 impl<'a, 's> Checker<'a, 's> {
+    fn check_definitions(&mut self, dependencies: &[Vec<ValueId>]) {
+        for index in 0..self.members.len() {
+            if let Some(MemberState::Pending(body)) = &self.members[index] {
+                self.propagated_failure = None;
+                let _ = self.check_type_definition(TypeId(index), body.name.cursor);
+            }
+        }
+        let mut pending: Vec<_> = self
+            .bindings
+            .iter()
+            .enumerate()
+            .filter_map(|(index, binding)| {
+                matches!(binding.state, State::Pending(_)).then_some(ValueId(index))
+            })
+            .collect();
+        let mut work: Vec<_> = (0..self.bindings.len()).map(|_| None).collect();
+        while !pending.is_empty() {
+            let count = pending.len();
+            let mut advanced = false;
+            pending.retain(|&id| {
+                if !matches!(self.bindings[id.0].state, State::Pending(_)) {
+                    return false;
+                }
+                if dependencies[id.0].iter().any(|dependency| {
+                    matches!(self.bindings[dependency.0].state, State::Pending(_))
+                }) {
+                    return true;
+                }
+                let remains_pending = self.advance_module_binding(id, &mut work[id.0]);
+                advanced |= remains_pending;
+                remains_pending
+            });
+            if !advanced && pending.len() == count {
+                // A syntactic cycle can include a reference in an unreachable branch.
+                self.check_module_binding(pending.remove(0));
+            }
+        }
+    }
+
+    fn advance_module_binding(
+        &mut self,
+        id: ValueId,
+        work: &mut Option<ConstraintWork<'a>>,
+    ) -> bool {
+        self.propagated_failure = None;
+        let binding = &self.bindings[id.0];
+        if binding
+            .parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
+        {
+            self.check_module_binding(id);
+            return false;
+        }
+        let State::Pending(expr) = binding.state else {
+            unreachable!("only pending module bindings can be advanced");
+        };
+        let cursor = binding.name.cursor;
+        let scope = binding.scope;
+        let parameters = binding.parameters.iter().collect();
+        let previous_scope = std::mem::replace(&mut self.scope, scope);
+        let previous_parameters = std::mem::replace(&mut self.type_parameters, parameters);
+        self.bindings[id.0].state = State::Inferring;
+
+        let result = self.poll_module_definition(expr, cursor, work);
+
+        self.scope = previous_scope;
+        self.type_parameters = previous_parameters;
+        let state = match result {
+            Ok(None) => State::Pending(expr),
+            Ok(Some(expr)) => State::Checked(expr),
+            Err(error) => State::Failed(self.record_failure(&error)),
+        };
+        let pending = matches!(state, State::Pending(_));
+        self.bindings[id.0].state = state;
+        pending
+    }
+
+    fn poll_module_definition(
+        &mut self,
+        expr: &'a syntax::Expr,
+        cursor: Option<Cursor>,
+        work: &mut Option<ConstraintWork<'a>>,
+    ) -> Result<Option<TypedExpr>, CheckError> {
+        if work.is_none() {
+            *work = self.prepare_expression_constraints(expr, None)?;
+        }
+        let Some(constraints) = work.as_mut() else {
+            return self.infer_expr(expr, None, cursor).map(Some);
+        };
+        match constraints.step(self)? {
+            SolveStep::Pending { changed: true } => return Ok(None),
+            SolveStep::Solved(solution) => {
+                *work = None;
+                return self
+                    .materialize_solution(expr, None, cursor, solution)
+                    .map(Some);
+            }
+            SolveStep::Pending { changed: false }
+            | SolveStep::Conflict
+            | SolveStep::Unsupported => {}
+        }
+        *work = None;
+        self.infer_expr(expr, None, cursor).map(Some)
+    }
+
+    fn check_module_binding(&mut self, id: ValueId) {
+        self.propagated_failure = None;
+        let _ = self.infer_binding(id, self.bindings[id.0].name.cursor);
+    }
+
     fn local_id(&self, name: &syntax::Identifier) -> ValueId {
         let ValueTarget::Binding(id) = self.value_targets[&ptr::from_ref(name)] else {
             unreachable!("a local declaration has a binding target");
@@ -546,21 +699,51 @@ impl<'a, 's> Checker<'a, 's> {
             .expect("a resolved binding is in scope")
     }
 
+    fn propagate_failure(&mut self, failure: usize) -> CheckError {
+        self.propagated_failure = Some(failure);
+        self.errors[failure].clone()
+    }
+
+    fn record_failure(&mut self, error: &CheckError) -> usize {
+        let id = self
+            .propagated_failure
+            .filter(|&id| &self.errors[id] == error)
+            .unwrap_or_else(|| {
+                let id = self.errors.len();
+                self.errors.push(error.clone());
+                id
+            });
+        self.propagated_failure = Some(id);
+        id
+    }
+
     fn infer_binding(&mut self, id: ValueId, cursor: Option<Cursor>) -> Result<Type, CheckError> {
+        let is_module_binding = id.0 < self.bindings.len();
         let binding = self.binding_mut(id);
+        if let State::Failed(failure) = binding.state {
+            return Err(self.propagate_failure(failure));
+        }
         if binding
             .parameters
             .iter()
             .any(|parameter| !parameter.bounds.is_empty())
         {
-            return Err(CheckError::Unsupported {
+            let error = CheckError::Unsupported {
                 construct: "generic bindings with contract bounds",
                 cursor,
-            });
+            };
+            if is_module_binding {
+                let failure = self.record_failure(&error);
+                self.binding_mut(id).state = State::Failed(failure);
+            }
+            return Err(error);
         }
         match &binding.state {
             State::Declared(ty) => Ok(ty.clone()),
             State::Checked(expr) => Ok(expr.ty.clone()),
+            State::Failed(_) => {
+                unreachable!("failed bindings propagate their error before checking")
+            }
             State::Inferring => Err(CheckError::CannotInferCycle {
                 name: binding.name.as_str().into(),
                 cursor,
@@ -581,19 +764,31 @@ impl<'a, 's> Checker<'a, 's> {
 
                 let previous_parameters =
                     std::mem::replace(&mut self.type_parameters, type_parameters);
+                let previous_requirements =
+                    is_module_binding.then(|| std::mem::take(&mut self.parameter_requirements));
 
+                let previous_failure = self.propagated_failure.take();
                 let result = self.infer_expression_with_constraints(expr, None, definition_cursor);
                 self.scope = previous_scope;
 
                 self.type_parameters = previous_parameters;
+                if let Some(requirements) = previous_requirements {
+                    self.parameter_requirements = requirements;
+                }
                 match result {
                     Ok(checked) => {
+                        self.propagated_failure = previous_failure;
                         let ty = checked.ty.clone();
                         self.binding_mut(id).state = State::Checked(checked);
                         Ok(ty)
                     }
                     Err(error) => {
-                        self.binding_mut(id).state = State::Pending(expr);
+                        let state = if is_module_binding {
+                            State::Failed(self.record_failure(&error))
+                        } else {
+                            State::Pending(expr)
+                        };
+                        self.binding_mut(id).state = state;
                         Err(error)
                     }
                 }
@@ -611,6 +806,16 @@ impl<'a, 's> Checker<'a, 's> {
         let Some(solution) = solution else {
             return self.infer_expr(expr, expected, cursor);
         };
+        self.materialize_solution(expr, expected, cursor, solution)
+    }
+
+    fn materialize_solution(
+        &mut self,
+        expr: &'a syntax::Expr,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+        solution: BindingSolution,
+    ) -> Result<TypedExpr, CheckError> {
         let ty = solution.ty.clone();
         let previous = self.binding_solution.replace(solution);
         let result = self.infer_expr(
@@ -1924,5 +2129,113 @@ mod tests {
                 cursor: Some(Cursor::default().advanced("a = b\nb = ".chars())),
             })
         );
+    }
+}
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::*;
+    use crate::parse_from_str;
+
+    #[test]
+    fn independent_errors_are_reported_once_across_forward_dependencies() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             a: A b: B
+             dependent = broken
+             dependentAgain = dependent
+             broken = a: B
+             separate = b: A",
+        )
+        .unwrap();
+        let errors = check_bindings_all(&module).unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            matches!(&errors[0], CheckError::TypeMismatch { expected, actual, .. }
+            if expected == "B" && actual == "A")
+        );
+        assert!(
+            matches!(&errors[1], CheckError::TypeMismatch { expected, actual, .. }
+            if expected == "A" && actual == "B")
+        );
+    }
+
+    #[test]
+    fn name_resolution_and_type_errors_can_be_reported_together() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             a: A
+             unresolved = missing
+             dependent = unresolved
+             unknown: MissingType
+             typed = a: B",
+        )
+        .unwrap();
+        let errors = check_bindings_all(&module).unwrap_err();
+        assert_eq!(errors.len(), 3);
+        assert!(errors.iter().any(|error| matches!(
+            error, CheckError::Resolve(ResolveError::UnknownValue { name, .. }) if name.as_ref() == "missing"
+        )));
+        assert!(errors.iter().any(|error| matches!(
+            error, CheckError::Resolve(ResolveError::UnknownType { name, .. }) if name.as_ref() == "MissingType"
+        )));
+        assert!(
+            errors
+                .iter()
+                .any(|error| matches!(error, CheckError::TypeMismatch { .. }))
+        );
+    }
+
+    #[test]
+    fn a_failed_type_definition_does_not_add_member_or_constructor_errors() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             a: A
+             type Broken = [item: A] { result = item: B }
+             constructed = Broken(a)
+             member = constructed.result
+             separate = a()",
+        )
+        .unwrap();
+        let errors = check_bindings_all(&module).unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert!(matches!(errors[0], CheckError::TypeMismatch { .. }));
+        assert!(matches!(errors[1], CheckError::NotCallable { .. }));
+    }
+
+    #[test]
+    fn a_cycle_reports_once_and_leaves_an_independent_error_visible() {
+        let module = parse_from_str(
+            "type A: {} a: A
+             first = second
+             second = first
+             dependent = first
+             separate = a()",
+        )
+        .unwrap();
+        let errors = check_bindings_all(&module).unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert!(
+            errors
+                .iter()
+                .any(|error| matches!(error, CheckError::CannotInferCycle { .. }))
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| matches!(error, CheckError::NotCallable { .. }))
+        );
+    }
+
+    #[test]
+    fn an_unreachable_self_reference_does_not_make_a_definition_cyclic() {
+        let module = parse_from_str(
+            "type A: {} a: A
+             value = ?(a)[[hit: A] hit, [rest] value]",
+        )
+        .unwrap();
+        let checked = check_bindings_all(&module).unwrap();
+        assert_eq!(checked.bindings[1].ty(), checked.bindings[0].ty());
+        assert_eq!(checked.warnings.len(), 1);
     }
 }

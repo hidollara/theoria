@@ -96,7 +96,7 @@ enum RequirementState {
     Conflict,
 }
 
-enum SolveStep {
+pub(super) enum SolveStep {
     Solved(BindingSolution),
     Pending { changed: bool },
     Conflict,
@@ -143,6 +143,17 @@ pub(super) struct BindingSolution {
     pub(super) lambda_parameters: HashMap<*const Lambda, Vec<Type>>,
 }
 
+pub(super) struct ConstraintWork<'a> {
+    constraints: Constraints<'a>,
+    root: TermId,
+}
+
+impl<'a> ConstraintWork<'a> {
+    pub(super) fn step(&mut self, checker: &mut Checker<'a, '_>) -> Result<SolveStep, CheckError> {
+        self.constraints.step(checker, self.root)
+    }
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn solve_constructor_parameters(
         &mut self,
@@ -185,6 +196,17 @@ impl<'a> Checker<'a, '_> {
         expr: &'a Expr,
         expected: Option<&Type>,
     ) -> Result<Option<BindingSolution>, CheckError> {
+        let Some(work) = self.prepare_expression_constraints(expr, expected)? else {
+            return Ok(None);
+        };
+        solve_to_completion(self, work.constraints, work.root)
+    }
+
+    pub(super) fn prepare_expression_constraints(
+        &mut self,
+        expr: &'a Expr,
+        expected: Option<&Type>,
+    ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
         if !self.parameter_requirements.is_empty() {
             return Ok(None);
         }
@@ -209,7 +231,7 @@ impl<'a> Checker<'a, '_> {
                 expression: Some(ptr::from_ref(expr)),
             });
         }
-        solve_to_completion(self, constraints, root)
+        Ok(Some(ConstraintWork { constraints, root }))
     }
 
     pub(super) fn solve_call_type_arguments(

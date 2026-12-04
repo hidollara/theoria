@@ -58,6 +58,7 @@ pub(super) enum MemberState<'a, 's> {
     Pending(TypeBody<'a, 's>),
     Inferring(TypeBody<'a, 's>),
     Checked(DeclaredMembers),
+    Failed(usize),
 }
 
 pub(super) fn collect_members(
@@ -181,6 +182,7 @@ impl<'a, 's> Checker<'a, 's> {
             .expect("a type has a member state");
         let body = match state {
             MemberState::Checked(_) => return Ok(()),
+            MemberState::Failed(failure) => return Err(self.propagate_failure(*failure)),
             MemberState::Inferring(_) => {
                 return Err(CheckError::CannotInferCycle {
                     name: self.declarations[owner.0].name.clone(),
@@ -196,17 +198,20 @@ impl<'a, 's> Checker<'a, 's> {
             &mut self.type_parameters,
             body.type_parameters.iter().collect(),
         );
+        let previous_failure = self.propagated_failure.take();
         let checked = self.check_type_body(body);
         self.scope = previous_scope;
 
         self.type_parameters = previous_parameters;
         match checked {
             Ok(members) => {
+                self.propagated_failure = previous_failure;
                 self.members[owner.0] = Some(MemberState::Checked(members));
                 Ok(())
             }
             Err(error) => {
-                self.members[owner.0] = Some(MemberState::Pending(body));
+                let failure = self.record_failure(&error);
+                self.members[owner.0] = Some(MemberState::Failed(failure));
                 Err(error)
             }
         }
