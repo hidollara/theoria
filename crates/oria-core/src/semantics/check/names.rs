@@ -4,7 +4,7 @@ use super::super::{
 };
 use super::members::{DeclaredMembers, MemberState, TypeBody, collect_members};
 use super::{Binding, CheckError, Checker, State};
-use crate::syntax;
+use crate::{Cursor, syntax};
 use std::{collections::HashMap, ptr};
 
 pub(super) struct Declarations<'a> {
@@ -28,6 +28,17 @@ impl<'a> ValueTargets<'a> {
     pub(super) fn get(&self, name: &syntax::Identifier) -> Option<ValueTarget<'a>> {
         self.0.get(&ptr::from_ref(name)).copied()
     }
+
+    pub(super) fn local_id(&self, name: &syntax::Identifier) -> ValueId {
+        let Some(ValueTarget::Binding(id)) = self.get(name) else {
+            unreachable!("a local declaration has a binding target");
+        };
+        id
+    }
+}
+
+pub(super) fn constructor_id(start: usize, owner: super::TypeId) -> ValueId {
+    ValueId(start + owner.0)
 }
 
 pub(super) fn register_declarations<'a>(
@@ -249,12 +260,18 @@ fn record_resolve_failure(errors: &mut Vec<CheckError>, error: ResolveError) -> 
     id
 }
 
-impl Checker<'_, '_> {
+pub(super) struct TypeScope<'a, 's, 'p> {
+    pub(super) scope: &'s ModuleScope<'a>,
+    pub(super) declarations: &'s [TypeDeclaration],
+    pub(super) parameters: &'p [&'a syntax::TypeParameter],
+}
+
+impl TypeScope<'_, '_, '_> {
     pub(super) fn resolve_annotation(&self, ty: &syntax::Type) -> Result<Type, CheckError> {
         resolve_type_with(
             ty,
             &|name| {
-                self.type_parameters
+                self.parameters
                     .iter()
                     .rposition(|parameter| parameter.name.as_str() == name)
             },
@@ -281,4 +298,61 @@ impl Checker<'_, '_> {
             })
             .collect()
     }
+    pub(super) fn explicit_type_arguments(
+        &self,
+        reference: &syntax::NameReference,
+        count: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Option<Vec<Option<Type>>>, CheckError> {
+        let Some(explicit) = &reference.type_arguments else {
+            return Ok(None);
+        };
+        if explicit.len() != count {
+            return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
+                name: reference.name.as_str().into(),
+                expected: count,
+                actual: explicit.len(),
+                cursor,
+            }));
+        }
+        explicit
+            .iter()
+            .map(|argument| match argument {
+                syntax::TypeArgument::Type(ty) => self.resolve_annotation(ty).map(Some),
+                syntax::TypeArgument::Bottom => Ok(Some(Type::Union(vec![]))),
+                syntax::TypeArgument::Infer(_) => Ok(None),
+            })
+            .collect::<Result<_, _>>()
+            .map(Some)
+    }
+}
+
+impl<'a, 's> Checker<'a, 's> {
+    pub(super) fn type_scope(&self) -> TypeScope<'a, 's, '_> {
+        TypeScope {
+            scope: self.scope,
+            declarations: self.declarations,
+            parameters: &self.type_parameters,
+        }
+    }
+}
+
+pub(super) fn constructor_annotations(
+    body: TypeBody<'_, '_>,
+    declarations: &[TypeDeclaration],
+) -> Result<Vec<Option<Type>>, CheckError> {
+    body.constructor
+        .iter()
+        .map(|parameter| {
+            parameter
+                .item
+                .ty
+                .as_ref()
+                .map(|ty| {
+                    resolve_type(ty, body.type_parameters, body.scope, declarations)
+                        .map_err(CheckError::Resolve)
+                })
+                .transpose()
+        })
+        .collect()
 }

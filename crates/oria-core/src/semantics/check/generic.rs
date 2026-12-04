@@ -1,12 +1,12 @@
 use super::constraints::{union_remainder, union_type};
 use super::expression::expression_cursor;
 use super::{
-    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, collect_alternatives,
-    inference::intersect, is_assignable, same_type, upper_bound,
+    CheckError, Checker, ExprKind, TypedExpr, collect_alternatives, inference::intersect,
+    is_assignable, same_type, upper_bound,
 };
 use crate::{
     Cursor,
-    semantics::{ResolveError, Type, TypeTarget, ValueId},
+    semantics::{ResolveError, Type, TypeTarget, ValueId, values::ValueTarget},
     syntax,
 };
 use std::ptr;
@@ -168,34 +168,6 @@ impl<'a> Checker<'a, '_> {
         ))
     }
 
-    pub(super) fn explicit_type_arguments(
-        &self,
-        reference: &syntax::NameReference,
-        count: usize,
-        cursor: Option<Cursor>,
-    ) -> Result<Option<Vec<Option<Type>>>, CheckError> {
-        let Some(explicit) = &reference.type_arguments else {
-            return Ok(None);
-        };
-        if explicit.len() != count {
-            return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
-                name: reference.name.as_str().into(),
-                expected: count,
-                actual: explicit.len(),
-                cursor,
-            }));
-        }
-        explicit
-            .iter()
-            .map(|argument| match argument {
-                syntax::TypeArgument::Type(ty) => self.resolve_annotation(ty).map(Some),
-                syntax::TypeArgument::Bottom => Ok(Some(Type::Union(vec![]))),
-                syntax::TypeArgument::Infer(_) => Ok(None),
-            })
-            .collect::<Result<_, _>>()
-            .map(Some)
-    }
-
     pub(super) fn specialize_type_arguments(
         &mut self,
         reference: &syntax::NameReference,
@@ -208,7 +180,10 @@ impl<'a> Checker<'a, '_> {
             return Ok(arguments.to_vec());
         }
         let count = parameters.inferred.len();
-        let mut resolved = match self.explicit_type_arguments(reference, count, cursor)? {
+        let mut resolved = match self
+            .type_scope()
+            .explicit_type_arguments(reference, count, cursor)?
+        {
             Some(explicit) => explicit,
             None if count == 0 => return Ok(vec![]),
             None => {
@@ -292,7 +267,8 @@ impl<'a> Checker<'a, '_> {
         let explicit = if let Some(solved) = self.solved_type_arguments(reference) {
             solved.iter().cloned().map(Some).collect()
         } else {
-            self.explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
+            self.type_scope()
+                .explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
                 .unwrap_or_else(|| vec![None; type_parameters.inferred.len()])
         };
         if let Some(unresolved) =

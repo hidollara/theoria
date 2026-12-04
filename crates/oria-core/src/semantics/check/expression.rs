@@ -235,7 +235,7 @@ impl<'a, 's> Checker<'a, 's> {
                 return self.infer_body(body, expected, cursor);
             }
             syntax::Expr::Ascribed { expr, ty } => {
-                let ty = self.resolve_annotation(ty)?;
+                let ty = self.type_scope().resolve_annotation(ty)?;
                 let expr = self.infer_expr(expr, Some(&ty), cursor)?;
                 TypedExpr {
                     ty,
@@ -502,7 +502,7 @@ impl<'a, 's> Checker<'a, 's> {
             _ => (None, None),
         };
 
-        let mut parameter_types = self.lambda_annotations(lambda)?;
+        let mut parameter_types = self.type_scope().lambda_annotations(lambda)?;
         if let Some(expected_parameters) = expected_parameters {
             for ((ty, expected), parameter) in parameter_types
                 .iter_mut()
@@ -550,7 +550,7 @@ impl<'a, 's> Checker<'a, 's> {
                 cursor,
             });
         }
-        let mut parameter_types = self.lambda_annotations(lambda)?;
+        let mut parameter_types = self.type_scope().lambda_annotations(lambda)?;
         if let Some(inferred) = self
             .binding_solution
             .as_ref()

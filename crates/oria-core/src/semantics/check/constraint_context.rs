@@ -1,0 +1,126 @@
+use super::super::{ModuleScope, Type, TypeDeclaration, TypeId, ValueId};
+use super::constraints::Signature;
+use super::members::{MemberDeclaration, MemberState, TypeCandidates, constructed_type};
+use super::names::{TypeScope, ValueTargets, constructor_annotations, constructor_id};
+use super::{Binding, CheckError, Checker, Definition};
+use crate::{Cursor, syntax};
+use std::{collections::HashMap, rc::Rc};
+
+pub(super) struct ConstraintContext<'a, 's, 'c> {
+    pub(super) declarations: &'s [TypeDeclaration],
+    pub(super) members: &'c [Option<MemberState<'a, 's>>],
+    pub(super) type_candidates: &'c [TypeCandidates],
+    pub(super) type_signatures: &'c HashMap<ValueId, (TypeId, Rc<Signature>)>,
+    constructor_ids_start: usize,
+    scope: &'s ModuleScope<'a>,
+    pub(super) type_parameters: Vec<&'a syntax::TypeParameter>,
+    pub(super) bindings: &'c [Binding<'a, 's>],
+    pub(super) signatures: &'c [Option<Signature>],
+    pub(super) value_targets: &'c ValueTargets<'a>,
+    errors: &'c [CheckError],
+    pub(super) propagated_failure: Option<usize>,
+    type_dependencies: Vec<TypeId>,
+    incomplete_dependencies: Vec<(ValueId, Option<Cursor>)>,
+}
+
+impl<'a, 's> ConstraintContext<'a, 's, '_> {
+    pub(super) fn type_scope(&self) -> TypeScope<'a, 's, '_> {
+        TypeScope {
+            scope: self.scope,
+            declarations: self.declarations,
+            parameters: &self.type_parameters,
+        }
+    }
+
+    pub(super) fn record_type_dependency(&mut self, owner: TypeId) {
+        self.type_dependencies.push(owner);
+    }
+
+    pub(super) fn constructor_id(&self, owner: TypeId) -> ValueId {
+        constructor_id(self.constructor_ids_start, owner)
+    }
+
+    pub(super) fn record_incomplete_dependency(&mut self, id: ValueId, cursor: Option<Cursor>) {
+        self.incomplete_dependencies.push((id, cursor));
+    }
+
+    pub(super) fn propagate_failure(&mut self, failure: usize) -> CheckError {
+        self.propagated_failure = Some(failure);
+        self.errors[failure].clone()
+    }
+
+    pub(super) fn known_constructor(&self, owner: TypeId, type_parameters: usize) -> Option<Type> {
+        let parameters = match self.members[owner.0].as_ref()? {
+            MemberState::Checked(declared) => declared.constructor_parameters(),
+            MemberState::Pending(body) | MemberState::Inferring(body) => {
+                match &self.type_candidates[owner.0].constructor {
+                    Some(types) => types.clone(),
+                    None => constructor_annotations(*body, self.declarations)
+                        .ok()?
+                        .into_iter()
+                        .collect::<Option<_>>()?,
+                }
+            }
+            MemberState::Failed(_) => return None,
+        };
+        Some(Type::Function {
+            parameters,
+            result: Box::new(constructed_type(owner, type_parameters)),
+        })
+    }
+
+    pub(super) fn known_member(&self, owner: TypeId, name: &str) -> Option<&MemberDeclaration> {
+        let member = match self.members[owner.0].as_ref()? {
+            MemberState::Checked(declared) => declared.member(name),
+            MemberState::Pending(_) | MemberState::Inferring(_) => {
+                self.type_candidates[owner.0].member(name)
+            }
+            MemberState::Failed(_) => None,
+        };
+        member.map(|(_, member)| member)
+    }
+}
+
+impl<'a, 's> Checker<'a, 's> {
+    pub(super) fn with_constraint_context<T>(
+        &mut self,
+        run: impl FnOnce(&mut ConstraintContext<'a, 's, '_>) -> T,
+    ) -> T {
+        let mut context = ConstraintContext {
+            declarations: self.declarations,
+            members: &self.members,
+            type_candidates: &self.type_candidates,
+            type_signatures: &self.type_signatures,
+            constructor_ids_start: self.constructor_ids_start,
+            scope: self.scope,
+            type_parameters: self.type_parameters.clone(),
+            bindings: &self.bindings,
+            signatures: &self.signatures,
+            value_targets: &self.value_targets,
+            errors: &self.errors,
+            propagated_failure: self.propagated_failure,
+            type_dependencies: Vec::new(),
+            incomplete_dependencies: Vec::new(),
+        };
+        let result = run(&mut context);
+        let ConstraintContext {
+            propagated_failure,
+            type_dependencies,
+            incomplete_dependencies,
+            ..
+        } = context;
+        self.propagated_failure = propagated_failure;
+        for owner in type_dependencies {
+            self.record_checked_dependency(Definition::Type(owner));
+        }
+        if let Some(Definition::Binding(definition)) = self.checking_definition {
+            let dependencies = &mut self.incomplete_dependencies[definition.0];
+            for (id, cursor) in incomplete_dependencies {
+                if !dependencies.iter().any(|&(target, _)| target == id) {
+                    dependencies.push((id, cursor));
+                }
+            }
+        }
+        result
+    }
+}

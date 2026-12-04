@@ -1,4 +1,5 @@
 use super::constraints::ApplicationTypes;
+use super::names::constructor_annotations;
 use super::solve::DefinitionResult;
 use super::{
     CheckError, Checker, Definition, ExprKind, LocalBinding, TypedExpr,
@@ -9,7 +10,7 @@ use crate::{
     Cursor,
     semantics::{
         ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
-        resolve_type, resolve_type_with,
+        resolve_type_with,
     },
     syntax,
 };
@@ -33,6 +34,29 @@ pub(super) struct DeclaredMembers {
     pub(super) native_constructor: Option<Vec<Type>>,
     pub(super) members: Vec<MemberDeclaration>,
     pub(super) definition: Option<CheckedTypeDefinition>,
+}
+
+impl DeclaredMembers {
+    pub(super) fn constructor_parameters(&self) -> Vec<Type> {
+        match &self.definition {
+            Some(definition) => definition
+                .parameters
+                .iter()
+                .map(|(_, ty)| ty.clone())
+                .collect(),
+            None => self
+                .native_constructor
+                .clone()
+                .expect("a resolved constructor is declared"),
+        }
+    }
+
+    pub(super) fn member(&self, name: &str) -> Option<(usize, &MemberDeclaration)> {
+        self.members
+            .iter()
+            .enumerate()
+            .find(|(_, member)| member.name.as_ref() == name)
+    }
 }
 
 #[derive(Default)]
@@ -144,7 +168,7 @@ impl<'a, 's> Checker<'a, 's> {
         })
     }
 
-    pub(super) fn constructor_type(
+    fn constructor_type(
         &mut self,
         owner: TypeId,
         type_parameters: &[syntax::TypeParameter],
@@ -172,7 +196,7 @@ impl<'a, 's> Checker<'a, 's> {
                     .iter()
                     .all(|parameter| parameter.item.ty.is_some()) =>
             {
-                self.constructor_parameter_types(*body)?
+                constructor_annotations(*body, self.declarations)?
                     .into_iter()
                     .map(|ty| ty.expect("each parameter has an annotation"))
                     .collect()
@@ -182,18 +206,7 @@ impl<'a, 's> Checker<'a, 's> {
                 let Some(MemberState::Checked(checked)) = &self.members[owner.0] else {
                     unreachable!("the constructed type has been checked");
                 };
-                if let Some(definition) = &checked.definition {
-                    definition
-                        .parameters
-                        .iter()
-                        .map(|(_, ty)| ty.clone())
-                        .collect()
-                } else {
-                    checked
-                        .native_constructor
-                        .clone()
-                        .expect("a resolved constructor is declared")
-                }
+                checked.constructor_parameters()
             }
         };
         Ok(Type::Function {
@@ -269,26 +282,6 @@ impl<'a, 's> Checker<'a, 's> {
         }
     }
 
-    pub(super) fn constructor_parameter_types(
-        &self,
-        body: TypeBody<'a, 's>,
-    ) -> Result<Vec<Option<Type>>, CheckError> {
-        body.constructor
-            .iter()
-            .map(|parameter| {
-                parameter
-                    .item
-                    .ty
-                    .as_ref()
-                    .map(|ty| {
-                        resolve_type(ty, body.type_parameters, body.scope, self.declarations)
-                            .map_err(CheckError::Resolve)
-                    })
-                    .transpose()
-            })
-            .collect()
-    }
-
     fn check_type_body(
         &mut self,
         owner: TypeId,
@@ -301,7 +294,7 @@ impl<'a, 's> Checker<'a, 's> {
             .collect();
         let mut parameter_types = match &self.type_candidates[owner.0].constructor {
             Some(types) => types.iter().cloned().map(Some).collect(),
-            None => self.constructor_parameter_types(body)?,
+            None => constructor_annotations(body, self.declarations)?,
         };
         let (_, bindings) = self.check_parameter_scope(
             body.constructor,
@@ -439,7 +432,7 @@ impl<'a, 's> Checker<'a, 's> {
         })
     }
 
-    pub(super) fn member_declaration_for(
+    fn member_declaration_for(
         &mut self,
         owner: TypeId,
         name: &syntax::NameReference,
@@ -458,11 +451,7 @@ impl<'a, 's> Checker<'a, 's> {
             let Some(MemberState::Checked(declared)) = &self.members[owner.0] else {
                 unreachable!("the receiver's type has been checked");
             };
-            declared
-                .members
-                .iter()
-                .enumerate()
-                .find(|(_, declaration)| declaration.name.as_ref() == member)
+            declared.member(member)
         };
         let Some((index, declaration)) = declaration else {
             return Ok(None);

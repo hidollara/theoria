@@ -1,6 +1,7 @@
 use super::super::{Type, TypeId, ValueId};
 use super::constraints::{ApplicationTypes, BindingSolution, ConstraintWork, SolveStep};
 use super::members::{MemberState, TypeBody, TypeCandidates};
+use super::names::constructor_id;
 use super::{CheckError, Checker, Definition, MemberDeclaration, State};
 use crate::Cursor;
 use std::{collections::HashSet, rc::Rc};
@@ -221,7 +222,9 @@ impl<'a, 's> Checker<'a, 's> {
         let previous_definition = self.checking_definition.replace(Definition::Type(owner));
         let mut changed = false;
         if matches!(work, DefinitionWork::Unprepared) {
-            *work = match self.prepare_type_constraints(owner, body) {
+            *work = match self
+                .with_constraint_context(|context| context.prepare_type_constraints(owner, body))
+            {
                 Ok(Some(constraints)) => {
                     changed = true;
                     DefinitionWork::Solving(Box::new(constraints))
@@ -230,13 +233,13 @@ impl<'a, 's> Checker<'a, 's> {
             };
         }
         if let DefinitionWork::Solving(constraints) = work {
-            let step = constraints.step(self);
+            let step = self.with_constraint_context(|context| constraints.step(context));
             changed |= matches!(
                 step,
                 Ok(SolveStep::Pending { changed: true } | SolveStep::Solved(_))
             );
             if changed {
-                let constructor = self.constructor_id(owner);
+                let constructor = constructor_id(self.constructor_ids_start, owner);
                 self.type_signatures.insert(
                     constructor,
                     (owner, Rc::new(constraints.signature(constructor))),
@@ -280,10 +283,6 @@ impl<'a, 's> Checker<'a, 's> {
         changed
     }
 
-    pub(super) fn constructor_id(&self, owner: TypeId) -> ValueId {
-        ValueId(self.constructor_ids_start + owner.0)
-    }
-
     fn stalled_cycle(
         &self,
         root: ValueId,
@@ -295,15 +294,6 @@ impl<'a, 's> Checker<'a, 's> {
                 && self.inferred_binding_type(id).is_none())
             .then_some(self.incomplete_dependencies[id.0].as_slice())
         })
-    }
-
-    pub(super) fn record_incomplete_dependency(&mut self, id: ValueId, cursor: Option<Cursor>) {
-        if let Some(Definition::Binding(definition)) = self.checking_definition {
-            let dependencies = &mut self.incomplete_dependencies[definition.0];
-            if !dependencies.iter().any(|&(target, _)| target == id) {
-                dependencies.push((id, cursor));
-            }
-        }
     }
 
     pub(super) fn inferred_binding_type(&self, id: ValueId) -> Option<&Type> {
@@ -329,7 +319,9 @@ impl<'a, 's> Checker<'a, 's> {
 
         let result = self.in_module_scope(id, |checker| {
             if matches!(work, DefinitionWork::Unprepared) {
-                *work = match checker.prepare_definition_constraints(expr)? {
+                *work = match checker.with_constraint_context(|context| {
+                    context.prepare_definition_constraints(expr)
+                })? {
                     Some(constraints) => DefinitionWork::Solving(Box::new(constraints)),
                     None => DefinitionWork::Diagnostic,
                 };
@@ -337,7 +329,7 @@ impl<'a, 's> Checker<'a, 's> {
             let DefinitionWork::Solving(constraints) = work else {
                 return Ok(false);
             };
-            let step = constraints.step(checker)?;
+            let step = checker.with_constraint_context(|context| constraints.step(context))?;
             let mut changed = false;
             match step {
                 SolveStep::Pending { changed: progress } => {

@@ -241,7 +241,7 @@ impl<'a> Checker<'a, '_> {
                         .item
                         .ty
                         .as_ref()
-                        .map(|ty| self.resolve_annotation(ty))
+                        .map(|ty| self.type_scope().resolve_annotation(ty))
                         .transpose()
                 })
                 .collect::<Result<Vec<_>, _>>()?;

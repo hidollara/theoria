@@ -1,11 +1,15 @@
+mod solver;
+
+use super::super::values::ValueTarget;
 use super::branch::MatchCoverage;
+use super::constraint_context::ConstraintContext;
 use super::generic::has_parameter;
-use super::inference::intersect;
 use super::members::{TypeBody, constructed_type};
+use super::names::constructor_annotations;
 use super::solve::unresolved_cycle;
 use super::{
-    CheckError, Checker, MatchType, MemberState, State, Type, TypeTarget, ValueId, ValueTarget,
-    collect_alternatives, contains_match_type, is_assignable, same_type, upper_bound,
+    CheckError, MatchType, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives,
+    is_assignable, upper_bound,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -101,23 +105,11 @@ struct LocalScheme {
     parameters: usize,
 }
 
-enum RequirementState {
-    Satisfied,
-    Pending,
-    Conflict,
-}
-
 pub(super) enum SolveStep {
     Solved(BindingSolution),
     Pending { changed: bool },
     Conflict,
     Unsupported,
-}
-
-#[derive(Default)]
-struct Bounds {
-    lower: Vec<Type>,
-    upper: Vec<Type>,
 }
 
 #[derive(Clone, Default)]
@@ -231,8 +223,11 @@ impl Signature {
 }
 
 impl<'a> ConstraintWork<'a> {
-    pub(super) fn step(&mut self, checker: &mut Checker<'a, '_>) -> Result<SolveStep, CheckError> {
-        self.constraints.step(checker, self.root)
+    pub(super) fn step(
+        &mut self,
+        context: &mut ConstraintContext<'a, '_, '_>,
+    ) -> Result<SolveStep, CheckError> {
+        self.constraints.step(context, self.root)
     }
 
     pub(super) fn resolved_applications(&self) -> ApplicationTypes {
@@ -375,7 +370,7 @@ impl Constraints<'_> {
     }
 }
 
-impl<'a, 's> Checker<'a, 's> {
+impl<'a, 's> ConstraintContext<'a, 's, '_> {
     pub(super) fn prepare_type_constraints(
         &mut self,
         owner: TypeId,
@@ -384,9 +379,9 @@ impl<'a, 's> Checker<'a, 's> {
         let parameters: Vec<_> = body
             .constructor
             .iter()
-            .map(|parameter| self.local_id(&parameter.item.name))
+            .map(|parameter| self.value_targets.local_id(&parameter.item.name))
             .collect();
-        let annotations = self.constructor_parameter_types(body)?;
+        let annotations = constructor_annotations(body, self.declarations)?;
         let mut constraints = Constraints::default();
         for (&id, annotation) in parameters.iter().zip(&annotations) {
             let term = if let Some(ty) = annotation {
@@ -431,59 +426,60 @@ impl<'a, 's> Checker<'a, 's> {
 impl<'expr> Constraints<'expr> {
     fn expression(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         expr: &'expr Expr,
         usage: ExprUse,
     ) -> Option<TermId> {
         match expr {
             Expr::Name(reference) => {
-                self.reference(checker, reference, matches!(usage, ExprUse::Callee))
+                self.reference(context, reference, matches!(usage, ExprUse::Callee))
             }
             Expr::Member { base, name } => {
-                let receiver = self.expression(checker, base, ExprUse::Value)?;
+                let receiver = self.expression(context, base, ExprUse::Value)?;
                 let called = matches!(usage, ExprUse::Callee);
-                if self.member_ready(checker, receiver, name) {
-                    self.member(checker, receiver, name, called)
+                if self.member_ready(context, receiver, name) {
+                    self.member(context, receiver, name, called)
                 } else {
                     Some(self.defer(vec![receiver], Operation::Member(name, called)))
                 }
             }
             Expr::Body(body) => {
-                self.collect_bindings(checker, body.bindings.as_deref().unwrap_or_default())?;
-                self.expression(checker, &body.result, usage)
+                self.collect_bindings(context, body.bindings.as_deref().unwrap_or_default())?;
+                self.expression(context, &body.result, usage)
             }
             Expr::Lambda(lambda) => {
                 let mut parameters = Vec::new();
                 for parameter in &lambda.parameters {
                     let parameter = &parameter.item;
                     let ty = if let Some(ty) = &parameter.ty {
-                        self.type_term(&checker.resolve_annotation(ty).ok()?, None)?
+                        self.type_term(&context.type_scope().resolve_annotation(ty).ok()?, None)?
                     } else {
                         self.term(Term::Variable)
                     };
                     self.local_values
-                        .insert(checker.local_id(&parameter.name), ty);
+                        .insert(context.value_targets.local_id(&parameter.name), ty);
                     parameters.push(ty);
                 }
-                let result = self.expression(checker, &lambda.body, usage.for_result())?;
+                let result = self.expression(context, &lambda.body, usage.for_result())?;
                 self.lambda_parameters
                     .insert(ptr::from_ref(lambda), parameters.clone());
                 Some(self.term(Term::Function(parameters, result)))
             }
             Expr::Call { callee, arguments } => {
-                let callee = self.expression(checker, callee, ExprUse::Callee)?;
-                self.call(checker, callee, arguments)
+                let callee = self.expression(context, callee, ExprUse::Callee)?;
+                self.call(context, callee, arguments)
             }
             Expr::Match {
                 arguments,
                 branches,
-            } => self.match_expression(checker, arguments, branches, usage.for_result()),
+            } => self.match_expression(context, arguments, branches, usage.for_result()),
             Expr::Array(items) if !items.is_empty() || matches!(usage, ExprUse::Expected) => {
-                self.array(checker, items, usage.for_result())
+                self.array(context, items, usage.for_result())
             }
             Expr::Ascribed { expr, ty } => {
-                let expected = self.type_term(&checker.resolve_annotation(ty).ok()?, None)?;
-                let actual = self.expression(checker, expr, ExprUse::Expected)?;
+                let expected =
+                    self.type_term(&context.type_scope().resolve_annotation(ty).ok()?, None)?;
+                let actual = self.expression(context, expr, ExprUse::Expected)?;
                 self.requirements.push(Requirement {
                     actual,
                     expected,
@@ -497,39 +493,39 @@ impl<'expr> Constraints<'expr> {
 
     fn collect_bindings(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         bindings: &'expr [Attributed<BindingDefinition>],
     ) -> Option<()> {
         for binding in bindings {
             let binding = &binding.item;
-            let id = checker.local_id(&binding.name);
+            let id = context.value_targets.local_id(&binding.name);
             self.local_schemes.insert(
                 id,
                 LocalScheme {
-                    enclosing: checker.type_parameters.len(),
+                    enclosing: context.type_parameters.len(),
                     parameters: binding.parameters.as_ref().map_or(0, Vec::len),
                 },
             );
         }
         for binding in bindings {
-            self.collect_local_definition(checker, &binding.item)?;
+            self.collect_local_definition(context, &binding.item)?;
         }
         Some(())
     }
 
     fn match_expression(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         arguments: &'expr [Expr],
         branches: &'expr [Lambda],
         usage: ExprUse,
     ) -> Option<TermId> {
         let terms = arguments
             .iter()
-            .map(|argument| self.expression(checker, argument, ExprUse::Value))
+            .map(|argument| self.expression(context, argument, ExprUse::Value))
             .collect::<Option<Vec<_>>>()?;
         if let Some(inputs) = self.branch_inputs(&terms) {
-            return self.collect_branch_results(checker, &inputs, branches, usage);
+            return self.collect_branch_results(context, &inputs, branches, usage);
         }
         Some(self.defer(terms, Operation::Branch(branches, usage)))
     }
@@ -540,7 +536,7 @@ impl<'expr> Constraints<'expr> {
 
     fn collect_branch_results(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         inputs: &[Type],
         branches: &'expr [Lambda],
         usage: ExprUse,
@@ -551,7 +547,7 @@ impl<'expr> Constraints<'expr> {
                 if branch.parameters.len() != inputs.len() {
                     return None;
                 }
-                checker.lambda_annotations(branch).ok()
+                context.type_scope().lambda_annotations(branch).ok()
             })
             .collect::<Option<Vec<_>>>()?;
         let mut results = Vec::new();
@@ -564,9 +560,9 @@ impl<'expr> Constraints<'expr> {
             for (parameter, ty) in branch.parameters.iter().zip(parameters) {
                 let term = self.type_term(&ty, None)?;
                 self.local_values
-                    .insert(checker.local_id(&parameter.item.name), term);
+                    .insert(context.value_targets.local_id(&parameter.item.name), term);
             }
-            results.push(Some(self.expression(checker, &branch.body, usage)?));
+            results.push(Some(self.expression(context, &branch.body, usage)?));
         }
         if !coverage.exhaustive() {
             return None;
@@ -588,7 +584,10 @@ impl<'expr> Constraints<'expr> {
         }
     }
 
-    fn resolve_operations(&mut self, checker: &mut Checker<'expr, '_>) -> Option<bool> {
+    fn resolve_operations(
+        &mut self,
+        context: &mut ConstraintContext<'expr, '_, '_>,
+    ) -> Option<bool> {
         let mut changed = false;
         for mut pending in std::mem::take(&mut self.pending_operations) {
             let Term::Pending(terms) = &self.terms[pending.result] else {
@@ -596,8 +595,8 @@ impl<'expr> Constraints<'expr> {
             };
             let result = match &mut pending.operation {
                 Operation::Constructor(owner, parameters, reference, called) => {
-                    if self.constructor_ready(checker, *owner) {
-                        Some(self.constructor(checker, *owner, parameters, reference, *called)?)
+                    if self.constructor_ready(context, *owner) {
+                        Some(self.constructor(context, *owner, parameters, reference, *called)?)
                     } else {
                         None
                     }
@@ -606,13 +605,13 @@ impl<'expr> Constraints<'expr> {
                     id,
                     reference,
                     called,
-                } => self.definition_reference(checker, *id, reference, *called)?,
+                } => self.definition_reference(context, *id, reference, *called)?,
                 Operation::Projection(source) => {
-                    self.resolve_projection(checker, *source, pending.result)?
+                    self.resolve_projection(context, *source, pending.result)?
                 }
                 Operation::Branch(branches, usage) => match self.branch_inputs(terms) {
                     Some(inputs) => {
-                        Some(self.collect_branch_results(checker, &inputs, branches, *usage)?)
+                        Some(self.collect_branch_results(context, &inputs, branches, *usage)?)
                     }
                     None => None,
                 },
@@ -646,11 +645,11 @@ impl<'expr> Constraints<'expr> {
                         let Some(captures) = self.branch_inputs(terms) else {
                             if let Some(work) = probe.as_mut() {
                                 self.share_local_signatures(&mut work.constraints);
-                                std::mem::swap(&mut checker.type_parameters, type_parameters);
-                                let previous_failure = checker.propagated_failure;
-                                let step = work.step(checker);
-                                checker.propagated_failure = previous_failure;
-                                std::mem::swap(&mut checker.type_parameters, type_parameters);
+                                std::mem::swap(&mut context.type_parameters, type_parameters);
+                                let previous_failure = context.propagated_failure;
+                                let step = work.step(context);
+                                context.propagated_failure = previous_failure;
+                                std::mem::swap(&mut context.type_parameters, type_parameters);
                                 if let Ok(SolveStep::Pending { .. } | SolveStep::Solved(_)) = &step
                                 {
                                     changed |=
@@ -693,9 +692,9 @@ impl<'expr> Constraints<'expr> {
                     }
                     *probe = None;
                     self.share_local_signatures(plan);
-                    std::mem::swap(&mut checker.type_parameters, type_parameters);
-                    let step = plan.step(checker, *root);
-                    std::mem::swap(&mut checker.type_parameters, type_parameters);
+                    std::mem::swap(&mut context.type_parameters, type_parameters);
+                    let step = plan.step(context, *root);
+                    std::mem::swap(&mut context.type_parameters, type_parameters);
                     if matches!(
                         step,
                         Ok(SolveStep::Pending { changed: true } | SolveStep::Solved(_))
@@ -729,8 +728,8 @@ impl<'expr> Constraints<'expr> {
                 }
                 Operation::Member(name, called) => {
                     let receiver = terms[0];
-                    if self.member_ready(checker, receiver, name) {
-                        Some(self.member(checker, receiver, name, *called)?)
+                    if self.member_ready(context, receiver, name) {
+                        Some(self.member(context, receiver, name, *called)?)
                     } else {
                         None
                     }
@@ -768,7 +767,7 @@ impl<'expr> Constraints<'expr> {
 
     fn definition_reference(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         id: ValueId,
         reference: &'expr NameReference,
         called: bool,
@@ -776,19 +775,19 @@ impl<'expr> Constraints<'expr> {
         let (enclosing, count, known) = if let Some(scheme) = self.local_schemes.get(&id) {
             (scheme.enclosing, scheme.parameters, None)
         } else {
-            let binding = &checker.bindings[id.0];
+            let binding = &context.bindings[id.0];
             let known = match &binding.state {
                 State::Declared(ty) => Some(ty),
                 State::Checked(expr) => Some(&expr.ty),
                 State::Failed(failure) => {
-                    self.dependency_error = Some(checker.propagate_failure(*failure));
+                    self.dependency_error = Some(context.propagate_failure(*failure));
                     return None;
                 }
                 _ => None,
             };
             (0, binding.parameters.len(), known)
         };
-        let published = self.published_signature(checker, id);
+        let published = self.published_signature(context, id);
         let root = published.map(|signature| signature.root);
         let known = known
             .or_else(|| published.and_then(|signature| signature.known.as_ref()))
@@ -802,11 +801,11 @@ impl<'expr> Constraints<'expr> {
             .collect();
         if let Some(ty) = known {
             return self
-                .reference_type(checker, reference, &ty, fixed, count, called)
+                .reference_type(context, reference, &ty, fixed, count, called)
                 .map(Some);
         }
         let root = root.expect("the definition has published a partial signature");
-        let explicit = self.reference_arguments(checker, reference, count, called)?;
+        let explicit = self.reference_arguments(context, reference, count, called)?;
         let source = DefinitionTerm {
             binding: id,
             term: root,
@@ -844,16 +843,16 @@ impl<'expr> Constraints<'expr> {
 
     fn published_signature<'s>(
         &'s self,
-        checker: &'s Checker<'expr, '_>,
+        context: &'s ConstraintContext<'expr, '_, '_>,
         id: ValueId,
     ) -> Option<&'s Signature> {
         self.local_signatures
             .get(&id)
             .or_else(|| self.enclosing_signatures.get(&id))
             .map(Rc::as_ref)
-            .or_else(|| checker.signatures.get(id.0)?.as_ref())
+            .or_else(|| context.signatures.get(id.0)?.as_ref())
             .or_else(|| {
-                checker
+                context
                     .type_signatures
                     .get(&id)
                     .map(|(_, signature)| signature.as_ref())
@@ -872,7 +871,7 @@ impl<'expr> Constraints<'expr> {
 
     fn resolve_projection(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         projection: Projection,
         result: TermId,
     ) -> Option<Option<TermId>> {
@@ -881,24 +880,24 @@ impl<'expr> Constraints<'expr> {
         let mut arguments = projection.arguments;
         let mut aliases = HashSet::new();
         let shape = loop {
-            if let Some(binding) = checker.bindings.get(source.binding.0)
+            if let Some(binding) = context.bindings.get(source.binding.0)
                 && let State::Failed(failure) = binding.state
             {
-                self.dependency_error = Some(checker.propagate_failure(failure));
+                self.dependency_error = Some(context.propagate_failure(failure));
                 return None;
             }
-            if let Some((owner, _)) = checker.type_signatures.get(&source.binding)
-                && let Some(MemberState::Failed(failure)) = checker.members[owner.0]
+            if let Some((owner, _)) = context.type_signatures.get(&source.binding)
+                && let Some(MemberState::Failed(failure)) = context.members[owner.0]
             {
-                self.dependency_error = Some(checker.propagate_failure(failure));
+                self.dependency_error = Some(context.propagate_failure(failure));
                 return None;
             }
             let signature =
-                if let Some(signature) = self.published_signature(checker, source.binding) {
+                if let Some(signature) = self.published_signature(context, source.binding) {
                     scope = source.binding;
                     Some(signature)
                 } else {
-                    self.published_signature(checker, scope)
+                    self.published_signature(context, scope)
                         .and_then(|signature| signature.nested(source.binding))
                 };
             let Some(term) = signature.and_then(|signature| signature.terms.get(&source.term))
@@ -918,7 +917,7 @@ impl<'expr> Constraints<'expr> {
             if source.binding != target.binding {
                 arguments = None;
             }
-            if self.published_signature(checker, *target_scope).is_some() {
+            if self.published_signature(context, *target_scope).is_some() {
                 scope = *target_scope;
             }
             source = *target;
@@ -996,13 +995,13 @@ impl<'expr> Constraints<'expr> {
 
     fn call(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         callee: TermId,
         arguments: &'expr [Expr],
     ) -> Option<TermId> {
         let actual = arguments
             .iter()
-            .map(|argument| self.expression(checker, argument, ExprUse::Expected))
+            .map(|argument| self.expression(context, argument, ExprUse::Expected))
             .collect::<Option<Vec<_>>>()?;
         let callee = self.representative(callee);
         if self.awaiting_type(callee) {
@@ -1051,14 +1050,14 @@ impl<'expr> Constraints<'expr> {
 
     fn array(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         items: &'expr [Expr],
         usage: ExprUse,
     ) -> Option<TermId> {
         let element = self.term(Term::Variable);
         let mut item_types = Vec::new();
         for item in items {
-            let actual = self.expression(checker, item, usage)?;
+            let actual = self.expression(context, item, usage)?;
             item_types.push(actual);
             self.requirements.push(Requirement {
                 actual,
@@ -1072,10 +1071,10 @@ impl<'expr> Constraints<'expr> {
 
     fn collect_local_definition(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         definition: &'expr BindingDefinition,
     ) -> Option<()> {
-        let id = checker.local_id(&definition.name);
+        let id = context.value_targets.local_id(&definition.name);
         let parameters = definition.parameters.as_deref().unwrap_or_default();
         if parameters
             .iter()
@@ -1093,17 +1092,17 @@ impl<'expr> Constraints<'expr> {
         let values = self.local_values.clone();
         let schemes = self.local_schemes.clone();
         let signatures = self.local_signatures.clone();
-        let enclosing = checker.type_parameters.len();
-        let type_parameters = checker
+        let enclosing = context.type_parameters.len();
+        let type_parameters = context
             .type_parameters
             .iter()
             .copied()
             .chain(parameters)
             .collect();
-        let outer = std::mem::replace(&mut checker.type_parameters, type_parameters);
+        let outer = std::mem::replace(&mut context.type_parameters, type_parameters);
         let outer_references = std::mem::take(&mut self.local_references);
-        let root = self.expression(checker, &definition.expr, ExprUse::Value);
-        let type_parameters = std::mem::replace(&mut checker.type_parameters, outer);
+        let root = self.expression(context, &definition.expr, ExprUse::Value);
+        let type_parameters = std::mem::replace(&mut context.type_parameters, outer);
         let references = std::mem::replace(&mut self.local_references, outer_references);
         let root = root?;
 
@@ -1223,19 +1222,19 @@ impl<'expr> Constraints<'expr> {
 
     fn reference(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         reference: &'expr NameReference,
         called: bool,
     ) -> Option<TermId> {
-        let id = match checker
+        let id = match context
             .value_targets
             .get(&reference.name)
             .expect("the value name was resolved")
         {
             ValueTarget::Binding(id) => id,
             ValueTarget::Constructor(owner, parameters) => {
-                if self.constructor_ready(checker, owner) {
-                    return self.constructor(checker, owner, parameters, reference, called);
+                if self.constructor_ready(context, owner) {
+                    return self.constructor(context, owner, parameters, reference, called);
                 }
                 return Some(self.defer(
                     vec![],
@@ -1244,7 +1243,7 @@ impl<'expr> Constraints<'expr> {
             }
         };
         if let Some(scheme) = self.local_schemes.get(&id).cloned() {
-            self.reference_arguments(checker, reference, scheme.parameters, called)?;
+            self.reference_arguments(context, reference, scheme.parameters, called)?;
             if !self
                 .local_references
                 .iter()
@@ -1261,15 +1260,12 @@ impl<'expr> Constraints<'expr> {
                 },
             ));
         }
-        if reference.type_arguments.is_none() {
-            if let Some(&ty) = self.local_values.get(&id) {
-                return Some(ty);
-            }
-            if let Some(ty) = checker.local_types.get(&id) {
-                return self.type_term(ty, None);
-            }
+        if reference.type_arguments.is_none()
+            && let Some(&ty) = self.local_values.get(&id)
+        {
+            return Some(ty);
         }
-        let binding = checker.binding(id)?;
+        let binding = context.bindings.get(id.0)?;
         if binding
             .parameters
             .iter()
@@ -1278,13 +1274,11 @@ impl<'expr> Constraints<'expr> {
             return None;
         }
         if let State::Failed(failure) = binding.state {
-            self.dependency_error = Some(checker.propagate_failure(failure));
+            self.dependency_error = Some(context.propagate_failure(failure));
             return None;
         }
-        if id.0 < checker.bindings.len()
-            && matches!(binding.state, State::Pending(_) | State::Inferring)
-        {
-            checker.record_incomplete_dependency(id, reference.name.cursor);
+        if matches!(binding.state, State::Pending(_) | State::Inferring) {
+            context.record_incomplete_dependency(id, reference.name.cursor);
             return Some(self.defer(
                 vec![],
                 Operation::Definition {
@@ -1310,7 +1304,7 @@ impl<'expr> Constraints<'expr> {
         let fixed = (0..binding.enclosing_type_parameters.len())
             .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
             .collect();
-        self.reference_type(checker, reference, signature, fixed, count, called)
+        self.reference_type(context, reference, signature, fixed, count, called)
     }
 
     fn member_owner(&self, receiver: TermId) -> Option<(TypeId, &[TermId])> {
@@ -1322,10 +1316,10 @@ impl<'expr> Constraints<'expr> {
         Some((*owner, arguments))
     }
 
-    fn constructor_ready(&self, checker: &Checker<'expr, '_>, owner: TypeId) -> bool {
-        self.published_constructor(checker, owner).is_some()
-            || checker.type_candidates[owner.0].constructor.is_some()
-            || match checker.members[owner.0] {
+    fn constructor_ready(&self, context: &ConstraintContext<'expr, '_, '_>, owner: TypeId) -> bool {
+        self.published_constructor(context, owner).is_some()
+            || context.type_candidates[owner.0].constructor.is_some()
+            || match context.members[owner.0] {
                 Some(MemberState::Pending(body) | MemberState::Inferring(body)) => body
                     .constructor
                     .iter()
@@ -1336,29 +1330,27 @@ impl<'expr> Constraints<'expr> {
 
     fn constructor(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         owner: TypeId,
         parameters: &[crate::syntax::TypeParameter],
         reference: &NameReference,
         called: bool,
     ) -> Option<TermId> {
-        if let Some(source) = self.published_constructor(checker, owner) {
-            if parameters
-                .iter()
-                .any(|parameter| !parameter.bounds.is_empty())
-            {
-                return None;
-            }
-            checker.record_checked_dependency(super::Definition::Type(owner));
+        if parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
+        {
+            return None;
+        }
+        context.record_type_dependency(owner);
+        if let Some(source) = self.published_constructor(context, owner) {
             let explicit =
-                self.reference_arguments(checker, reference, parameters.len(), called)?;
+                self.reference_arguments(context, reference, parameters.len(), called)?;
             return self.project_reference(reference, source, vec![], &explicit);
         }
-        let signature = checker
-            .constructor_type(owner, parameters, reference.name.cursor)
-            .ok()?;
+        let signature = context.known_constructor(owner, parameters.len())?;
         self.reference_type(
-            checker,
+            context,
             reference,
             &signature,
             vec![],
@@ -1369,17 +1361,17 @@ impl<'expr> Constraints<'expr> {
 
     fn published_constructor(
         &self,
-        checker: &Checker<'expr, '_>,
+        context: &ConstraintContext<'expr, '_, '_>,
         owner: TypeId,
     ) -> Option<DefinitionTerm> {
         if !matches!(
-            checker.members[owner.0],
+            context.members[owner.0],
             Some(MemberState::Pending(_) | MemberState::Inferring(_))
         ) {
             return None;
         }
-        let binding = checker.constructor_id(owner);
-        let (_, signature) = checker.type_signatures.get(&binding)?;
+        let binding = context.constructor_id(owner);
+        let (_, signature) = context.type_signatures.get(&binding)?;
         Some(DefinitionTerm {
             binding,
             term: signature.root,
@@ -1388,26 +1380,26 @@ impl<'expr> Constraints<'expr> {
 
     fn member_ready(
         &self,
-        checker: &Checker<'expr, '_>,
+        context: &ConstraintContext<'expr, '_, '_>,
         receiver: TermId,
         name: &NameReference,
     ) -> bool {
         self.member_owner(receiver).is_some_and(|(owner, _)| {
-            Self::published_member(checker, owner, name).is_some()
+            Self::published_member(context, owner, name).is_some()
                 || !matches!(
-                    checker.members[owner.0],
+                    context.members[owner.0],
                     Some(MemberState::Pending(_) | MemberState::Inferring(_))
                 )
         })
     }
 
     fn published_member<'s>(
-        checker: &'s Checker<'expr, '_>,
+        context: &'s ConstraintContext<'expr, '_, '_>,
         owner: TypeId,
         name: &NameReference,
     ) -> Option<(DefinitionTerm, &'expr [crate::syntax::TypeParameter])> {
         let Some(MemberState::Pending(body) | MemberState::Inferring(body)) =
-            &checker.members[owner.0]
+            &context.members[owner.0]
         else {
             return None;
         };
@@ -1416,8 +1408,8 @@ impl<'expr> Constraints<'expr> {
             .iter()
             .find(|binding| binding.item.name.as_str() == name.name.as_str())?
             .item;
-        let binding = checker.local_id(&definition.name);
-        let (_, signature) = checker.type_signatures.get(&binding)?;
+        let binding = context.value_targets.local_id(&definition.name);
+        let (_, signature) = context.type_signatures.get(&binding)?;
         Some((
             DefinitionTerm {
                 binding,
@@ -1429,48 +1421,54 @@ impl<'expr> Constraints<'expr> {
 
     fn member(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         receiver: TermId,
         name: &NameReference,
         called: bool,
     ) -> Option<TermId> {
         let (owner, fixed) = self.member_owner(receiver)?;
         let fixed = fixed.to_vec();
-        if let Some((source, parameters)) = Self::published_member(checker, owner, name) {
+        if let Some((source, parameters)) = Self::published_member(context, owner, name) {
             if parameters
                 .iter()
                 .any(|parameter| !parameter.bounds.is_empty())
             {
                 return None;
             }
-            checker.record_checked_dependency(super::Definition::Type(owner));
-            let explicit = self.reference_arguments(checker, name, parameters.len(), called)?;
+            context.record_type_dependency(owner);
+            let explicit = self.reference_arguments(context, name, parameters.len(), called)?;
             return self.project_reference(name, source, fixed, &explicit);
         }
-        let (_, declaration) = checker
-            .member_declaration_for(owner, name, name.name.cursor)
-            .ok()??;
+        context.record_type_dependency(owner);
+        let declaration = context.known_member(owner, name.name.as_str())?;
+        if declaration
+            .type_parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
+        {
+            return None;
+        }
         let count = declaration.type_parameters.len();
         let ty = declaration.ty.clone();
-        self.reference_type(checker, name, &ty, fixed, count, called)
+        self.reference_type(context, name, &ty, fixed, count, called)
     }
 
     fn reference_type(
         &mut self,
-        checker: &Checker<'expr, '_>,
+        context: &ConstraintContext<'expr, '_, '_>,
         reference: &NameReference,
         signature: &Type,
         fixed: Vec<TermId>,
         count: usize,
         called: bool,
     ) -> Option<TermId> {
-        let explicit = self.reference_arguments(checker, reference, count, called)?;
+        let explicit = self.reference_arguments(context, reference, count, called)?;
         self.instantiate(ptr::from_ref(&reference.name), signature, fixed, &explicit)
     }
 
     fn reference_arguments(
         &self,
-        checker: &Checker<'expr, '_>,
+        context: &ConstraintContext<'expr, '_, '_>,
         reference: &NameReference,
         count: usize,
         called: bool,
@@ -1479,7 +1477,8 @@ impl<'expr> Constraints<'expr> {
             return None;
         }
         Some(
-            checker
+            context
+                .type_scope()
                 .explicit_type_arguments(reference, count, reference.name.cursor)
                 .ok()?
                 .unwrap_or_else(|| vec![None; count]),
@@ -1611,64 +1610,12 @@ impl<'expr> Constraints<'expr> {
         }
     }
 
-    fn solve_equalities(
-        &mut self,
-        mut equalities: Vec<(TermId, TermId)>,
-        mut on_link: impl FnMut(TermId),
-    ) -> Option<Vec<(TermId, TermId)>> {
-        let mut unresolved = Vec::new();
-        while let Some((left, right)) = equalities.pop() {
-            let left = self.representative(left);
-            let right = self.representative(right);
-            if left == right {
-                continue;
-            }
-            match (&self.terms[left], &self.terms[right]) {
-                (Term::Pending(_), _) | (_, Term::Pending(_)) => {
-                    unresolved.push((left, right));
-                }
-                (Term::Variable, _) if left >= self.frozen_terms && !self.contains(right, left) => {
-                    self.terms[left] = Term::Link(right);
-                    on_link(left);
-                }
-                (_, Term::Variable)
-                    if right >= self.frozen_terms && !self.contains(left, right) =>
-                {
-                    self.terms[right] = Term::Link(left);
-                    on_link(right);
-                }
-                (Term::Array(left), Term::Array(right)) => equalities.push((*left, *right)),
-                (Term::Named(a, left), Term::Named(b, right))
-                    if a == b && left.len() == right.len() =>
-                {
-                    equalities.extend(left.iter().copied().zip(right.iter().copied()));
-                }
-                (Term::Function(left, a), Term::Function(right, b))
-                    if left.len() == right.len() =>
-                {
-                    equalities.extend(left.iter().copied().zip(right.iter().copied()));
-                    equalities.push((*a, *b));
-                }
-                (Term::Union(_) | Term::Match { .. }, _)
-                | (_, Term::Union(_) | Term::Match { .. }) => {
-                    match (self.concrete_type(left), self.concrete_type(right)) {
-                        (Some(left), Some(right)) if same_type(&left, &right) => {}
-                        (Some(_), Some(_)) => return None,
-                        _ => unresolved.push((left, right)),
-                    }
-                }
-                _ => return None,
-            }
-        }
-        Some(unresolved)
-    }
-
     fn step(
         &mut self,
-        checker: &mut Checker<'expr, '_>,
+        context: &mut ConstraintContext<'expr, '_, '_>,
         root: TermId,
     ) -> Result<SolveStep, CheckError> {
-        let branches = self.resolve_operations(checker);
+        let branches = self.resolve_operations(context);
         if let Some(error) = self.dependency_error.take() {
             return Err(error);
         }
@@ -1680,419 +1627,6 @@ impl<'expr> Constraints<'expr> {
                 changed: changed || branches,
             },
             result => result,
-        })
-    }
-
-    fn solve_pending(&mut self, root: TermId) -> SolveStep {
-        let resolved_match = self.resolve_matches();
-        let equalities = std::mem::take(&mut self.equalities);
-        let mut linked = false;
-        let Some(unresolved) = self.solve_equalities(equalities, |_| linked = true) else {
-            return SolveStep::Conflict;
-        };
-        if self.requirements.is_empty()
-            && unresolved.is_empty()
-            && self.pending_operations.is_empty()
-        {
-            return match self.solution(root) {
-                Some(solution) => SolveStep::Solved(solution),
-                None => SolveStep::Pending {
-                    changed: linked || resolved_match,
-                },
-            };
-        }
-
-        let mut pending = std::mem::take(&mut self.requirements);
-        let count = pending.len();
-        let mut conflict = false;
-        pending.retain(|requirement| match self.satisfy(requirement) {
-            RequirementState::Satisfied => false,
-            RequirementState::Pending => true,
-            RequirementState::Conflict => {
-                conflict = true;
-                false
-            }
-        });
-        if conflict {
-            return SolveStep::Conflict;
-        }
-
-        let changed = resolved_match
-            || linked
-            || pending.len() != count
-            || self.add_bound_equalities(&pending)
-            || self.add_residual_equalities(&pending, &unresolved);
-        self.requirements.extend(pending);
-        self.equalities.extend(unresolved);
-        SolveStep::Pending { changed }
-    }
-
-    fn resolve_matches(&mut self) -> bool {
-        let mut pending = std::mem::take(&mut self.pending_matches);
-        let count = pending.len();
-        pending.retain(|&id| {
-            let Term::Match {
-                ty,
-                arguments: Some(arguments),
-            } = &self.terms[id]
-            else {
-                unreachable!("only matches awaiting type arguments are pending");
-            };
-            let substitutions = arguments
-                .iter()
-                .enumerate()
-                .map(|(index, argument)| match argument {
-                    Some(id) => self.concrete_type(*id),
-                    None => Some(Type::Named {
-                        target: TypeTarget::Parameter(index),
-                        arguments: vec![],
-                    }),
-                })
-                .collect::<Option<Vec<_>>>();
-            let Some(substitutions) = substitutions else {
-                return true;
-            };
-            let ty = ty.substitute(&substitutions);
-            let resolved = self
-                .type_term(&ty, None)
-                .expect("a resolved match type is representable");
-            self.terms[id] = Term::Link(resolved);
-            false
-        });
-        self.pending_matches = pending;
-        self.pending_matches.len() != count
-    }
-
-    fn satisfy(&mut self, requirement: &Requirement) -> RequirementState {
-        let actual = self.representative(requirement.actual);
-        let required = self.representative(requirement.expected);
-        if actual == required {
-            return RequirementState::Satisfied;
-        }
-        if let (Some(actual_type), Some(required_type)) =
-            (self.concrete_type(actual), self.concrete_type(required))
-        {
-            if !is_assignable(&actual_type, &required_type) {
-                return RequirementState::Conflict;
-            }
-            if matches!(required_type, Type::Union(_))
-                && !matches!(actual_type, Type::Union(_))
-                && !contains_match_type(&actual_type)
-                && let Some(expression) = requirement.expression
-            {
-                self.expected.insert(expression, actual_type);
-            }
-            return RequirementState::Satisfied;
-        }
-        if let Term::Union(arms) = &self.terms[actual]
-            && !matches!(self.terms[required], Term::Variable)
-            && !self.awaiting_type(required)
-        {
-            self.requirements
-                .extend(arms.iter().map(|&actual| Requirement {
-                    actual,
-                    expected: required,
-                    expression: None,
-                }));
-            return RequirementState::Satisfied;
-        }
-        if let Term::Union(alternatives) = &self.terms[required] {
-            if self.concrete_type(required).is_none()
-                || matches!(self.terms[actual], Term::Match { .. } | Term::Pending(_))
-            {
-                return RequirementState::Pending;
-            }
-            let mut matching = alternatives
-                .clone()
-                .into_iter()
-                .filter(|&alternative| self.compatible(actual, alternative));
-            if let Some(alternative) = matching.next()
-                && matching.next().is_none()
-                && let Some(ty) = self.concrete_type(alternative)
-            {
-                if let Some(expression) = requirement.expression {
-                    self.expected.insert(expression, ty);
-                }
-                self.equalities.push((actual, alternative));
-                return RequirementState::Satisfied;
-            }
-            return RequirementState::Pending;
-        }
-        if matches!(
-            self.terms[actual],
-            Term::Variable | Term::Match { .. } | Term::Pending(_)
-        ) || matches!(
-            self.terms[required],
-            Term::Variable | Term::Match { .. } | Term::Pending(_)
-        ) {
-            return RequirementState::Pending;
-        }
-        self.equalities.push((actual, required));
-        RequirementState::Satisfied
-    }
-
-    fn solution(&mut self, root: TermId) -> Option<BindingSolution> {
-        let ty = self.concrete_type(root)?;
-        let applications = self
-            .applications
-            .iter()
-            .map(|(&name, arguments)| {
-                let arguments = arguments
-                    .iter()
-                    .map(|&id| self.concrete_type(id))
-                    .collect::<Option<_>>()?;
-                Some((name, arguments))
-            })
-            .collect::<Option<_>>()?;
-        let lambda_parameters = self
-            .lambda_parameters
-            .iter()
-            .map(|(&lambda, parameters)| {
-                Some((
-                    lambda,
-                    parameters
-                        .iter()
-                        .map(|&id| self.concrete_type(id))
-                        .collect::<Option<_>>()?,
-                ))
-            })
-            .collect::<Option<_>>()?;
-        Some(BindingSolution {
-            ty,
-            applications,
-            expected: std::mem::take(&mut self.expected),
-            lambda_parameters,
-            locals: (!self.local_solutions.is_empty())
-                .then(|| Rc::new(std::mem::take(&mut self.local_solutions))),
-        })
-    }
-
-    fn add_bound_equalities(&mut self, requirements: &[Requirement]) -> bool {
-        let mut bounds = BTreeMap::<TermId, Bounds>::new();
-        let mut links = Vec::new();
-        for requirement in requirements {
-            let actual = self.representative(requirement.actual);
-            let expected = self.representative(requirement.expected);
-            match (&self.terms[actual], &self.terms[expected]) {
-                (Term::Variable, Term::Variable) if actual != expected => {
-                    links.push((actual, expected))
-                }
-                (Term::Variable, _) => {
-                    if let Some(ty) = self.concrete_type(expected) {
-                        bounds.entry(actual).or_default().upper.push(ty);
-                    }
-                }
-                (_, Term::Variable) => {
-                    if let Some(ty) = self.concrete_type(actual) {
-                        bounds.entry(expected).or_default().lower.push(ty);
-                    }
-                }
-                _ => {}
-            }
-        }
-        loop {
-            let mut changed = false;
-            for &(source, target) in &links {
-                let lower = bounds.get(&source).map(|bounds| bounds.lower.clone());
-                let upper = bounds.get(&target).map(|bounds| bounds.upper.clone());
-                if let Some(lower) = lower {
-                    changed |= add_bounds(&mut bounds.entry(target).or_default().lower, lower);
-                }
-                if let Some(upper) = upper {
-                    changed |= add_bounds(&mut bounds.entry(source).or_default().upper, upper);
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        let mut provisional = BTreeMap::<TermId, Vec<Type>>::new();
-        for (source, target) in &links {
-            let generic = self
-                .applications
-                .values()
-                .flatten()
-                .any(|&argument| self.representative(argument) == *target);
-            if generic
-                && bounds
-                    .get(target)
-                    .is_none_or(|bounds| bounds.lower.is_empty())
-                && let Some(source) = bounds.get(source)
-            {
-                add_bounds(
-                    provisional.entry(*target).or_default(),
-                    source.upper.clone(),
-                );
-            }
-        }
-        for (&target, types) in &provisional {
-            let mut allowed = types.clone();
-            if let Some(target) = bounds.get(&target) {
-                add_bounds(&mut allowed, target.upper.clone());
-            }
-            if let Some(candidate) = intersect(&allowed) {
-                add_bounds(
-                    &mut bounds.entry(target).or_default().upper,
-                    vec![candidate.clone()],
-                );
-                for &(source, destination) in &links {
-                    if destination == target {
-                        add_bounds(
-                            &mut bounds.entry(source).or_default().upper,
-                            vec![candidate.clone()],
-                        );
-                    }
-                }
-            }
-        }
-        let mut from_inputs = Vec::new();
-        let mut from_expectations = Vec::new();
-        for (variable, bounds) in bounds {
-            let array_items = self
-                .array_items
-                .iter()
-                .filter(|&(&id, _)| self.representative(id) == variable)
-                .flat_map(|(_, items)| items.iter().copied())
-                .collect::<Vec<_>>();
-            let parameter = self
-                .lambda_parameters
-                .values()
-                .flatten()
-                .chain(&self.scope_parameters)
-                .any(|&id| self.representative(id) == variable);
-            let fits = |ty: &Type| {
-                bounds.lower.iter().all(|lower| is_assignable(lower, ty))
-                    && bounds.upper.iter().all(|upper| is_assignable(ty, upper))
-            };
-            let from_lower = if !array_items.is_empty() {
-                let mut alternatives = Vec::new();
-                if let Some(items) = self.branch_inputs(&array_items) {
-                    for ty in items {
-                        collect_alternatives(&mut alternatives, ty);
-                    }
-                    Some(union_type(alternatives))
-                } else {
-                    None
-                }
-            } else {
-                bounds.lower.iter().find(|ty| fits(ty)).cloned()
-            };
-            if let Some(candidate) = from_lower.filter(|ty| fits(ty)) {
-                from_inputs.push((variable, candidate));
-            } else if let Some(candidate) = intersect(&bounds.upper).filter(|ty| {
-                (parameter || !matches!(ty, Type::Union(_)) || !bounds.lower.is_empty()) && fits(ty)
-            }) {
-                from_expectations.push((variable, candidate));
-            }
-        }
-        let candidates = if from_inputs.is_empty() {
-            from_expectations
-        } else {
-            from_inputs
-        };
-        let mut changed = false;
-        for (variable, candidate) in candidates {
-            if let Some(term) = self.type_term(&candidate, None) {
-                self.equalities.push((variable, term));
-                changed = true;
-            }
-        }
-        changed
-    }
-
-    fn add_residual_equalities(
-        &mut self,
-        requirements: &[Requirement],
-        equalities: &[(TermId, TermId)],
-    ) -> bool {
-        let mut residuals = BTreeMap::<TermId, Vec<Type>>::new();
-        let coverage = requirements.iter().map(|r| (r.expected, r.actual));
-        let equivalence = equalities.iter().flat_map(|&(a, b)| [(a, b), (b, a)]);
-        for (pattern, input) in coverage.chain(equivalence) {
-            let pattern = self.representative(pattern);
-            if !matches!(self.terms[pattern], Term::Union(_)) {
-                continue;
-            }
-            let Some(input) = self.concrete_type(input) else {
-                continue;
-            };
-            let mut fixed = Vec::new();
-            let mut open = Vec::new();
-            if !self.union_arms(pattern, &mut fixed, &mut open) || open.is_empty() {
-                continue;
-            }
-            let Some(remainder) = union_remainder(&input, fixed) else {
-                continue;
-            };
-            for variable in open {
-                let alternatives = residuals.entry(variable).or_default();
-                for ty in &remainder {
-                    collect_alternatives(alternatives, ty.clone());
-                }
-            }
-        }
-        let changed = !residuals.is_empty();
-        for (variable, remainder) in residuals {
-            let ty = self
-                .type_term(&union_type(remainder), None)
-                .expect("a residual of representable types is representable");
-            self.equalities.push((variable, ty));
-        }
-        changed
-    }
-
-    fn union_arms(&self, id: TermId, fixed: &mut Vec<Type>, open: &mut Vec<TermId>) -> bool {
-        let id = self.representative(id);
-        match &self.terms[id] {
-            Term::Union(arms) => arms.iter().all(|&arm| self.union_arms(arm, fixed, open)),
-            Term::Variable => {
-                open.push(id);
-                true
-            }
-            _ => {
-                if let Some(ty) = self.concrete_type(id) {
-                    fixed.push(ty);
-                    true
-                } else {
-                    false
-                }
-            }
-        }
-    }
-
-    fn compatible(&mut self, left: TermId, right: TermId) -> bool {
-        let mut linked = Vec::new();
-        let compatible = self
-            .solve_equalities(vec![(left, right)], |id| linked.push(id))
-            .is_some_and(|unresolved| {
-                unresolved.into_iter().all(|(left, right)| {
-                    self.fixed_union_arms_fit(left, right) && self.fixed_union_arms_fit(right, left)
-                }) && self.array_items.iter().all(|(&element, items)| {
-                    self.concrete_type(element).is_none_or(|expected| {
-                        items.iter().all(|&item| {
-                            self.concrete_type(item)
-                                .is_none_or(|actual| is_assignable(&actual, &expected))
-                        })
-                    })
-                })
-            });
-        for id in linked {
-            self.terms[id] = Term::Variable;
-        }
-        compatible
-    }
-
-    fn fixed_union_arms_fit(&self, pattern: TermId, known: TermId) -> bool {
-        let pattern = self.representative(pattern);
-        let Term::Union(arms) = &self.terms[pattern] else {
-            return true;
-        };
-        let Some(known) = self.concrete_type(known) else {
-            return true;
-        };
-        arms.iter().all(|&arm| {
-            self.concrete_type(arm)
-                .is_none_or(|fixed| is_assignable(&fixed, &known))
         })
     }
 
@@ -2130,17 +1664,6 @@ impl<'expr> Constraints<'expr> {
             Term::Link(_) => unreachable!("a representative has no link"),
         })
     }
-}
-
-fn add_bounds(existing: &mut Vec<Type>, new: Vec<Type>) -> bool {
-    let mut changed = false;
-    for ty in new {
-        if !existing.iter().any(|old| same_type(old, &ty)) {
-            existing.push(ty);
-            changed = true;
-        }
-    }
-    changed
 }
 
 pub(super) fn union_remainder(input: &Type, fixed: Vec<Type>) -> Option<Vec<Type>> {

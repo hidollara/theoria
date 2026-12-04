@@ -1,4 +1,5 @@
 mod branch;
+mod constraint_context;
 mod constraints;
 mod expression;
 mod generic;
@@ -12,10 +13,7 @@ use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
 use self::members::{DeclaredMembers, MemberState, TypeCandidates};
-use super::{
-    ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
-    values::ValueTarget,
-};
+use super::{ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt, rc::Rc};
 
@@ -549,10 +547,7 @@ impl<'a, 's> Checker<'a, 's> {
     }
 
     fn local_id(&self, name: &syntax::Identifier) -> ValueId {
-        let Some(ValueTarget::Binding(id)) = self.value_targets.get(name) else {
-            unreachable!("a local declaration has a binding target");
-        };
-        id
+        self.value_targets.local_id(name)
     }
 
     fn binding(&self, id: ValueId) -> Option<&Binding<'a, 's>> {
