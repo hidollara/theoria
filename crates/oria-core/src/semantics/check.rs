@@ -8,12 +8,12 @@ mod members;
 mod names;
 mod solve;
 
-pub use self::branch::MatchType;
 use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
 use self::members::{DeclaredMembers, MemberState, TypeCandidates};
-use super::{ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
+use super::resolve::ModuleScope;
+use super::{ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt, rc::Rc};
 

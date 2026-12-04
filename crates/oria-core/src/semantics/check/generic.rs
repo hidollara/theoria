@@ -673,6 +673,7 @@ pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
 
 #[cfg(test)]
 mod tests {
+    use super::super::check_bindings;
     #[test]
     fn a_generic_definition_is_checked_once_and_called_at_distinct_types() {
         let module = crate::parse_from_str(
@@ -683,7 +684,7 @@ mod tests {
              second = identity(height)",
         )
         .unwrap();
-        let checked = crate::semantics::check_bindings(&module).unwrap();
+        let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
         assert_eq!(checked.bindings[4].ty(), checked.bindings[1].ty());
     }
@@ -700,7 +701,7 @@ mod tests {
              result = keep(width)",
         )
         .unwrap();
-        let checked = crate::semantics::check_bindings(&module).unwrap();
+        let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
     }
 
@@ -708,7 +709,7 @@ mod tests {
     use super::*;
     use crate::{
         parse_from_str,
-        semantics::{BindingType, TypeId, check_bindings},
+        semantics::{BindingType, TypeId},
     };
 
     #[test]
@@ -1231,7 +1232,7 @@ fn explicit_type_arguments_turn_generic_functions_and_constructors_into_values()
              result = make(copy(width))",
     )
     .unwrap();
-    let result = crate::semantics::check_bindings(&module).unwrap();
+    let result = super::check_bindings(&module).unwrap();
     let width = Type::Named {
         target: TypeTarget::Declaration(crate::semantics::TypeId(0)),
         arguments: vec![],

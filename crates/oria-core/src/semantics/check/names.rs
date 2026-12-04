@@ -1,5 +1,6 @@
+use super::super::resolve::{ModuleScope, resolve_type, resolve_type_with};
 use super::super::{
-    ModuleScope, ResolveError, Type, TypeDeclaration, ValueId, resolve_type, resolve_type_with,
+    ResolveError, Type, TypeDeclaration, ValueId,
     values::{ValueTarget, resolve_definition, resolve_type_body},
 };
 use super::members::{DeclaredMembers, MemberState, TypeBody, collect_members};

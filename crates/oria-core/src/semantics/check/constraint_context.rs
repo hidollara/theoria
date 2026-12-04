@@ -1,4 +1,5 @@
-use super::super::{ModuleScope, Type, TypeDeclaration, TypeId, ValueId};
+use super::super::resolve::ModuleScope;
+use super::super::{Type, TypeDeclaration, TypeId, ValueId};
 use super::constraints::Signature;
 use super::members::{MemberDeclaration, MemberState, TypeCandidates, constructed_type};
 use super::names::{TypeScope, ValueTargets, constructor_annotations, constructor_id};

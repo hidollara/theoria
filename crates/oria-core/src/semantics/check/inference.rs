@@ -144,10 +144,11 @@ pub(super) fn intersect(requirements: &[Type]) -> Option<Type> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::check_bindings;
     use super::*;
     use crate::{
         parse_from_str,
-        semantics::{TypeId, TypeTarget, check_bindings},
+        semantics::{TypeId, TypeTarget},
     };
 
     fn named(index: usize) -> Type {

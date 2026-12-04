@@ -1,3 +1,4 @@
+use super::super::types::{MatchProjection, MatchType};
 use super::expression::expression_cursor;
 use super::{
     CheckError, Checker, ExprKind, Type, TypedExpr, collect_alternatives,
@@ -9,21 +10,6 @@ use crate::{Cursor, semantics::TypeTarget, syntax};
 // Each region contains all combinations of one alternative from each input.
 type InputRegion = Vec<Vec<Type>>;
 type Pattern = Vec<Option<Type>>;
-
-/// A match type that is evaluated once the input types and patterns are concrete.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MatchType {
-    inputs: Vec<Type>,
-    patterns: Vec<Pattern>,
-    projection: Projection,
-    upper: Type,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum Projection {
-    Parameter(usize),
-    Result(Vec<Option<Type>>),
-}
 
 impl MatchType {
     pub(super) fn upper(&self) -> &Type {
@@ -42,7 +28,7 @@ impl MatchType {
                 .flatten()
                 .flatten()
                 .any(|ty| references_parameter(ty, matches))
-            || matches!(&self.projection, Projection::Result(types)
+            || matches!(&self.projection, MatchProjection::Result(types)
                 if types.iter().flatten().any(|ty| references_parameter(ty, matches)))
     }
 
@@ -73,8 +59,8 @@ impl MatchType {
                 inputs,
                 patterns,
                 projection: match &self.projection {
-                    Projection::Parameter(index) => Projection::Parameter(*index),
-                    Projection::Result(types) => Projection::Result(map_results(types)),
+                    MatchProjection::Parameter(index) => MatchProjection::Parameter(*index),
+                    MatchProjection::Result(types) => MatchProjection::Result(map_results(types)),
                 },
                 upper: substitute(&self.upper, arguments),
             }));
@@ -86,11 +72,11 @@ impl MatchType {
             let matched = match_regions(&mut remaining, pattern);
             if let Some(matched) = matched {
                 match &self.projection {
-                    Projection::Parameter(parameter) if index + 1 == patterns.len() => {
+                    MatchProjection::Parameter(parameter) if index + 1 == patterns.len() => {
                         return union(matched.into_iter().nth(*parameter).unwrap());
                     }
-                    Projection::Parameter(_) => {}
-                    Projection::Result(types) => {
+                    MatchProjection::Parameter(_) => {}
+                    MatchProjection::Result(types) => {
                         if let Some(ty) = &types[index] {
                             collect_alternatives(&mut results, substitute(ty, arguments));
                         }
@@ -164,7 +150,7 @@ impl MatchCoverage {
                         Type::Match(Box::new(MatchType {
                             inputs: self.inputs.clone(),
                             patterns: self.patterns.clone(),
-                            projection: Projection::Parameter(index),
+                            projection: MatchProjection::Parameter(index),
                             upper,
                         }))
                     } else {
@@ -193,7 +179,7 @@ impl MatchCoverage {
             Type::Match(Box::new(MatchType {
                 inputs: self.inputs,
                 patterns: self.patterns,
-                projection: Projection::Result(branch_results),
+                projection: MatchProjection::Result(branch_results),
                 upper,
             }))
         } else {
@@ -461,12 +447,11 @@ fn may_be_equal(left: &Type, right: &Type) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::check_bindings;
     use super::*;
     use crate::{
         parse_from_str,
-        semantics::{
-            CheckWarning, CheckedBindingBody, TypeId, TypeTarget, ValueId, check_bindings,
-        },
+        semantics::{CheckWarning, CheckedBindingBody, TypeId, TypeTarget, ValueId},
     };
 
     fn named(index: usize) -> Type {

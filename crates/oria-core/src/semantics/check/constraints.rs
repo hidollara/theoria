@@ -1,3 +1,4 @@
+use super::super::types::MatchType;
 mod solver;
 
 use super::super::values::ValueTarget;
@@ -8,8 +9,8 @@ use super::members::{TypeBody, constructed_type};
 use super::names::constructor_annotations;
 use super::solve::unresolved_cycle;
 use super::{
-    CheckError, MatchType, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives,
-    is_assignable, upper_bound,
+    CheckError, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives, is_assignable,
+    upper_bound,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -1696,10 +1697,11 @@ pub(super) fn union_type(mut alternatives: Vec<Type>) -> Type {
 
 #[cfg(test)]
 mod tests {
+    use super::super::check_bindings;
     use super::{Constraints, Requirement, SolveStep, Term};
     use crate::{
         parse_from_str,
-        semantics::{CheckError, Type, TypeId, TypeTarget, check_bindings},
+        semantics::{CheckError, Type, TypeId, TypeTarget},
     };
 
     #[test]

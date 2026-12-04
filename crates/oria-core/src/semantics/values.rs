@@ -1,4 +1,5 @@
-use super::{ModuleScope, ResolveError, TypeId};
+use super::resolve::ModuleScope;
+use super::{ResolveError, TypeId};
 use crate::{Cursor, syntax};
 use std::collections::{HashMap, hash_map::Entry};
 

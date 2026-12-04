@@ -1,3 +1,4 @@
+use super::super::resolve::{ModuleScope, resolve_type_with};
 use super::constraints::ApplicationTypes;
 use super::names::constructor_annotations;
 use super::solve::DefinitionResult;
@@ -8,10 +9,7 @@ use super::{
 };
 use crate::{
     Cursor,
-    semantics::{
-        ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
-        resolve_type_with,
-    },
+    semantics::{ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId},
     syntax,
 };
 use std::collections::HashSet;
@@ -472,11 +470,9 @@ impl<'a, 's> Checker<'a, 's> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::check_bindings;
     use super::*;
-    use crate::{
-        parse_from_str,
-        semantics::{CheckedBindingBody, check_bindings},
-    };
+    use crate::{parse_from_str, semantics::CheckedBindingBody};
 
     #[test]
     fn a_type_body_can_use_the_signature_of_a_binding_that_reads_its_members() {
