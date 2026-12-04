@@ -15,7 +15,7 @@ pub use self::typed::{
     CheckedBinding, CheckedBindingBody, CheckedTypeDefinition, ExprKind, LocalBinding,
     MemberDeclaration, MemberId, TypedExpr,
 };
-pub use self::types::{MatchType, Type, TypeDeclaration, TypeId, TypeTarget};
+pub use self::types::{Type, TypeDeclaration, TypeId, TypeTarget};
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
 };

@@ -1,10 +1,7 @@
 use super::super::{
-    Type, TypeTarget, collect_alternatives, contains_match_type, inference::intersect,
-    is_assignable, same_type,
+    Type, collect_alternatives, inference::intersect, is_assignable, same_type, union_type,
 };
-use super::{
-    BindingSolution, Constraints, Requirement, SolveStep, Term, TermId, union_remainder, union_type,
-};
+use super::{BindingSolution, Constraints, Requirement, SolveStep, Term, TermId, union_remainder};
 use std::{collections::BTreeMap, rc::Rc};
 
 enum RequirementState {
@@ -58,8 +55,7 @@ impl Constraints<'_> {
                     equalities.extend(left.iter().copied().zip(right.iter().copied()));
                     equalities.push((*a, *b));
                 }
-                (Term::Union(_) | Term::Match { .. }, _)
-                | (_, Term::Union(_) | Term::Match { .. }) => {
+                (Term::Union(_), _) | (_, Term::Union(_)) => {
                     match (self.concrete_type(left), self.concrete_type(right)) {
                         (Some(left), Some(right)) if same_type(&left, &right) => {}
                         (Some(_), Some(_)) => return None,
@@ -73,7 +69,6 @@ impl Constraints<'_> {
     }
 
     pub(super) fn solve_pending(&mut self, root: TermId) -> SolveStep {
-        let resolved_match = self.resolve_matches();
         let equalities = std::mem::take(&mut self.equalities);
         let mut linked = false;
         let Some(unresolved) = self.solve_equalities(equalities, |_| linked = true) else {
@@ -85,9 +80,7 @@ impl Constraints<'_> {
         {
             return match self.solution(root) {
                 Some(solution) => SolveStep::Solved(solution),
-                None => SolveStep::Pending {
-                    changed: linked || resolved_match,
-                },
+                None => SolveStep::Pending { changed: linked },
             };
         }
 
@@ -106,50 +99,13 @@ impl Constraints<'_> {
             return SolveStep::Conflict;
         }
 
-        let changed = resolved_match
-            || linked
+        let changed = linked
             || pending.len() != count
             || self.add_bound_equalities(&pending)
             || self.add_residual_equalities(&pending, &unresolved);
         self.requirements.extend(pending);
         self.equalities.extend(unresolved);
         SolveStep::Pending { changed }
-    }
-
-    fn resolve_matches(&mut self) -> bool {
-        let mut pending = std::mem::take(&mut self.pending_matches);
-        let count = pending.len();
-        pending.retain(|&id| {
-            let Term::Match {
-                ty,
-                arguments: Some(arguments),
-            } = &self.terms[id]
-            else {
-                unreachable!("only matches awaiting type arguments are pending");
-            };
-            let substitutions = arguments
-                .iter()
-                .enumerate()
-                .map(|(index, argument)| match argument {
-                    Some(id) => self.concrete_type(*id),
-                    None => Some(Type::Named {
-                        target: TypeTarget::Parameter(index),
-                        arguments: vec![],
-                    }),
-                })
-                .collect::<Option<Vec<_>>>();
-            let Some(substitutions) = substitutions else {
-                return true;
-            };
-            let ty = ty.substitute(&substitutions);
-            let resolved = self
-                .type_term(&ty, None)
-                .expect("a resolved match type is representable");
-            self.terms[id] = Term::Link(resolved);
-            false
-        });
-        self.pending_matches = pending;
-        self.pending_matches.len() != count
     }
 
     fn satisfy(&mut self, requirement: &Requirement) -> RequirementState {
@@ -166,7 +122,6 @@ impl Constraints<'_> {
             }
             if matches!(required_type, Type::Union(_))
                 && !matches!(actual_type, Type::Union(_))
-                && !contains_match_type(&actual_type)
                 && let Some(expression) = requirement.expression
             {
                 self.expected.insert(expression, actual_type);
@@ -187,7 +142,7 @@ impl Constraints<'_> {
         }
         if let Term::Union(alternatives) = &self.terms[required] {
             if self.concrete_type(required).is_none()
-                || matches!(self.terms[actual], Term::Match { .. } | Term::Pending(_))
+                || matches!(self.terms[actual], Term::Pending(_))
             {
                 return RequirementState::Pending;
             }
@@ -207,13 +162,9 @@ impl Constraints<'_> {
             }
             return RequirementState::Pending;
         }
-        if matches!(
-            self.terms[actual],
-            Term::Variable | Term::Match { .. } | Term::Pending(_)
-        ) || matches!(
-            self.terms[required],
-            Term::Variable | Term::Match { .. } | Term::Pending(_)
-        ) {
+        if matches!(self.terms[actual], Term::Variable | Term::Pending(_))
+            || matches!(self.terms[required], Term::Variable | Term::Pending(_))
+        {
             return RequirementState::Pending;
         }
         self.equalities.push((actual, required));

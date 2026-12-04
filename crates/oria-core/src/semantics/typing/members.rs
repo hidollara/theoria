@@ -5,7 +5,6 @@ use super::definitions::DefinitionResult;
 use super::{
     CheckError, Definition, ExprKind, TypeChecker, TypedExpr,
     generic::{CallTypeParameters, substitute},
-    upper_bound,
 };
 use crate::{
     Cursor,
@@ -296,9 +295,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let Type::Named {
             target: TypeTarget::Declaration(owner),
             arguments: owner_arguments,
-        } = upper_bound(&base.ty)
+        } = &base.ty
         else {
-            if matches!(upper_bound(&base.ty), Type::Union(_)) {
+            if matches!(&base.ty, Type::Union(_)) {
                 return Err(CheckError::Unsupported {
                     construct: "members of union values",
                     cursor,

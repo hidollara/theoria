@@ -1,8 +1,8 @@
-use super::constraints::{union_remainder, union_type};
+use super::constraints::union_remainder;
 use super::expression::expression_cursor;
 use super::{
     CheckError, ExprKind, TypeChecker, TypedExpr, collect_alternatives, inference::intersect,
-    is_assignable, same_type, upper_bound,
+    is_assignable, same_type, union_type,
 };
 use crate::{
     Cursor,
@@ -248,7 +248,7 @@ impl<'a> TypeChecker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        let Type::Function { parameters, result } = upper_bound(&callee.ty) else {
+        let Type::Function { parameters, result } = &callee.ty else {
             return Err(CheckError::NotCallable {
                 actual: self.describe(&callee.ty),
                 cursor,
@@ -646,7 +646,6 @@ pub(super) fn references_parameter(ty: &Type, matches: &impl Fn(usize) -> bool) 
             parameters.iter().any(has_parameter) || has_parameter(result)
         }
         Type::Union(items) => items.iter().any(has_parameter),
-        Type::Match(ty) => ty.references_parameter(matches),
     }
 }
 
@@ -666,8 +665,13 @@ pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
             parameters: many(parameters),
             result: Box::new(substitute(result, arguments)),
         },
-        Type::Union(items) => Type::Union(many(items)),
-        Type::Match(ty) => ty.substitute(arguments),
+        Type::Union(items) => {
+            let mut alternatives = Vec::new();
+            for item in items {
+                collect_alternatives(&mut alternatives, substitute(item, arguments));
+            }
+            union_type(alternatives)
+        }
     }
 }
 

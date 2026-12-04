@@ -1,16 +1,15 @@
-use super::super::types::MatchType;
 mod solver;
 
 use super::super::resolve::TypeBody;
 use super::super::values::ValueTarget;
-use super::branch::MatchCoverage;
+use super::branch::{BranchMatch, MatchCoverage};
 use super::constraint_context::ConstraintContext;
 use super::definitions::unresolved_cycle;
 use super::generic::has_parameter;
 use super::members::constructed_type;
 use super::{
     CheckError, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives, is_assignable,
-    upper_bound,
+    union_type,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -48,10 +47,6 @@ enum Term {
     Function(Vec<TermId>, TermId),
     Union(Vec<TermId>),
     Pending(Vec<TermId>),
-    Match {
-        ty: Box<MatchType>,
-        arguments: Option<Vec<Option<TermId>>>,
-    },
 }
 
 #[derive(Clone, Copy)]
@@ -76,10 +71,6 @@ enum Operation<'expr> {
     },
     Projection(Projection),
     Branch(&'expr [Lambda], ExprUse),
-    Project {
-        coverage: Option<Box<MatchCoverage>>,
-        present: Vec<bool>,
-    },
     Local {
         id: ValueId,
         plan: Box<Constraints<'expr>>,
@@ -133,7 +124,6 @@ struct Constraints<'expr> {
     local_solutions: HashMap<ValueId, BindingSolution>,
     array_items: BTreeMap<TermId, Vec<TermId>>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
-    pending_matches: Vec<TermId>,
     pending_operations: Vec<PendingOperation<'expr>>,
     dependency_error: Option<CheckError>,
 }
@@ -142,7 +132,6 @@ struct ScopeStart {
     terms: usize,
     equalities: usize,
     requirements: usize,
-    matches: usize,
     operations: usize,
 }
 
@@ -358,10 +347,6 @@ impl Constraints<'_> {
                         pending.extend(arms);
                         SignatureTerm::Union(arms.clone())
                     }
-                    Term::Match {
-                        ty,
-                        arguments: None,
-                    } => SignatureTerm::Known(Type::Match(ty.clone())),
                     _ => continue,
                 }
             };
@@ -552,36 +537,26 @@ impl<'expr> Constraints<'expr> {
             })
             .collect::<Option<Vec<_>>>()?;
         let mut results = Vec::new();
-        let mut coverage = MatchCoverage::new(inputs.to_vec());
+        let mut coverage = MatchCoverage::new(inputs);
         for (branch, pattern) in branches.iter().zip(patterns) {
-            let Some(parameters) = coverage.select(pattern) else {
-                results.push(None);
-                continue;
+            let parameters = match coverage.select(&pattern) {
+                BranchMatch::Matched(parameters) => parameters,
+                BranchMatch::Shadowed => continue,
+                BranchMatch::Incompatible => return None,
             };
             for (parameter, ty) in branch.parameters.iter().zip(parameters) {
                 let term = self.type_term(&ty, None)?;
                 self.local_values
                     .insert(context.value_targets.local_id(&parameter.item.name), term);
             }
-            results.push(Some(self.expression(context, &branch.body, usage)?));
+            results.push(self.expression(context, &branch.body, usage)?);
         }
         if !coverage.exhaustive() {
             return None;
         }
-        if coverage.deferred() {
-            let present = results.iter().map(Option::is_some).collect();
-            return Some(self.defer(
-                results.into_iter().flatten().collect(),
-                Operation::Project {
-                    coverage: Some(Box::new(coverage)),
-                    present,
-                },
-            ));
-        }
-        let alternatives: Vec<_> = results.into_iter().flatten().collect();
-        match alternatives.as_slice() {
+        match results.as_slice() {
             [result] => Some(*result),
-            _ => Some(self.term(Term::Union(alternatives))),
+            _ => Some(self.term(Term::Union(results))),
         }
     }
 
@@ -616,22 +591,6 @@ impl<'expr> Constraints<'expr> {
                     }
                     None => None,
                 },
-                Operation::Project { coverage, present } => {
-                    if let Some(types) = self.branch_inputs(terms) {
-                        let mut types = types.into_iter();
-                        let results = present
-                            .iter()
-                            .map(|&present| if present { types.next() } else { None })
-                            .collect();
-                        let ty = coverage
-                            .take()
-                            .expect("a pending projection has coverage")
-                            .result(results);
-                        Some(self.type_term(&ty, None)?)
-                    } else {
-                        None
-                    }
-                }
                 Operation::Local {
                     id,
                     plan,
@@ -984,14 +943,7 @@ impl<'expr> Constraints<'expr> {
     }
 
     fn awaiting_type(&self, id: TermId) -> bool {
-        matches!(
-            self.terms[id],
-            Term::Pending(_)
-                | Term::Match {
-                    arguments: Some(_),
-                    ..
-                }
-        )
+        matches!(self.terms[id], Term::Pending(_))
     }
 
     fn call(
@@ -1014,21 +966,10 @@ impl<'expr> Constraints<'expr> {
 
     fn apply_call(
         &mut self,
-        mut callee: TermId,
+        callee: TermId,
         actual: &[TermId],
         arguments: &[Expr],
     ) -> Option<TermId> {
-        if let Term::Match {
-            ty,
-            arguments: None,
-        } = &self.terms[callee]
-        {
-            let signature = upper_bound(ty.upper()).clone();
-            if !matches!(signature, Type::Function { .. }) {
-                return None;
-            }
-            callee = self.type_term(&signature, None)?;
-        }
         if let Term::Function(parameters, result) = &self.terms[callee] {
             if parameters.len() != actual.len() {
                 return None;
@@ -1087,7 +1028,6 @@ impl<'expr> Constraints<'expr> {
             terms: self.terms.len(),
             equalities: self.equalities.len(),
             requirements: self.requirements.len(),
-            matches: self.pending_matches.len(),
             operations: self.pending_operations.len(),
         };
         let values = self.local_values.clone();
@@ -1167,14 +1107,6 @@ impl<'expr> Constraints<'expr> {
                     parameters.iter().copied().for_each(&mut record);
                     record(*result);
                 }
-                Term::Match { arguments, .. } => {
-                    arguments
-                        .iter()
-                        .flatten()
-                        .flatten()
-                        .copied()
-                        .for_each(&mut record);
-                }
                 Term::Variable => {}
             }
         }
@@ -1211,7 +1143,6 @@ impl<'expr> Constraints<'expr> {
             lambda_parameters,
             applications,
             array_items: self.array_items.split_off(&start.terms),
-            pending_matches: self.pending_matches.split_off(start.matches),
             pending_operations: self.pending_operations.split_off(start.operations),
             ..Self::default()
         };
@@ -1551,25 +1482,6 @@ impl<'expr> Constraints<'expr> {
                         .collect::<Option<_>>()?,
                 )
             }
-            Type::Match(ty) => {
-                let arguments = arguments.map(|arguments| {
-                    arguments
-                        .iter()
-                        .enumerate()
-                        .map(|(index, &argument)| {
-                            ty.references_parameter(&|parameter| parameter == index)
-                                .then_some(argument)
-                        })
-                        .collect()
-                });
-                if arguments.is_some() {
-                    self.pending_matches.push(self.terms.len());
-                }
-                Term::Match {
-                    ty: ty.clone(),
-                    arguments,
-                }
-            }
         };
         Some(self.term(term))
     }
@@ -1600,11 +1512,6 @@ impl<'expr> Constraints<'expr> {
             Term::Function(parameters, result) => parameters
                 .iter()
                 .chain([result])
-                .any(|&id| self.contains(id, variable)),
-            Term::Match { arguments, .. } => arguments
-                .iter()
-                .flatten()
-                .flatten()
                 .any(|&id| self.contains(id, variable)),
             Term::Variable => false,
             Term::Link(_) => unreachable!("a representative has no link"),
@@ -1648,19 +1555,13 @@ impl<'expr> Constraints<'expr> {
                     .collect::<Option<_>>()?,
                 result: Box::new(self.concrete_type(*result)?),
             },
-            Term::Union(alternatives) => Type::Union(
-                alternatives
-                    .iter()
-                    .map(|&id| self.concrete_type(id))
-                    .collect::<Option<_>>()?,
-            ),
-            Term::Match {
-                ty,
-                arguments: None,
-            } => Type::Match(ty.clone()),
-            Term::Match {
-                arguments: Some(_), ..
-            } => return None,
+            Term::Union(alternatives) => {
+                let mut types = Vec::new();
+                for &id in alternatives {
+                    collect_alternatives(&mut types, self.concrete_type(id)?);
+                }
+                union_type(types)
+            }
             Term::Variable | Term::Pending(_) => return None,
             Term::Link(_) => unreachable!("a representative has no link"),
         })
@@ -1685,14 +1586,6 @@ pub(super) fn union_remainder(input: &Type, fixed: Vec<Type>) -> Option<Vec<Type
         return None;
     }
     Some(alternatives)
-}
-
-pub(super) fn union_type(mut alternatives: Vec<Type>) -> Type {
-    if alternatives.len() == 1 {
-        alternatives.pop().unwrap()
-    } else {
-        Type::Union(alternatives)
-    }
 }
 
 #[cfg(test)]
@@ -1807,7 +1700,7 @@ mod tests {
     }
 
     #[test]
-    fn a_specialized_match_result_can_resolve_another_generic_call() {
+    fn a_generic_match_result_can_resolve_another_generic_call() {
         let module = parse_from_str(
             "type A: {} type B: {} type Z: {}
              ab: A | B
@@ -1815,7 +1708,7 @@ mod tests {
              toZ: [A] Z
              id<T>: [T] T
              apply<I, O>: [[I] O, I] O
-             mapA<T> = [value: T] ?(value)[[hit: A] toZ(hit), [rest] rest]
+             mapA<T> = [value: A | T] ?(value)[[hit: A] toZ(hit), [rest] rest]
              value = apply(id<_>, mapA(ab))",
         )
         .unwrap();
@@ -1832,14 +1725,20 @@ mod tests {
              expected: Z
              toZ: [A] Z
              use: [A] A
-             mapA<T> = [value: T, y] ?(value)[[hit: A] toZ(y), [rest] (rest) { needed = use(y) }]
+             mapA<T> = [value: A | T, y] ?(value)[[hit: A] toZ(y), [rest] (rest) { needed = use(y) }]
              mapped = mapA(a, a)
              untouched = mapA(b, a)",
         )
         .unwrap();
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[6].ty(), checked.bindings[2].ty());
-        assert_eq!(checked.bindings[7].ty(), checked.bindings[1].ty());
+        assert_eq!(
+            checked.bindings[7].ty(),
+            &Type::Union(vec![
+                checked.bindings[2].ty().clone(),
+                checked.bindings[1].ty().clone()
+            ])
+        );
     }
 
     #[test]
@@ -1966,8 +1865,8 @@ mod tests {
             "type A: {} type B: {} type Z: {}
              toZ: [A] Z
              make<T>: [] T
-             mapA<T> = [value: T] ?(value)[[hit: A] toZ(hit), [rest] rest]
-             value = mapA(make()): B",
+             mapA<T> = [value: A | T] ?(value)[[hit: A] toZ(hit), [rest] rest]
+             value = mapA(make()): Z | B",
         )
         .unwrap();
         assert!(matches!(

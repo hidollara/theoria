@@ -44,6 +44,11 @@ pub enum CheckError {
         inputs: Vec<String>,
         cursor: Option<Cursor>,
     },
+    IncompatibleMatchBranch {
+        pattern: Vec<String>,
+        inputs: Vec<String>,
+        cursor: Option<Cursor>,
+    },
     TypeMismatch {
         expected: String,
         actual: String,
@@ -110,6 +115,14 @@ impl fmt::Display for CheckError {
             Self::UncoveredMatchInputs { inputs, .. } => {
                 write!(f, "no branch covers ({})", inputs.join(", "))
             }
+            Self::IncompatibleMatchBranch {
+                pattern, inputs, ..
+            } => write!(
+                f,
+                "match branch ({}) cannot match inputs ({})",
+                pattern.join(", "),
+                inputs.join(", ")
+            ),
             Self::TypeMismatch {
                 expected, actual, ..
             } => {

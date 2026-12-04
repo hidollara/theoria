@@ -4,7 +4,7 @@ use super::definitions::DefinitionResult;
 use super::generic::CallTypeParameters;
 use super::{
     Binding, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker, TypedExpr,
-    collect_alternatives, contains_match_type, is_assignable, same_type, upper_bound,
+    collect_alternatives, is_assignable, same_type,
 };
 use crate::{Cursor, syntax};
 use std::ptr;
@@ -154,11 +154,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
     ) -> Result<TypedExpr, CheckError> {
         let ty = solution.ty.clone();
         let previous = self.binding_solution.replace(solution);
-        let result = self.check_expr(
-            expr,
-            expected.or_else(|| (!contains_match_type(&ty)).then_some(&ty)),
-            cursor,
-        );
+        let result = self.check_expr(expr, expected.or(Some(&ty)), cursor);
         self.binding_solution = previous;
         result
     }
@@ -294,7 +290,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     }
                 }
                 let callee = self.infer_callee(callee, arguments, expected, cursor)?;
-                let Type::Function { parameters, result } = upper_bound(&callee.ty) else {
+                let Type::Function { parameters, result } = &callee.ty else {
                     return Err(CheckError::NotCallable {
                         actual: self.describe(&callee.ty),
                         cursor,

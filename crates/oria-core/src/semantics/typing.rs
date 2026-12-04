@@ -332,21 +332,15 @@ impl<'a, 's> TypeChecker<'a, 's> {
             }
             Type::Union(items) if items.is_empty() => "!".into(),
             Type::Union(items) => list(items, " | "),
-            Type::Match(ty) => self.describe(ty.upper()),
         }
     }
 }
 
-fn contains_match_type(ty: &Type) -> bool {
-    match ty {
-        Type::Match(_) => true,
-        Type::Array(element) => contains_match_type(element),
-        Type::Named { arguments, .. } | Type::Union(arguments) => {
-            arguments.iter().any(contains_match_type)
-        }
-        Type::Function { parameters, result } => {
-            parameters.iter().any(contains_match_type) || contains_match_type(result)
-        }
+fn union_type(mut alternatives: Vec<Type>) -> Type {
+    if alternatives.len() == 1 {
+        alternatives.pop().unwrap()
+    } else {
+        Type::Union(alternatives)
     }
 }
 
@@ -360,23 +354,10 @@ fn collect_alternatives(alternatives: &mut Vec<Type>, ty: Type) {
     }
 }
 
-fn upper_bound(ty: &Type) -> &Type {
-    match ty {
-        Type::Match(ty) => upper_bound(ty.upper()),
-        _ => ty,
-    }
-}
-
 fn is_assignable(actual: &Type, expected: &Type) -> bool {
     match (actual, expected) {
         (Type::Union(items), _) => items.iter().all(|item| is_assignable(item, expected)),
-        (Type::Match(actual_match), Type::Union(items)) => {
-            is_assignable(actual_match.upper(), expected)
-                || items.iter().any(|item| is_assignable(actual, item))
-        }
         (_, Type::Union(items)) => items.iter().any(|item| is_assignable(actual, item)),
-        (Type::Match(actual), Type::Match(expected)) if actual == expected => true,
-        (Type::Match(actual), _) => is_assignable(actual.upper(), expected),
         _ => same_type(actual, expected),
     }
 }
@@ -386,7 +367,6 @@ fn same_type(left: &Type, right: &Type) -> bool {
         (Type::Union(_), _) | (_, Type::Union(_)) => {
             is_assignable(left, right) && is_assignable(right, left)
         }
-        (Type::Match(left), Type::Match(right)) => left == right,
         (Type::Array(actual), Type::Array(expected)) => same_type(actual, expected),
         (
             Type::Named {
