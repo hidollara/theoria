@@ -441,6 +441,7 @@ pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<L
         bindings,
         local_bindings: HashMap::new(),
         signatures: (0..binding_count).map(|_| None).collect(),
+        incomplete_dependencies: vec![vec![]; binding_count],
         checked_dependents: vec![vec![]; binding_count],
         checking_binding: None,
         value_targets,
@@ -734,6 +735,7 @@ struct Checker<'a, 's> {
     bindings: Vec<Binding<'a, 's>>,
     local_bindings: HashMap<ValueId, Binding<'a, 's>>,
     signatures: Vec<Option<Signature>>,
+    incomplete_dependencies: Vec<Vec<(ValueId, Option<Cursor>)>>,
     checked_dependents: Vec<Vec<ValueId>>,
     checking_binding: Option<ValueId>,
     value_targets: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
@@ -777,6 +779,20 @@ impl<'a, 's> Checker<'a, 's> {
                 if !matches!(self.bindings[id.0].state, State::Pending(_)) {
                     continue;
                 }
+                if matches!(work[id.0], DefinitionWork::Solving(_))
+                    && let Some((target, cursor)) = self.stalled_cycle(id, &work)
+                {
+                    self.propagated_failure = None;
+                    let error = CheckError::CannotInferCycle {
+                        name: self.bindings[target.0].name.as_str().into(),
+                        cursor,
+                    };
+                    self.fail_module_binding(target, &error);
+                    // Leave this definition for the next round if it depends on the
+                    // failed cycle. Its diagnostic comes from the failed binding.
+                    finished -= 1;
+                    break;
+                }
                 let needs_diagnostic = !matches!(work[id.0], DefinitionWork::Solved(_));
                 self.finish_module_binding(id, &mut work[id.0]);
                 if needs_diagnostic {
@@ -787,6 +803,55 @@ impl<'a, 's> Checker<'a, 's> {
             }
             pending.drain(..finished);
         }
+    }
+
+    fn stalled_cycle(
+        &self,
+        root: ValueId,
+        work: &[DefinitionWork<'_>],
+    ) -> Option<(ValueId, Option<Cursor>)> {
+        let mut active = vec![false; self.bindings.len()];
+        let mut visited = vec![false; self.bindings.len()];
+        let mut stack = vec![(root, None, false)];
+        while let Some((id, cursor, returning)) = stack.pop() {
+            if returning {
+                active[id.0] = false;
+                continue;
+            }
+            if !matches!(self.bindings[id.0].state, State::Pending(_))
+                || !matches!(work[id.0], DefinitionWork::Solving(_))
+                || self.inferred_binding_type(id).is_some()
+            {
+                continue;
+            }
+            if active[id.0] {
+                return Some((id, cursor));
+            }
+            if !std::mem::replace(&mut visited[id.0], true) {
+                active[id.0] = true;
+                stack.push((id, None, true));
+                stack.extend(
+                    self.incomplete_dependencies[id.0]
+                        .iter()
+                        .rev()
+                        .map(|&(dependency, cursor)| (dependency, cursor, false)),
+                );
+            }
+        }
+        None
+    }
+
+    fn record_incomplete_dependency(&mut self, id: ValueId, cursor: Option<Cursor>) {
+        if let Some(definition) = self.checking_binding {
+            let dependencies = &mut self.incomplete_dependencies[definition.0];
+            if !dependencies.iter().any(|&(target, _)| target == id) {
+                dependencies.push((id, cursor));
+            }
+        }
+    }
+
+    fn inferred_binding_type(&self, id: ValueId) -> Option<&Type> {
+        self.signatures.get(id.0)?.as_ref()?.known.as_ref()
     }
 
     fn advance_module_binding(&mut self, id: ValueId, work: &mut DefinitionWork<'a>) -> bool {
@@ -957,9 +1022,7 @@ impl<'a, 's> Checker<'a, 's> {
                 self.bindings[id.0].state,
                 State::Pending(_) | State::Inferring
             )
-            && let Some(ty) = self.signatures[id.0]
-                .as_ref()
-                .and_then(|signature| signature.known.as_ref())
+            && let Some(ty) = self.inferred_binding_type(id)
         {
             return Ok(ty.clone());
         }

@@ -1200,6 +1200,7 @@ impl<'expr> Constraints<'expr> {
             && id.0 < checker.bindings.len()
             && matches!(binding.state, State::Pending(_) | State::Inferring)
         {
+            checker.record_incomplete_dependency(id, reference.name.cursor);
             return Some(self.defer(
                 vec![],
                 Operation::Definition {
@@ -1208,6 +1209,18 @@ impl<'expr> Constraints<'expr> {
                     called,
                 },
             ));
+        }
+        if matches!(binding.state, State::Pending(_) | State::Inferring)
+            && let Some(signature) = checker.inferred_binding_type(id)
+        {
+            return self.reference_type(
+                checker,
+                reference,
+                signature,
+                vec![],
+                binding.parameters.len(),
+                called,
+            );
         }
         if matches!(binding.state, State::Pending(_))
             && let Err(error) = checker.infer_binding(id, reference.name.cursor)
