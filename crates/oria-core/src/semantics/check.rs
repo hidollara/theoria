@@ -688,6 +688,41 @@ enum Definition {
     Type(TypeId),
 }
 
+fn unresolved_cycle<'a, T: Copy + 'a>(
+    roots: impl IntoIterator<Item = ValueId>,
+    dependencies: impl Fn(ValueId) -> Option<&'a [(ValueId, T)]>,
+) -> Option<(ValueId, T)> {
+    let mut active = std::collections::HashSet::new();
+    let mut visited = std::collections::HashSet::new();
+    let mut stack = Vec::new();
+    for root in roots {
+        stack.push((root, None, false));
+        while let Some((id, reference, returning)) = stack.pop() {
+            if returning {
+                active.remove(&id);
+                continue;
+            }
+            let Some(targets) = dependencies(id) else {
+                continue;
+            };
+            if active.contains(&id) {
+                return reference.map(|reference| (id, reference));
+            }
+            if visited.insert(id) {
+                active.insert(id);
+                stack.push((id, None, true));
+                stack.extend(
+                    targets
+                        .iter()
+                        .rev()
+                        .map(|&(id, reference)| (id, Some(reference), false)),
+                );
+            }
+        }
+    }
+    None
+}
+
 fn dependency_order(dependencies: &[Vec<ValueId>]) -> Vec<ValueId> {
     let mut dependents = vec![vec![]; dependencies.len()];
     for (index, targets) in dependencies.iter().enumerate() {
@@ -910,35 +945,12 @@ impl<'a, 's> Checker<'a, 's> {
         root: ValueId,
         work: &[DefinitionWork<'_>],
     ) -> Option<(ValueId, Option<Cursor>)> {
-        let mut active = vec![false; self.bindings.len()];
-        let mut visited = vec![false; self.bindings.len()];
-        let mut stack = vec![(root, None, false)];
-        while let Some((id, cursor, returning)) = stack.pop() {
-            if returning {
-                active[id.0] = false;
-                continue;
-            }
-            if !matches!(self.bindings[id.0].state, State::Pending(_))
-                || !matches!(work[id.0], DefinitionWork::Solving(_))
-                || self.inferred_binding_type(id).is_some()
-            {
-                continue;
-            }
-            if active[id.0] {
-                return Some((id, cursor));
-            }
-            if !std::mem::replace(&mut visited[id.0], true) {
-                active[id.0] = true;
-                stack.push((id, None, true));
-                stack.extend(
-                    self.incomplete_dependencies[id.0]
-                        .iter()
-                        .rev()
-                        .map(|&(dependency, cursor)| (dependency, cursor, false)),
-                );
-            }
-        }
-        None
+        unresolved_cycle([root], |id| {
+            (matches!(self.bindings[id.0].state, State::Pending(_))
+                && matches!(work[id.0], DefinitionWork::Solving(_))
+                && self.inferred_binding_type(id).is_none())
+            .then_some(self.incomplete_dependencies[id.0].as_slice())
+        })
     }
 
     fn record_incomplete_dependency(&mut self, id: ValueId, cursor: Option<Cursor>) {
@@ -1021,6 +1033,13 @@ impl<'a, 's> Checker<'a, 's> {
             unreachable!("only pending module bindings can be finished");
         };
         let cursor = binding.name.cursor;
+        if let DefinitionWork::Solving(constraints) = work
+            && let Some(error) = constraints.stalled_local_cycle()
+        {
+            self.propagated_failure = None;
+            self.fail_module_binding(id, &error);
+            return;
+        }
         self.bindings[id.0].state = State::Inferring;
         let result = self.in_module_scope(id, |checker| {
             match std::mem::replace(work, DefinitionWork::Diagnostic) {

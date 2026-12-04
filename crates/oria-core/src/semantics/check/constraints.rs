@@ -4,6 +4,7 @@ use super::inference::intersect;
 use super::{
     CheckError, Checker, MatchType, MemberState, State, Type, TypeBody, TypeTarget, ValueId,
     ValueTarget, collect_alternatives, contains_match_type, is_assignable, same_type,
+    unresolved_cycle,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -74,7 +75,6 @@ enum Operation<'expr> {
     },
     Local {
         id: ValueId,
-        signature: TermId,
         plan: Box<Constraints<'expr>>,
         probe: Option<Box<ConstraintWork<'expr>>>,
         capture_types: HashSet<TermId>,
@@ -82,11 +82,6 @@ enum Operation<'expr> {
         type_parameters: Vec<&'expr crate::syntax::TypeParameter>,
         captures_bound: bool,
         enclosing: usize,
-    },
-    LocalApplication {
-        reference: &'expr NameReference,
-        scheme: LocalScheme,
-        called: bool,
     },
     Member(&'expr NameReference, bool),
     Call(&'expr [Expr]),
@@ -100,7 +95,6 @@ struct PendingOperation<'expr> {
 
 #[derive(Clone)]
 struct LocalScheme {
-    signature: TermId,
     enclosing: usize,
     parameters: usize,
 }
@@ -139,6 +133,9 @@ struct Constraints<'expr> {
     scope_parameters: Vec<TermId>,
     lambda_parameters: HashMap<*const Lambda, Vec<TermId>>,
     local_schemes: HashMap<ValueId, LocalScheme>,
+    local_references: Vec<(ValueId, &'expr Identifier)>,
+    local_signatures: HashMap<ValueId, Rc<Signature>>,
+    enclosing_signatures: HashMap<ValueId, Rc<Signature>>,
     local_solutions: HashMap<ValueId, BindingSolution>,
     array_items: BTreeMap<TermId, Vec<TermId>>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
@@ -216,27 +213,59 @@ impl<'a> ConstraintWork<'a> {
     }
 
     pub(super) fn local_candidate(&self, id: ValueId) -> Option<Type> {
-        let constraints = &self.constraints;
-        constraints.concrete_type(*constraints.local_values.get(&id)?)
+        self.constraints.local_signatures.get(&id)?.known.clone()
     }
 
     pub(super) fn signature(&self, binding: ValueId) -> Signature {
+        self.constraints.signature(binding, self.root)
+    }
+
+    pub(super) fn stalled_local_cycle(&self) -> Option<CheckError> {
+        let mut roots = Vec::new();
+        let mut dependencies = HashMap::new();
+        let mut plans = vec![&self.constraints];
+        while let Some(constraints) = plans.pop() {
+            for operation in &constraints.pending_operations {
+                let Operation::Local { id, plan, .. } = &operation.operation else {
+                    continue;
+                };
+                if constraints
+                    .local_signatures
+                    .get(id)
+                    .is_some_and(|signature| signature.known.is_none())
+                {
+                    roots.push(*id);
+                    dependencies.insert(*id, plan.local_references.as_slice());
+                }
+                plans.push(plan);
+            }
+        }
+        let (_, reference) = unresolved_cycle(roots, |id| dependencies.get(&id).copied())?;
+        Some(CheckError::CannotInferCycle {
+            name: reference.as_str().into(),
+            cursor: reference.cursor,
+        })
+    }
+}
+
+impl Constraints<'_> {
+    fn signature(&self, binding: ValueId, root: TermId) -> Signature {
         let mut signature = Signature {
-            root: self.root,
-            known: self.constraints.concrete_type(self.root),
+            root,
+            known: self.concrete_type(root),
             terms: HashMap::new(),
         };
-        let mut pending = vec![self.root];
+        let mut pending = vec![root];
         while let Some(term) = pending.pop() {
             if signature.terms.contains_key(&term) {
                 continue;
             }
             let mut representative = term;
             let source = loop {
-                if let Some(&source) = self.constraints.projection_sources.get(&representative) {
+                if let Some(&source) = self.projection_sources.get(&representative) {
                     break Some(source);
                 }
-                match self.constraints.terms[representative] {
+                match self.terms[representative] {
                     Term::Link(next) => representative = next,
                     _ => break None,
                 }
@@ -244,8 +273,12 @@ impl<'a> ConstraintWork<'a> {
             let shape = if let Some(projection) = source {
                 // An instantiated projection uses its caller's type-argument slots.
                 // Its foreign signature is only meaningful here once substituted.
-                if projection.arguments.is_some() {
-                    let Some(ty) = self.constraints.concrete_type(term) else {
+                if projection.arguments.is_some()
+                    || self
+                        .local_signatures
+                        .contains_key(&projection.source.binding)
+                {
+                    let Some(ty) = self.concrete_type(term) else {
                         continue;
                     };
                     SignatureTerm::Known(ty)
@@ -259,7 +292,7 @@ impl<'a> ConstraintWork<'a> {
                     term: representative,
                 })
             } else {
-                match &self.constraints.terms[term] {
+                match &self.terms[term] {
                     Term::Array(element) => {
                         pending.push(*element);
                         SignatureTerm::Array(*element)
@@ -551,20 +584,13 @@ impl<'expr> Constraints<'expr> {
         for binding in bindings {
             let binding = &binding.item;
             let id = checker.local_id(&binding.name);
-            let signature = self.term(Term::Pending(vec![]));
-            self.local_values.insert(id, signature);
-            if let Some(parameters) = &binding.parameters
-                && !parameters.is_empty()
-            {
-                self.local_schemes.insert(
-                    id,
-                    LocalScheme {
-                        signature,
-                        enclosing: checker.type_parameters.len(),
-                        parameters: parameters.len(),
-                    },
-                );
-            }
+            self.local_schemes.insert(
+                id,
+                LocalScheme {
+                    enclosing: checker.type_parameters.len(),
+                    parameters: binding.parameters.as_ref().map_or(0, Vec::len),
+                },
+            );
         }
         for binding in bindings {
             self.collect_local_definition(checker, &binding.item)?;
@@ -689,7 +715,6 @@ impl<'expr> Constraints<'expr> {
                 }
                 Operation::Local {
                     id,
-                    signature,
                     plan,
                     probe,
                     capture_types,
@@ -698,17 +723,10 @@ impl<'expr> Constraints<'expr> {
                     captures_bound,
                     enclosing,
                 } => {
-                    let terms = terms.clone();
-                    if matches!(self.terms[*signature], Term::Pending(_))
-                        && let Some(ty) = plan.concrete_type(*root)
-                    {
-                        let term = self.type_term(&ty, None)?;
-                        self.terms[*signature] = Term::Link(term);
-                        changed = true;
-                    }
                     if !*captures_bound {
-                        let Some(captures) = self.branch_inputs(&terms) else {
+                        let Some(captures) = self.branch_inputs(terms) else {
                             if let Some(work) = probe.as_mut() {
+                                self.share_local_signatures(&mut work.constraints);
                                 std::mem::swap(&mut checker.type_parameters, type_parameters);
                                 let previous_failure = checker.propagated_failure;
                                 let step = work.step(checker);
@@ -755,13 +773,27 @@ impl<'expr> Constraints<'expr> {
                         changed = true;
                     }
                     *probe = None;
+                    self.share_local_signatures(plan);
                     std::mem::swap(&mut checker.type_parameters, type_parameters);
                     let step = plan.step(checker, *root);
                     std::mem::swap(&mut checker.type_parameters, type_parameters);
+                    if matches!(
+                        step,
+                        Ok(SolveStep::Pending { changed: true } | SolveStep::Solved(_))
+                    ) {
+                        let signature = plan.signature(*id, *root);
+                        if self
+                            .local_signatures
+                            .get(id)
+                            .is_none_or(|old| **old != signature)
+                        {
+                            self.local_signatures.insert(*id, Rc::new(signature));
+                            changed = true;
+                        }
+                    }
                     match step {
                         Ok(SolveStep::Solved(solution)) => {
                             let term = self.type_term(&solution.ty, None)?;
-                            self.terms[*signature] = Term::Link(term);
                             self.local_solutions.insert(*id, solution);
                             Some(term)
                         }
@@ -774,21 +806,6 @@ impl<'expr> Constraints<'expr> {
                             self.dependency_error = Some(error);
                             return None;
                         }
-                    }
-                }
-                Operation::LocalApplication {
-                    reference,
-                    scheme,
-                    called,
-                } => {
-                    if let Some(signature) = self.concrete_type(scheme.signature) {
-                        Some(
-                            self.instantiate_local(
-                                checker, reference, scheme, &signature, *called,
-                            )?,
-                        )
-                    } else {
-                        None
                     }
                 }
                 Operation::Member(name, called) => {
@@ -820,6 +837,16 @@ impl<'expr> Constraints<'expr> {
         Some(changed)
     }
 
+    fn share_local_signatures(&self, plan: &mut Constraints<'expr>) {
+        plan.enclosing_signatures.clear();
+        plan.enclosing_signatures.extend(
+            self.enclosing_signatures
+                .iter()
+                .chain(&self.local_signatures)
+                .map(|(&id, signature)| (id, Rc::clone(signature))),
+        );
+    }
+
     fn definition_reference(
         &mut self,
         checker: &mut Checker<'expr, '_>,
@@ -827,50 +854,70 @@ impl<'expr> Constraints<'expr> {
         reference: &'expr NameReference,
         called: bool,
     ) -> Option<Option<TermId>> {
-        let binding = &checker.bindings[id.0];
-        let known = match &binding.state {
-            State::Declared(ty) => Some(ty),
-            State::Checked(expr) => Some(&expr.ty),
-            State::Failed(failure) => {
-                self.dependency_error = Some(checker.propagate_failure(*failure));
-                return None;
-            }
-            _ => checker.signatures[id.0]
-                .as_ref()
-                .and_then(|signature| signature.known.as_ref()),
+        let (enclosing, count, known) = if let Some(scheme) = self.local_schemes.get(&id) {
+            (scheme.enclosing, scheme.parameters, None)
+        } else {
+            let binding = &checker.bindings[id.0];
+            let known = match &binding.state {
+                State::Declared(ty) => Some(ty),
+                State::Checked(expr) => Some(&expr.ty),
+                State::Failed(failure) => {
+                    self.dependency_error = Some(checker.propagate_failure(*failure));
+                    return None;
+                }
+                _ => None,
+            };
+            (0, binding.parameters.len(), known)
         };
+        let published = self.published_signature(checker, id);
+        let root = published.map(|signature| signature.root);
+        let known = known
+            .or_else(|| published.and_then(|signature| signature.known.as_ref()))
+            .cloned();
+        if known.is_none() && root.is_none() {
+            return Some(None);
+        }
+
+        let fixed: Vec<_> = (0..enclosing)
+            .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
+            .collect();
         if let Some(ty) = known {
             return self
-                .reference_type(
-                    checker,
-                    reference,
-                    ty,
-                    vec![],
-                    binding.parameters.len(),
-                    called,
-                )
+                .reference_type(checker, reference, &ty, fixed, count, called)
                 .map(Some);
         }
-        if let Some(signature) = &checker.signatures[id.0] {
-            let arguments =
-                self.reference_arguments(checker, reference, binding.parameters.len(), called)?;
-            let arguments = if arguments.is_empty() {
-                None
-            } else {
-                let arguments = self.type_argument_terms(&arguments)?;
+        let root = root.expect("the definition has published a partial signature");
+        let explicit = self.reference_arguments(checker, reference, count, called)?;
+        let supplied = self.type_argument_terms(&explicit)?;
+        let arguments = if fixed.is_empty() && supplied.is_empty() {
+            None
+        } else {
+            let index = self.projection_arguments.len();
+            self.projection_arguments
+                .push(fixed.into_iter().chain(supplied.iter().copied()).collect());
+            if !supplied.is_empty() {
                 self.applications
-                    .insert(ptr::from_ref(&reference.name), arguments.clone());
-                let id = self.projection_arguments.len();
-                self.projection_arguments.push(arguments);
-                Some(id)
-            };
-            let source = DefinitionTerm {
-                binding: id,
-                term: signature.root,
-            };
-            return Some(Some(self.projection(Projection { source, arguments })));
-        }
-        Some(None)
+                    .insert(ptr::from_ref(&reference.name), supplied);
+            }
+            Some(index)
+        };
+        let source = DefinitionTerm {
+            binding: id,
+            term: root,
+        };
+        Some(Some(self.projection(Projection { source, arguments })))
+    }
+
+    fn published_signature<'s>(
+        &'s self,
+        checker: &'s Checker<'expr, '_>,
+        id: ValueId,
+    ) -> Option<&'s Signature> {
+        self.local_signatures
+            .get(&id)
+            .or_else(|| self.enclosing_signatures.get(&id))
+            .map(Rc::as_ref)
+            .or_else(|| checker.signatures.get(id.0)?.as_ref())
     }
 
     fn projection(&mut self, projection: Projection) -> TermId {
@@ -893,18 +940,20 @@ impl<'expr> Constraints<'expr> {
         let mut arguments = projection.arguments;
         let mut aliases = HashSet::new();
         let shape = loop {
-            if let State::Failed(failure) = checker.bindings[source.binding.0].state {
+            if let Some(binding) = checker.bindings.get(source.binding.0)
+                && let State::Failed(failure) = binding.state
+            {
                 self.dependency_error = Some(checker.propagate_failure(failure));
                 return None;
             }
-            let Some(term) = checker.signatures[source.binding.0]
-                .as_ref()
+            let Some(term) = self
+                .published_signature(checker, source.binding)
                 .and_then(|signature| signature.terms.get(&source.term))
             else {
                 return Some(None);
             };
             let SignatureTerm::Alias(target) = term else {
-                break term;
+                break term.clone();
             };
             if !aliases.insert(source) {
                 return Some(None);
@@ -927,7 +976,7 @@ impl<'expr> Constraints<'expr> {
             });
             (!self.contains(term, result)).then_some(term)
         };
-        let shape = match shape {
+        let shape = match &shape {
             SignatureTerm::Known(ty) => {
                 let arguments = arguments.map(|id| self.projection_arguments[id].clone());
                 return self.type_term(ty, arguments.as_deref()).map(Some);
@@ -1055,7 +1104,6 @@ impl<'expr> Constraints<'expr> {
         definition: &'expr BindingDefinition,
     ) -> Option<()> {
         let id = checker.local_id(&definition.name);
-        let signature = self.local_values[&id];
         let parameters = definition.parameters.as_deref().unwrap_or_default();
         if parameters
             .iter()
@@ -1072,6 +1120,7 @@ impl<'expr> Constraints<'expr> {
         };
         let values = self.local_values.clone();
         let schemes = self.local_schemes.clone();
+        let signatures = self.local_signatures.clone();
         let enclosing = checker.type_parameters.len();
         let type_parameters = checker
             .type_parameters
@@ -1080,13 +1129,22 @@ impl<'expr> Constraints<'expr> {
             .chain(parameters)
             .collect();
         let outer = std::mem::replace(&mut checker.type_parameters, type_parameters);
+        let outer_references = std::mem::take(&mut self.local_references);
         let root = self.expression(checker, &definition.expr, ExprUse::Value);
         let type_parameters = std::mem::replace(&mut checker.type_parameters, outer);
+        let references = std::mem::replace(&mut self.local_references, outer_references);
         let root = root?;
 
-        let isolated = self.isolate_definition(start);
+        let mut isolated = self.isolate_definition(start);
+        isolated.local_references = references;
         self.local_values = values;
         self.local_schemes = schemes;
+        isolated.local_signatures = std::mem::replace(&mut self.local_signatures, signatures);
+        isolated
+            .local_signatures
+            .retain(|id, _| !self.local_signatures.contains_key(id));
+        self.local_signatures
+            .insert(id, Rc::new(isolated.signature(id, root)));
         let captures = isolated.unresolved_captures(root);
         let probe = (!captures.is_empty()).then(|| {
             let mut constraints = isolated.clone();
@@ -1099,7 +1157,6 @@ impl<'expr> Constraints<'expr> {
             captures,
             Operation::Local {
                 id,
-                signature,
                 plan: Box::new(isolated),
                 probe,
                 capture_types: HashSet::new(),
@@ -1213,18 +1270,22 @@ impl<'expr> Constraints<'expr> {
             }
         };
         if let Some(scheme) = self.local_schemes.get(&id).cloned() {
-            return if let Some(signature) = self.concrete_type(scheme.signature) {
-                self.instantiate_local(checker, reference, &scheme, &signature, called)
-            } else {
-                Some(self.defer(
-                    vec![scheme.signature],
-                    Operation::LocalApplication {
-                        reference,
-                        scheme,
-                        called,
-                    },
-                ))
-            };
+            self.reference_arguments(checker, reference, scheme.parameters, called)?;
+            if !self
+                .local_references
+                .iter()
+                .any(|&(target, _)| target == id)
+            {
+                self.local_references.push((id, &reference.name));
+            }
+            return Some(self.defer(
+                vec![],
+                Operation::Definition {
+                    id,
+                    reference,
+                    called,
+                },
+            ));
         }
         if reference.type_arguments.is_none() {
             if let Some(&ty) = self.local_values.get(&id) {
@@ -1301,27 +1362,6 @@ impl<'expr> Constraints<'expr> {
             .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
             .collect();
         self.reference_type(checker, reference, signature, fixed, count, called)
-    }
-
-    fn instantiate_local(
-        &mut self,
-        checker: &Checker<'expr, '_>,
-        reference: &NameReference,
-        scheme: &LocalScheme,
-        signature: &Type,
-        called: bool,
-    ) -> Option<TermId> {
-        let fixed = (0..scheme.enclosing)
-            .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
-            .collect();
-        self.reference_type(
-            checker,
-            reference,
-            signature,
-            fixed,
-            scheme.parameters,
-            called,
-        )
     }
 
     fn member_owner(&self, receiver: TermId) -> Option<(TypeId, &[TermId])> {
@@ -2582,6 +2622,35 @@ mod tests {
         .unwrap();
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[3].ty(), checked.bindings[2].ty());
+    }
+
+    #[test]
+    fn scoped_higher_order_recursion_uses_incomplete_signatures() {
+        for definitions in [
+            "f = [x] (g(x)(x): Item) g = [x: Item] [y] f(y)",
+            "g = [x: Item] [y] f(y) f = [x] (g(x)(x): Item)",
+            "f<T> = [x] (g<T>(x)(x): T) g<T> = [x: T] [y] f<T>(y)",
+        ] {
+            let module = parse_from_str(&format!(
+                "type Item: {{}} item: Item value = (f(item)) {{ {definitions} }}"
+            ))
+            .unwrap();
+            let checked = check_bindings(&module).unwrap();
+            assert_eq!(checked.bindings[1].ty(), checked.bindings[0].ty());
+        }
+    }
+
+    #[test]
+    fn a_use_in_the_enclosing_body_cannot_determine_a_scoped_cycle() {
+        let module = parse_from_str(
+            "type Item: {} item: Item use: [[Item] Item] Item
+             value = (use(f)) { f = [x] g(x) g = [x: Item] f(x) }",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferCycle { .. })
+        ));
     }
 
     #[test]
