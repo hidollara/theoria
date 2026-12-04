@@ -239,7 +239,16 @@ impl<'a, 's> Checker<'a, 's> {
             &mut self.diagnostic_applications,
             std::mem::take(&mut self.type_candidates[owner.0].diagnostic_applications),
         );
-        let checked = self.check_type_body(owner, body);
+        let checked = self.check_type_body(owner, body).and_then(|members| {
+            if self.binding_solution.is_some() {
+                Ok(members)
+            } else {
+                Err(CheckError::CannotInferDefinition {
+                    name: body.name.as_str().into(),
+                    cursor: body.name.cursor,
+                })
+            }
+        });
         self.binding_solution = previous_solution;
         self.diagnostic_applications = previous_applications;
         self.scope = previous_scope;

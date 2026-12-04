@@ -199,6 +199,10 @@ impl fmt::Display for CheckWarning {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckError {
     Resolve(ResolveError),
+    CannotInferDefinition {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     CannotInferCycle {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -269,6 +273,9 @@ impl fmt::Display for CheckError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Resolve(cause) => cause.fmt(f),
+            Self::CannotInferDefinition { name, .. } => {
+                write!(f, "cannot infer the type of {name:?}")
+            }
             Self::CannotInferCycle { name, .. } => {
                 write!(f, "cannot infer the type of {name:?} through a cycle")
             }
@@ -1070,6 +1077,7 @@ impl<'a, 's> Checker<'a, 's> {
             unreachable!("only pending module bindings can be finished");
         };
         let cursor = binding.name.cursor;
+        let name = binding.name.as_str();
         if let DefinitionWork::Solving(constraints) = work
             && let Some(error) = constraints.stalled_local_cycle()
         {
@@ -1090,7 +1098,10 @@ impl<'a, 's> Checker<'a, 's> {
             let previous = std::mem::replace(&mut checker.diagnostic_applications, applications);
             let result = checker.infer_expr(expr, None, cursor);
             checker.diagnostic_applications = previous;
-            result
+            result.and(Err(CheckError::CannotInferDefinition {
+                name: name.into(),
+                cursor,
+            }))
         });
         match result {
             Ok(expr) => self.bindings[id.0].state = State::Checked(expr),
@@ -1264,6 +1275,7 @@ impl<'a, 's> Checker<'a, 's> {
                     .chain(binding.parameters)
                     .collect();
                 let definition_cursor = binding.name.cursor;
+                let definition_name = binding.name.as_str();
                 binding.state = State::Inferring;
                 let previous_scope = std::mem::replace(&mut self.scope, scope);
 
@@ -1281,6 +1293,12 @@ impl<'a, 's> Checker<'a, 's> {
                     Some(solution) => {
                         self.materialize_solution(expr, None, definition_cursor, solution)
                     }
+                    None if is_module_binding => self
+                        .infer_expr(expr, None, definition_cursor)
+                        .and(Err(CheckError::CannotInferDefinition {
+                            name: definition_name.into(),
+                            cursor: definition_cursor,
+                        })),
                     None => self.infer_expr(expr, None, definition_cursor),
                 };
                 self.scope = previous_scope;
@@ -1743,18 +1761,6 @@ impl<'a, 's> Checker<'a, 's> {
         {
             for (ty, inferred) in parameter_types.iter_mut().zip(inferred) {
                 ty.get_or_insert_with(|| inferred.clone());
-            }
-        }
-        for (ty, argument) in parameter_types.iter_mut().zip(arguments) {
-            if ty.is_none() {
-                match self.infer_expr(argument, None, cursor) {
-                    Ok(argument) if !self.depends_on_parameter_requirements(&argument) => {
-                        *ty = Some(argument.ty);
-                    }
-                    Ok(_) => {}
-                    Err(error) if error.needs_expected_type() => {}
-                    Err(error) => return Err(error),
-                }
             }
         }
         self.check_called_lambda(callee, parameter_types, expected_result, cursor)
