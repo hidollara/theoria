@@ -3,13 +3,13 @@ use super::constraints::BindingSolution;
 use super::generic::CallTypeParameters;
 use super::solve::DefinitionResult;
 use super::{
-    Binding, CheckError, Checker, Definition, ExprKind, LocalBinding, State, TypedExpr,
+    Binding, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker, TypedExpr,
     collect_alternatives, contains_match_type, is_assignable, same_type, upper_bound,
 };
 use crate::{Cursor, syntax};
 use std::ptr;
 
-impl<'a, 's> Checker<'a, 's> {
+impl<'a, 's> TypeChecker<'a, 's> {
     pub(super) fn check_module_binding(&mut self, id: ValueId, result: DefinitionResult) {
         let binding = &self.bindings[id.0];
         let State::Pending(expr) = binding.state else {

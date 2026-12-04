@@ -5,349 +5,93 @@ mod expression;
 mod generic;
 mod inference;
 mod members;
-mod names;
 mod solve;
 
 use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
-pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
-use self::members::{DeclaredMembers, MemberState, TypeCandidates};
-use super::resolve::ModuleScope;
-use super::{ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
+use self::members::{MemberState, TypeCandidates};
+use super::resolve::{
+    ModuleScope,
+    definitions::{
+        ResolvedBinding, ResolvedBindingBody, ResolvedDefinitions, ResolvedType, TypeScope,
+        ValueTargets,
+    },
+};
+use super::typed::{
+    CheckedBinding, CheckedBindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration,
+    TypedExpr,
+};
+use super::{CheckError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
+#[cfg(test)]
+use super::{CheckedLibrary, ResolveError, check_library};
 use crate::{Cursor, syntax};
-use std::{collections::HashMap, error::Error, fmt, rc::Rc};
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct CheckedLibrary {
-    declarations: Vec<TypeDeclaration>,
-    members: Vec<Option<DeclaredMembers>>,
-    pub bindings: Vec<CheckedBinding>,
-    pub warnings: Vec<CheckWarning>,
-}
-
-impl CheckedLibrary {
-    pub fn binding(&self, id: ValueId) -> Option<&CheckedBinding> {
-        self.bindings.get(id.0)
-    }
-
-    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
-        self.declarations.get(id.0)
-    }
-
-    pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
-        self.members
-            .get(id.owner.0)?
-            .as_ref()?
-            .members
-            .get(id.index)
-    }
-
-    pub fn type_definition(&self, id: TypeId) -> Option<&CheckedTypeDefinition> {
-        self.members.get(id.0)?.as_ref()?.definition.as_ref()
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct CheckedBinding {
-    pub name: Box<str>,
-    pub body: CheckedBindingBody,
-}
-
-impl CheckedBinding {
-    pub fn ty(&self) -> &Type {
-        match &self.body {
-            CheckedBindingBody::Declaration(ty) => ty,
-            CheckedBindingBody::Definition(expr) => &expr.ty,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum CheckedBindingBody {
-    Declaration(Type),
-    Definition(TypedExpr),
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct TypedExpr {
-    pub ty: Type,
-    pub kind: ExprKind,
-}
-
-impl TypedExpr {
-    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
-        let children = match &self.kind {
-            ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
-            ExprKind::Member { base: inner, .. }
-            | ExprKind::Ascribed(inner)
-            | ExprKind::Specialized { target: inner, .. }
-            | ExprKind::Lambda { body: inner, .. } => {
-                inner.collect_warnings(warnings);
-                return;
-            }
-            ExprKind::Body { result, bindings } => {
-                result.collect_warnings(warnings);
-                for binding in bindings {
-                    binding.expr.collect_warnings(warnings);
-                }
-                return;
-            }
-            ExprKind::Call {
-                callee, arguments, ..
-            } => {
-                callee.collect_warnings(warnings);
-                arguments
-            }
-            ExprKind::Match {
-                arguments,
-                branches,
-                unreachable_branches,
-            } => {
-                for argument in arguments {
-                    argument.collect_warnings(warnings);
-                }
-                warnings.extend(
-                    unreachable_branches
-                        .iter()
-                        .map(|&cursor| CheckWarning::UnreachableBranch { cursor }),
-                );
-                branches
-            }
-            ExprKind::Array(items) => items,
-        };
-        for child in children {
-            child.collect_warnings(warnings);
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct LocalBinding {
-    pub id: ValueId,
-    pub expr: TypedExpr,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ExprKind {
-    Reference(ValueId),
-    Constructor(TypeId),
-    Specialized {
-        target: Box<TypedExpr>,
-        type_arguments: Vec<Type>,
-    },
-    Member {
-        base: Box<TypedExpr>,
-        member: MemberId,
-        type_arguments: Vec<Type>,
-    },
-    Ascribed(Box<TypedExpr>),
-    Array(Vec<TypedExpr>),
-    Body {
-        result: Box<TypedExpr>,
-        bindings: Vec<LocalBinding>,
-    },
-    Lambda {
-        parameters: Vec<ValueId>,
-        body: Box<TypedExpr>,
-    },
-    Call {
-        callee: Box<TypedExpr>,
-        type_arguments: Vec<Type>,
-        arguments: Vec<TypedExpr>,
-    },
-    Match {
-        arguments: Vec<TypedExpr>,
-        branches: Vec<TypedExpr>,
-        unreachable_branches: Vec<Option<Cursor>>,
-    },
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum CheckWarning {
-    UnreachableBranch { cursor: Option<Cursor> },
-}
-
-impl fmt::Display for CheckWarning {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::UnreachableBranch { .. } => f.write_str("unreachable match branch"),
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CheckError {
-    Resolve(ResolveError),
-    CannotInferDefinition {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    CannotInferCycle {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    NotCallable {
-        actual: String,
-        cursor: Option<Cursor>,
-    },
-    UnknownMember {
-        owner: String,
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    ArgumentCount {
-        expected: usize,
-        actual: usize,
-        cursor: Option<Cursor>,
-    },
-    UncoveredMatchInputs {
-        inputs: Vec<String>,
-        cursor: Option<Cursor>,
-    },
-    TypeMismatch {
-        expected: String,
-        actual: String,
-        cursor: Option<Cursor>,
-    },
-    CannotInferArrayElement {
-        cursor: Option<Cursor>,
-    },
-    CannotInferParameter {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    ConflictingParameterRequirements {
-        name: Box<str>,
-        requirements: Vec<String>,
-        cursor: Option<Cursor>,
-    },
-    CannotInferTypeArgument {
-        parameter: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    ConflictingTypeArgument {
-        parameter: Box<str>,
-        first: String,
-        second: String,
-        cursor: Option<Cursor>,
-    },
-    Unsupported {
-        construct: &'static str,
-        cursor: Option<Cursor>,
-    },
-}
-
-impl CheckError {
-    fn needs_expected_type(&self) -> bool {
-        matches!(
-            self,
-            Self::CannotInferArrayElement { .. }
-                | Self::CannotInferParameter { .. }
-                | Self::CannotInferTypeArgument { .. }
-        )
-    }
-}
-
-impl fmt::Display for CheckError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Resolve(cause) => cause.fmt(f),
-            Self::CannotInferDefinition { name, .. } => {
-                write!(f, "cannot infer the type of {name:?}")
-            }
-            Self::CannotInferCycle { name, .. } => {
-                write!(f, "cannot infer the type of {name:?} through a cycle")
-            }
-            Self::NotCallable { actual, .. } => write!(f, "cannot call a value of type {actual}"),
-            Self::UnknownMember { owner, name, .. } => {
-                write!(f, "type {owner} has no member {name:?}")
-            }
-            Self::ArgumentCount {
-                expected, actual, ..
-            } => {
-                write!(f, "expected {expected} arguments, got {actual}")
-            }
-            Self::UncoveredMatchInputs { inputs, .. } => {
-                write!(f, "no branch covers ({})", inputs.join(", "))
-            }
-            Self::TypeMismatch {
-                expected, actual, ..
-            } => {
-                write!(f, "expected {expected}, got {actual}")
-            }
-            Self::CannotInferArrayElement { .. } => {
-                f.write_str("cannot infer the element type of an empty array")
-            }
-            Self::CannotInferParameter { name, .. } => {
-                write!(f, "cannot infer the type of parameter {name:?}")
-            }
-            Self::ConflictingParameterRequirements {
-                name, requirements, ..
-            } => {
-                write!(
-                    f,
-                    "parameter {name:?} must satisfy {}",
-                    requirements.join(" and ")
-                )
-            }
-            Self::CannotInferTypeArgument { parameter, .. } => {
-                write!(f, "cannot infer type argument {parameter:?}")
-            }
-            Self::ConflictingTypeArgument {
-                parameter,
-                first,
-                second,
-                ..
-            } => {
-                write!(
-                    f,
-                    "conflicting types for {parameter:?}: {first} and {second}"
-                )
-            }
-            Self::Unsupported { construct, .. } => {
-                write!(f, "type checking for {construct} is not supported yet")
-            }
-        }
-    }
-}
-
-impl Error for CheckError {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Resolve(cause) => Some(cause),
-            _ => None,
-        }
-    }
-}
+use std::{collections::HashMap, rc::Rc};
 
 #[cfg(test)]
 pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, CheckError> {
     check_library(module).map_err(|mut errors| errors.remove(0))
 }
 
-/// Check a library from its root module and report independent errors.
-pub fn check_library(root: &syntax::Module) -> Result<CheckedLibrary, Vec<CheckError>> {
-    let (declarations, errors) = names::register_declarations(root);
-    let names::ResolvedDefinitions {
+pub(super) fn type_definitions<'a, 's>(
+    definitions: ResolvedDefinitions<'a, 's>,
+) -> Result<TypedDefinitions, Vec<CheckError>> {
+    let ResolvedDefinitions {
+        declarations,
+        scope,
         bindings,
         members,
         targets: value_targets,
         dependencies,
         constructor_ids_start,
         errors,
-    } = names::resolve_definitions(root, &declarations, errors);
+    } = definitions;
     let binding_count = bindings.len();
-    let type_count = declarations.types.len();
+    let type_count = declarations.len();
     let empty_scope = ModuleScope::default();
-    let mut checker = Checker {
-        declarations: &declarations.types,
-        members,
+    let mut checker = TypeChecker {
+        declarations,
+        members: members
+            .into_iter()
+            .map(|member| {
+                member.map(|member| match member {
+                    ResolvedType::Definition(body) => MemberState::Pending(body),
+                    ResolvedType::Declaration {
+                        constructor,
+                        members,
+                    } => MemberState::Checked(CheckedMembers {
+                        native_constructor: constructor,
+                        members,
+                        definition: None,
+                    }),
+                    ResolvedType::Failed(error) => MemberState::Failed(error),
+                })
+            })
+            .collect(),
         type_candidates: (0..type_count).map(|_| TypeCandidates::default()).collect(),
         type_signatures: HashMap::new(),
         constructor_ids_start,
         scope: &empty_scope,
         type_parameters: Vec::new(),
-        bindings,
+        bindings: bindings
+            .into_iter()
+            .map(
+                |ResolvedBinding {
+                     name,
+                     parameters,
+                     body,
+                 }| Binding {
+                    name,
+                    parameters,
+                    enclosing_type_parameters: Vec::new(),
+                    scope,
+                    state: match body {
+                        ResolvedBindingBody::Declaration(ty) => State::Declared(ty),
+                        ResolvedBindingBody::Definition(expr) => State::Pending(expr),
+                        ResolvedBindingBody::Failed(error) => State::Failed(error),
+                    },
+                },
+            )
+            .collect(),
         local_bindings: HashMap::new(),
         local_solutions: HashMap::new(),
         signatures: (0..binding_count).map(|_| None).collect(),
@@ -359,28 +103,12 @@ pub fn check_library(root: &syntax::Module) -> Result<CheckedLibrary, Vec<CheckE
         parameter_requirements: HashMap::new(),
         binding_solution: None,
         diagnostic_applications: ApplicationTypes::new(),
-        errors,
+        errors: errors.into_iter().map(CheckError::Resolve).collect(),
         propagated_failure: None,
     };
     checker.check_definitions(&dependencies);
     if !checker.errors.is_empty() {
         return Err(checker.errors);
-    }
-    // Warnings come from the final typed trees.
-    let mut warnings = Vec::new();
-    for binding in &checker.bindings {
-        if let State::Checked(expr) = &binding.state {
-            expr.collect_warnings(&mut warnings);
-        }
-    }
-    for state in checker.members.iter().flatten() {
-        if let MemberState::Checked(members) = state
-            && let Some(definition) = &members.definition
-        {
-            for binding in &definition.bindings {
-                binding.expr.collect_warnings(&mut warnings);
-            }
-        }
     }
     let bindings = checker
         .bindings
@@ -402,12 +130,12 @@ pub fn check_library(root: &syntax::Module) -> Result<CheckedLibrary, Vec<CheckE
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(CheckedLibrary {
-        declarations: declarations.types,
-        members,
-        bindings,
-        warnings,
-    })
+    Ok(TypedDefinitions { members, bindings })
+}
+
+pub(super) struct TypedDefinitions {
+    pub(super) bindings: Vec<CheckedBinding>,
+    pub(super) members: Vec<Option<CheckedMembers>>,
 }
 
 struct Binding<'a, 's> {
@@ -448,7 +176,7 @@ enum Definition {
     Type(TypeId),
 }
 
-struct Checker<'a, 's> {
+struct TypeChecker<'a, 's> {
     declarations: &'s [TypeDeclaration],
     members: Vec<Option<MemberState<'a, 's>>>,
     type_candidates: Vec<TypeCandidates>,
@@ -464,7 +192,7 @@ struct Checker<'a, 's> {
     incomplete_dependencies: Vec<Vec<(ValueId, Option<Cursor>)>>,
     checked_dependents: Vec<Vec<Definition>>,
     checking_definition: Option<Definition>,
-    value_targets: names::ValueTargets<'a>,
+    value_targets: ValueTargets<'a>,
     local_types: HashMap<ValueId, Type>,
     parameter_requirements: HashMap<ValueId, ParameterRequirements>,
     binding_solution: Option<BindingSolution>,
@@ -473,7 +201,7 @@ struct Checker<'a, 's> {
     propagated_failure: Option<usize>,
 }
 
-impl<'a, 's> Checker<'a, 's> {
+impl<'a, 's> TypeChecker<'a, 's> {
     fn fail_module_binding(&mut self, id: ValueId, error: &CheckError) {
         let failure = self.record_failure(error);
         self.fail_definition(Definition::Binding(id), failure);
@@ -1612,5 +1340,15 @@ mod diagnostic_tests {
         let checked = check_library(&module).unwrap();
         assert_eq!(checked.bindings[1].ty(), checked.bindings[0].ty());
         assert_eq!(checked.warnings.len(), 1);
+    }
+}
+
+impl<'a, 's> TypeChecker<'a, 's> {
+    pub(super) fn type_scope(&self) -> TypeScope<'a, 's, '_> {
+        TypeScope {
+            scope: self.scope,
+            declarations: self.declarations,
+            parameters: &self.type_parameters,
+        }
     }
 }

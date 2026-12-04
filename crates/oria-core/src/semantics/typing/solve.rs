@@ -1,8 +1,8 @@
+use super::super::resolve::definitions::{TypeBody, constructor_id};
 use super::super::{Type, TypeId, ValueId};
 use super::constraints::{ApplicationTypes, BindingSolution, ConstraintWork, SolveStep};
-use super::members::{MemberState, TypeBody, TypeCandidates};
-use super::names::constructor_id;
-use super::{CheckError, Checker, Definition, MemberDeclaration, State};
+use super::members::{MemberState, TypeCandidates};
+use super::{CheckError, Definition, MemberDeclaration, State, TypeChecker};
 use crate::Cursor;
 use std::{collections::HashSet, rc::Rc};
 
@@ -115,7 +115,7 @@ fn dependency_order(dependencies: &[Vec<ValueId>]) -> Vec<ValueId> {
     order
 }
 
-impl<'a, 's> Checker<'a, 's> {
+impl<'a, 's> TypeChecker<'a, 's> {
     pub(super) fn check_definitions(&mut self, dependencies: &[Vec<ValueId>]) {
         let mut pending: Vec<_> = dependency_order(dependencies)
             .into_iter()

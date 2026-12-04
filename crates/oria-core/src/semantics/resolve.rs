@@ -1,3 +1,5 @@
+pub(super) mod definitions;
+
 use super::types::{Type, TypeDeclaration, TypeId, TypeTarget};
 use super::values::{ValueId, ValueTarget};
 use crate::{Cursor, syntax};

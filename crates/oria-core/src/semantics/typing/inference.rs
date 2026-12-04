@@ -1,6 +1,6 @@
 use super::{
-    CheckError, Checker, ExprKind, Type, TypedExpr, ValueId, collect_alternatives, is_assignable,
-    same_type,
+    CheckError, ExprKind, Type, TypeChecker, TypedExpr, ValueId, collect_alternatives,
+    is_assignable, same_type,
 };
 use crate::{Cursor, syntax};
 
@@ -29,7 +29,7 @@ impl ParameterRequirements {
     }
 }
 
-impl<'a> Checker<'a, '_> {
+impl<'a> TypeChecker<'a, '_> {
     pub(super) fn check_parameter_scope<T>(
         &mut self,
         declarations: &[syntax::Attributed<syntax::Parameter>],

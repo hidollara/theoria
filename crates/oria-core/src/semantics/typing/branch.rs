@@ -1,7 +1,7 @@
 use super::super::types::{MatchProjection, MatchType};
 use super::expression::expression_cursor;
 use super::{
-    CheckError, Checker, ExprKind, Type, TypedExpr, collect_alternatives,
+    CheckError, ExprKind, Type, TypeChecker, TypedExpr, collect_alternatives,
     generic::{has_parameter, references_parameter, substitute},
     is_assignable, same_type,
 };
@@ -188,7 +188,7 @@ impl MatchCoverage {
     }
 }
 
-impl<'a> Checker<'a, '_> {
+impl<'a> TypeChecker<'a, '_> {
     pub(super) fn infer_match(
         &mut self,
         arguments: &'a [syntax::Expr],

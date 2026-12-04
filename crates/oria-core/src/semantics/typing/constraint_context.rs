@@ -1,9 +1,12 @@
 use super::super::resolve::ModuleScope;
+use super::super::resolve::definitions::{
+    TypeScope, ValueTargets, constructor_annotations, constructor_id,
+};
+use super::super::typed::MemberDeclaration;
 use super::super::{Type, TypeDeclaration, TypeId, ValueId};
 use super::constraints::Signature;
-use super::members::{MemberDeclaration, MemberState, TypeCandidates, constructed_type};
-use super::names::{TypeScope, ValueTargets, constructor_annotations, constructor_id};
-use super::{Binding, CheckError, Checker, Definition};
+use super::members::{MemberState, TypeCandidates, constructed_type};
+use super::{Binding, CheckError, Definition, TypeChecker};
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, rc::Rc};
 
@@ -82,7 +85,7 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
     }
 }
 
-impl<'a, 's> Checker<'a, 's> {
+impl<'a, 's> TypeChecker<'a, 's> {
     pub(super) fn with_constraint_context<T>(
         &mut self,
         run: impl FnOnce(&mut ConstraintContext<'a, 's, '_>) -> T,

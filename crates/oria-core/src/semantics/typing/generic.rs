@@ -1,7 +1,7 @@
 use super::constraints::{union_remainder, union_type};
 use super::expression::expression_cursor;
 use super::{
-    CheckError, Checker, ExprKind, TypedExpr, collect_alternatives, inference::intersect,
+    CheckError, ExprKind, TypeChecker, TypedExpr, collect_alternatives, inference::intersect,
     is_assignable, same_type, upper_bound,
 };
 use crate::{
@@ -73,7 +73,7 @@ fn enclosing_arguments(count: usize) -> Vec<Type> {
         .collect()
 }
 
-impl<'a> Checker<'a, '_> {
+impl<'a> TypeChecker<'a, '_> {
     pub(super) fn infer_generic_call(
         &mut self,
         id: ValueId,

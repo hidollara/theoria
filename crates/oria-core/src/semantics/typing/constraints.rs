@@ -1,12 +1,12 @@
 use super::super::types::MatchType;
 mod solver;
 
+use super::super::resolve::definitions::{TypeBody, constructor_annotations};
 use super::super::values::ValueTarget;
 use super::branch::MatchCoverage;
 use super::constraint_context::ConstraintContext;
 use super::generic::has_parameter;
-use super::members::{TypeBody, constructed_type};
-use super::names::constructor_annotations;
+use super::members::constructed_type;
 use super::solve::unresolved_cycle;
 use super::{
     CheckError, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives, is_assignable,

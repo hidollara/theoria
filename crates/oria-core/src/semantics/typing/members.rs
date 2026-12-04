@@ -1,61 +1,17 @@
-use super::super::resolve::{ModuleScope, resolve_type_with};
+use super::super::resolve::definitions::{TypeBody, constructor_annotations};
+use super::super::typed::{CheckedMembers, CheckedTypeDefinition, MemberDeclaration, MemberId};
 use super::constraints::ApplicationTypes;
-use super::names::constructor_annotations;
 use super::solve::DefinitionResult;
 use super::{
-    CheckError, Checker, Definition, ExprKind, LocalBinding, TypedExpr,
+    CheckError, Definition, ExprKind, TypeChecker, TypedExpr,
     generic::{CallTypeParameters, substitute},
     upper_bound,
 };
 use crate::{
     Cursor,
-    semantics::{ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId},
+    semantics::{Type, TypeId, TypeTarget},
     syntax,
 };
-use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct MemberId {
-    pub(super) owner: TypeId,
-    pub(super) index: usize,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct MemberDeclaration {
-    pub name: Box<str>,
-    pub type_parameters: Vec<syntax::TypeParameter>,
-    pub ty: Type,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) struct DeclaredMembers {
-    pub(super) native_constructor: Option<Vec<Type>>,
-    pub(super) members: Vec<MemberDeclaration>,
-    pub(super) definition: Option<CheckedTypeDefinition>,
-}
-
-impl DeclaredMembers {
-    pub(super) fn constructor_parameters(&self) -> Vec<Type> {
-        match &self.definition {
-            Some(definition) => definition
-                .parameters
-                .iter()
-                .map(|(_, ty)| ty.clone())
-                .collect(),
-            None => self
-                .native_constructor
-                .clone()
-                .expect("a resolved constructor is declared"),
-        }
-    }
-
-    pub(super) fn member(&self, name: &str) -> Option<(usize, &MemberDeclaration)> {
-        self.members
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.name.as_ref() == name)
-    }
-}
 
 #[derive(Default)]
 pub(super) struct TypeCandidates {
@@ -75,31 +31,16 @@ impl TypeCandidates {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub struct CheckedTypeDefinition {
-    pub parameters: Vec<(ValueId, Type)>,
-    pub bindings: Vec<LocalBinding>,
-}
-
 struct ResolvedMember {
     target: TypedExpr,
     owner_arguments: Vec<Type>,
     type_parameters: Vec<syntax::TypeParameter>,
 }
 
-#[derive(Clone, Copy)]
-pub(super) struct TypeBody<'a, 's> {
-    pub(super) name: &'a syntax::Identifier,
-    pub(super) type_parameters: &'a [syntax::TypeParameter],
-    pub(super) constructor: &'a [syntax::Attributed<syntax::Parameter>],
-    pub(super) bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
-    pub(super) scope: &'s ModuleScope<'a>,
-}
-
 pub(super) enum MemberState<'a, 's> {
     Pending(TypeBody<'a, 's>),
     Inferring(TypeBody<'a, 's>),
-    Checked(DeclaredMembers),
+    Checked(CheckedMembers),
     Failed(usize),
 }
 
@@ -115,45 +56,7 @@ pub(super) fn constructed_type(owner: TypeId, type_parameters: usize) -> Type {
     }
 }
 
-pub(super) fn collect_members(
-    owner_parameters: &[syntax::TypeParameter],
-    members: &[syntax::Attributed<syntax::TypeMember>],
-    scope: &ModuleScope<'_>,
-    declarations: &[TypeDeclaration],
-) -> Result<Vec<MemberDeclaration>, ResolveError> {
-    let mut names = HashSet::new();
-    members
-        .iter()
-        .map(|member| {
-            let name = &member.item.name;
-            if !names.insert(name.as_str()) {
-                return Err(ResolveError::DuplicateMember {
-                    name: name.as_str().into(),
-                    cursor: name.cursor,
-                });
-            }
-            let parameters = member.item.parameters.as_deref().unwrap_or_default();
-            let lookup = |name: &str| {
-                parameters
-                    .iter()
-                    .position(|parameter| parameter.name.as_str() == name)
-                    .map(|index| owner_parameters.len() + index)
-                    .or_else(|| {
-                        owner_parameters
-                            .iter()
-                            .position(|parameter| parameter.name.as_str() == name)
-                    })
-            };
-            Ok(MemberDeclaration {
-                name: name.as_str().into(),
-                type_parameters: parameters.to_vec(),
-                ty: resolve_type_with(&member.item.ty, &lookup, scope, declarations)?,
-            })
-        })
-        .collect()
-}
-
-impl<'a, 's> Checker<'a, 's> {
+impl<'a, 's> TypeChecker<'a, 's> {
     pub(super) fn constructor(
         &mut self,
         owner: TypeId,
@@ -284,7 +187,7 @@ impl<'a, 's> Checker<'a, 's> {
         &mut self,
         owner: TypeId,
         body: TypeBody<'a, 's>,
-    ) -> Result<DeclaredMembers, CheckError> {
+    ) -> Result<CheckedMembers, CheckError> {
         let parameters: Vec<_> = body
             .constructor
             .iter()
@@ -318,7 +221,7 @@ impl<'a, 's> Checker<'a, 's> {
                     .map(|ty| ty.expect("each constructor parameter has a type")),
             )
             .collect();
-        Ok(DeclaredMembers {
+        Ok(CheckedMembers {
             native_constructor: None,
             members,
             definition: Some(CheckedTypeDefinition {
@@ -472,7 +375,10 @@ impl<'a, 's> Checker<'a, 's> {
 mod tests {
     use super::super::check_bindings;
     use super::*;
-    use crate::{parse_from_str, semantics::CheckedBindingBody};
+    use crate::{
+        parse_from_str,
+        semantics::{CheckedBindingBody, ResolveError, ValueId},
+    };
 
     #[test]
     fn a_type_body_can_use_the_signature_of_a_binding_that_reads_its_members() {
