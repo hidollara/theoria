@@ -2,8 +2,8 @@ use super::branch::MatchCoverage;
 use super::generic::has_parameter;
 use super::inference::intersect;
 use super::{
-    CheckError, Checker, MatchType, State, Type, TypeTarget, ValueId, ValueTarget,
-    collect_alternatives, contains_match_type, is_assignable, same_type,
+    CheckError, Checker, MatchType, MemberState, State, Type, TypeBody, TypeTarget, ValueId,
+    ValueTarget, collect_alternatives, contains_match_type, is_assignable, same_type,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -54,6 +54,12 @@ struct Requirement {
 
 #[derive(Clone)]
 enum Operation<'expr> {
+    Constructor(
+        TypeId,
+        &'expr [crate::syntax::TypeParameter],
+        &'expr NameReference,
+        bool,
+    ),
     Definition {
         id: ValueId,
         reference: &'expr NameReference,
@@ -199,6 +205,27 @@ impl<'a> ConstraintWork<'a> {
         self.constraints.step(checker, self.root)
     }
 
+    pub(super) fn constructor_parameters(&self) -> Option<Vec<Type>> {
+        self.constraints
+            .branch_inputs(&self.constraints.scope_parameters)
+    }
+
+    pub(super) fn local_candidate(&self, id: ValueId) -> Option<Type> {
+        let constraints = &self.constraints;
+        let term = constraints.representative(*constraints.local_values.get(&id)?);
+        constraints.concrete_type(term).or_else(|| {
+            constraints
+                .pending_operations
+                .iter()
+                .find_map(|operation| match &operation.operation {
+                    Operation::Local { plan, root, .. } if operation.result == term => {
+                        plan.concrete_type(*root)
+                    }
+                    _ => None,
+                })
+        })
+    }
+
     pub(super) fn signature(&self, binding: ValueId) -> Signature {
         let mut signature = Signature {
             root: self.root,
@@ -269,14 +296,52 @@ impl<'a> ConstraintWork<'a> {
     }
 }
 
-impl<'a> Checker<'a, '_> {
+impl<'a, 's> Checker<'a, 's> {
     pub(super) fn solve_constructor_parameters(
         &mut self,
         parameters: &[ValueId],
         annotations: &[Option<Type>],
         bindings: &'a [Attributed<BindingDefinition>],
     ) -> Result<Option<Vec<Type>>, CheckError> {
-        let mut constraints = Constraints::default();
+        let Some(work) =
+            self.prepare_constructor_constraints(parameters, annotations, bindings, false)?
+        else {
+            return Ok(None);
+        };
+        Ok(
+            solve_to_completion(self, work.constraints, work.root)?.map(
+                |solution| match solution.ty {
+                    Type::Function { parameters, .. } => parameters,
+                    _ => unreachable!("constructor parameters were collected as a signature"),
+                },
+            ),
+        )
+    }
+
+    pub(super) fn prepare_type_constraints(
+        &mut self,
+        body: TypeBody<'a, 's>,
+    ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
+        let parameters: Vec<_> = body
+            .constructor
+            .iter()
+            .map(|parameter| self.local_id(&parameter.item.name))
+            .collect();
+        let annotations = self.constructor_parameter_types(body)?;
+        self.prepare_constructor_constraints(&parameters, &annotations, body.bindings, true)
+    }
+
+    fn prepare_constructor_constraints(
+        &mut self,
+        parameters: &[ValueId],
+        annotations: &[Option<Type>],
+        bindings: &'a [Attributed<BindingDefinition>],
+        defer_definitions: bool,
+    ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
+        let mut constraints = Constraints {
+            defer_definitions,
+            ..Constraints::default()
+        };
         for (&id, annotation) in parameters.iter().zip(annotations) {
             let term = if let Some(ty) = annotation {
                 let Some(term) = constraints.type_term(ty, None) else {
@@ -298,12 +363,7 @@ impl<'a> Checker<'a, '_> {
         }
         let result = constraints.term(Term::Union(vec![]));
         let root = constraints.term(Term::Function(constraints.scope_parameters.clone(), result));
-        Ok(
-            solve_to_completion(self, constraints, root)?.map(|solution| match solution.ty {
-                Type::Function { parameters, .. } => parameters,
-                _ => unreachable!("constructor parameters were collected as a signature"),
-            }),
-        )
+        Ok(Some(ConstraintWork { constraints, root }))
     }
 
     pub(super) fn solve_expression_constraints(
@@ -436,7 +496,7 @@ impl<'expr> Constraints<'expr> {
             Expr::Member { base, name } => {
                 let receiver = self.expression(checker, base, ExprUse::Value)?;
                 let called = matches!(usage, ExprUse::Callee);
-                if self.member_owner(receiver).is_some() {
+                if self.member_ready(checker, receiver, name) {
                     self.member(checker, receiver, name, called)
                 } else {
                     Some(self.defer(vec![receiver], Operation::Member(name, called)))
@@ -590,6 +650,13 @@ impl<'expr> Constraints<'expr> {
                 unreachable!("an operation awaiting input types has a pending result");
             };
             let result = match &mut pending.operation {
+                Operation::Constructor(owner, parameters, reference, called) => {
+                    if self.constructor_ready(checker, *owner) {
+                        Some(self.constructor(checker, *owner, parameters, reference, *called)?)
+                    } else {
+                        None
+                    }
+                }
                 Operation::Definition {
                     id,
                     reference,
@@ -713,7 +780,7 @@ impl<'expr> Constraints<'expr> {
                 }
                 Operation::Member(name, called) => {
                     let receiver = terms[0];
-                    if self.member_owner(receiver).is_some() {
+                    if self.member_ready(checker, receiver, name) {
                         Some(self.member(checker, receiver, name, *called)?)
                     } else {
                         None
@@ -1145,17 +1212,13 @@ impl<'expr> Constraints<'expr> {
         let id = match checker.value_targets[&key] {
             ValueTarget::Binding(id) => id,
             ValueTarget::Constructor(owner, parameters) => {
-                let signature = checker
-                    .constructor_type(owner, parameters, reference.name.cursor)
-                    .ok()?;
-                return self.reference_type(
-                    checker,
-                    reference,
-                    &signature,
+                if self.constructor_ready(checker, owner) {
+                    return self.constructor(checker, owner, parameters, reference, called);
+                }
+                return Some(self.defer(
                     vec![],
-                    parameters.len(),
-                    called,
-                );
+                    Operation::Constructor(owner, parameters, reference, called),
+                ));
             }
         };
         if self.local_definitions.contains_key(&id) {
@@ -1276,6 +1339,57 @@ impl<'expr> Constraints<'expr> {
             return None;
         };
         Some((*owner, arguments))
+    }
+
+    fn constructor_ready(&self, checker: &Checker<'expr, '_>, owner: TypeId) -> bool {
+        !self.defer_definitions
+            || checker.type_candidates[owner.0].constructor.is_some()
+            || match checker.members[owner.0] {
+                Some(MemberState::Pending(body) | MemberState::Inferring(body)) => body
+                    .constructor
+                    .iter()
+                    .all(|parameter| parameter.item.ty.is_some()),
+                _ => true,
+            }
+    }
+
+    fn constructor(
+        &mut self,
+        checker: &mut Checker<'expr, '_>,
+        owner: TypeId,
+        parameters: &[crate::syntax::TypeParameter],
+        reference: &NameReference,
+        called: bool,
+    ) -> Option<TermId> {
+        let signature = checker
+            .constructor_type(owner, parameters, reference.name.cursor)
+            .ok()?;
+        self.reference_type(
+            checker,
+            reference,
+            &signature,
+            vec![],
+            parameters.len(),
+            called,
+        )
+    }
+
+    fn member_ready(
+        &self,
+        checker: &Checker<'expr, '_>,
+        receiver: TermId,
+        name: &NameReference,
+    ) -> bool {
+        self.member_owner(receiver).is_some_and(|(owner, _)| {
+            !self.defer_definitions
+                || checker.type_candidates[owner.0]
+                    .member(name.name.as_str())
+                    .is_some()
+                || !matches!(
+                    checker.members[owner.0],
+                    Some(MemberState::Pending(_) | MemberState::Inferring(_))
+                )
+        })
     }
 
     fn member(

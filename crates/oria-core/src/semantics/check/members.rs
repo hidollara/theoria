@@ -1,5 +1,5 @@
 use super::{
-    CheckError, Checker, ExprKind, LocalBinding, TypedExpr,
+    CheckError, Checker, Definition, ExprKind, LocalBinding, TypedExpr,
     generic::{CallTypeParameters, substitute},
     upper_bound,
 };
@@ -31,6 +31,23 @@ pub(super) struct DeclaredMembers {
     pub(super) native_constructor: Option<Vec<Type>>,
     pub(super) members: Vec<MemberDeclaration>,
     pub(super) definition: Option<CheckedTypeDefinition>,
+}
+
+#[derive(Default)]
+pub(super) struct TypeCandidates {
+    pub(super) constructor: Option<Vec<Type>>,
+    pub(super) members: Vec<Option<MemberDeclaration>>,
+}
+
+impl TypeCandidates {
+    pub(super) fn member(&self, name: &str) -> Option<(usize, &MemberDeclaration)> {
+        self.members.iter().enumerate().find_map(|(index, member)| {
+            member
+                .as_ref()
+                .filter(|member| member.name.as_ref() == name)
+                .map(|member| (index, member))
+        })
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -118,6 +135,7 @@ impl<'a, 's> Checker<'a, 's> {
         type_parameters: &[syntax::TypeParameter],
         cursor: Option<Cursor>,
     ) -> Result<Type, CheckError> {
+        self.record_checked_dependency(Definition::Type(owner));
         if type_parameters.iter().any(|param| !param.bounds.is_empty()) {
             return Err(CheckError::Unsupported {
                 construct: "constructors with contract bounds",
@@ -128,6 +146,11 @@ impl<'a, 's> Checker<'a, 's> {
             .as_ref()
             .expect("a type has a member state")
         {
+            MemberState::Pending(_) | MemberState::Inferring(_)
+                if self.type_candidates[owner.0].constructor.is_some() =>
+            {
+                self.type_candidates[owner.0].constructor.clone().unwrap()
+            }
             MemberState::Pending(body) | MemberState::Inferring(body)
                 if body
                     .constructor
@@ -177,6 +200,7 @@ impl<'a, 's> Checker<'a, 's> {
         owner: TypeId,
         cursor: Option<Cursor>,
     ) -> Result<(), CheckError> {
+        self.record_checked_dependency(Definition::Type(owner));
         let state = self.members[owner.0]
             .as_ref()
             .expect("a type has a member state");
@@ -192,6 +216,7 @@ impl<'a, 's> Checker<'a, 's> {
             MemberState::Pending(body) => *body,
         };
         self.members[owner.0] = Some(MemberState::Inferring(body));
+        let previous_definition = self.checking_definition.replace(Definition::Type(owner));
         let previous_scope = std::mem::replace(&mut self.scope, body.scope);
 
         let previous_parameters = std::mem::replace(
@@ -199,8 +224,9 @@ impl<'a, 's> Checker<'a, 's> {
             body.type_parameters.iter().collect(),
         );
         let previous_failure = self.propagated_failure.take();
-        let checked = self.check_type_body(body);
+        let checked = self.check_type_body(owner, body);
         self.scope = previous_scope;
+        self.checking_definition = previous_definition;
 
         self.type_parameters = previous_parameters;
         match checked {
@@ -211,13 +237,13 @@ impl<'a, 's> Checker<'a, 's> {
             }
             Err(error) => {
                 let failure = self.record_failure(body.scope.module, &error);
-                self.members[owner.0] = Some(MemberState::Failed(failure));
+                self.fail_definition(Definition::Type(owner), failure);
                 Err(error)
             }
         }
     }
 
-    fn constructor_parameter_types(
+    pub(super) fn constructor_parameter_types(
         &self,
         body: TypeBody<'a, 's>,
     ) -> Result<Vec<Option<Type>>, CheckError> {
@@ -237,13 +263,20 @@ impl<'a, 's> Checker<'a, 's> {
             .collect()
     }
 
-    fn check_type_body(&mut self, body: TypeBody<'a, 's>) -> Result<DeclaredMembers, CheckError> {
+    fn check_type_body(
+        &mut self,
+        owner: TypeId,
+        body: TypeBody<'a, 's>,
+    ) -> Result<DeclaredMembers, CheckError> {
         let parameters: Vec<_> = body
             .constructor
             .iter()
             .map(|parameter| self.local_id(&parameter.item.name))
             .collect();
-        let mut parameter_types = self.constructor_parameter_types(body)?;
+        let mut parameter_types = match &self.type_candidates[owner.0].constructor {
+            Some(types) => types.iter().cloned().map(Some).collect(),
+            None => self.constructor_parameter_types(body)?,
+        };
         if parameter_types.iter().any(Option::is_none)
             && let Some(inferred) =
                 self.solve_constructor_parameters(&parameters, &parameter_types, body.bindings)?
@@ -392,16 +425,26 @@ impl<'a, 's> Checker<'a, 's> {
         name: &syntax::NameReference,
         cursor: Option<Cursor>,
     ) -> Result<Option<(MemberId, &MemberDeclaration)>, CheckError> {
-        self.check_type_definition(owner, cursor)?;
-        let Some(MemberState::Checked(declared)) = &self.members[owner.0] else {
-            unreachable!("the receiver's type has been checked");
+        let member = name.name.as_str();
+        let inferred = matches!(
+            self.members[owner.0],
+            Some(MemberState::Pending(_) | MemberState::Inferring(_))
+        ) && self.type_candidates[owner.0].member(member).is_some();
+        let declaration = if inferred {
+            self.record_checked_dependency(Definition::Type(owner));
+            self.type_candidates[owner.0].member(member)
+        } else {
+            self.check_type_definition(owner, cursor)?;
+            let Some(MemberState::Checked(declared)) = &self.members[owner.0] else {
+                unreachable!("the receiver's type has been checked");
+            };
+            declared
+                .members
+                .iter()
+                .enumerate()
+                .find(|(_, declaration)| declaration.name.as_ref() == member)
         };
-        let Some((index, declaration)) = declared
-            .members
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.name.as_ref() == name.name.as_str())
-        else {
+        let Some((index, declaration)) = declaration else {
             return Ok(None);
         };
         if declaration
@@ -425,6 +468,48 @@ mod tests {
         parse_from_str,
         semantics::{CheckedBindingBody, check_bindings},
     };
+
+    #[test]
+    fn a_type_body_can_use_the_signature_of_a_binding_that_reads_its_members() {
+        let module = parse_from_str(
+            "type Item: {} item: Item
+             type Panel = [x: Item] { draw = paint(x) }
+             paint = [x] (Panel(x).draw: Item)
+             result = Panel(item).draw",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let item = checked.bindings[0].ty();
+        assert_eq!(checked.bindings[2].ty(), item);
+        assert_eq!(
+            checked.bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![item.clone()],
+                result: Box::new(item.clone())
+            },
+        );
+    }
+
+    #[test]
+    fn a_binding_can_use_a_member_type_known_before_the_member_is_checked() {
+        let module = parse_from_str(
+            "type Item: {} item: Item
+             type Panel = [x: Item] { draw = (paint(x): Item) }
+             paint = [x] Panel(x).draw
+             result = Panel(item).draw",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let item = checked.bindings[0].ty();
+        assert_eq!(checked.bindings[2].ty(), item);
+        assert_eq!(
+            checked.bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![item.clone()],
+                result: Box::new(item.clone()),
+            }
+        );
+    }
 
     #[test]
     fn a_member_call_infers_its_type_arguments_without_changing_the_receivers() {
