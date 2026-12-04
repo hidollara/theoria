@@ -3,17 +3,17 @@ mod constraints;
 mod generic;
 mod inference;
 mod members;
+mod names;
 
 pub use self::branch::MatchType;
 use self::constraints::{ApplicationTypes, BindingSolution, ConstraintWork, Signature, SolveStep};
 use self::generic::CallTypeParameters;
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
-use self::members::{DeclaredMembers, MemberState, TypeBody, TypeCandidates, collect_members};
+use self::members::{DeclaredMembers, MemberState, TypeBody, TypeCandidates};
 use super::{
-    ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId, resolve_type,
-    resolve_type_with,
-    values::{ValueTarget, resolve_definition, resolve_type_body},
+    ModuleScope, ResolveError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId,
+    resolve_type_with, values::ValueTarget,
 };
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt, ops::Range, ptr, rc::Rc};
@@ -360,102 +360,33 @@ pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Ve
 
 /// Check a library's modules in one analysis, keeping each module's names within its scope.
 pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<LibraryDiagnostic>> {
-    let mut declarations = Vec::new();
-    let mut next_id = 0;
-    let mut errors = Vec::new();
-    let scopes: Vec<_> = modules
-        .iter()
-        .enumerate()
-        .map(|(index, module)| {
-            let mut scope_errors = Vec::new();
-            let mut scope = ModuleScope::collect_all(module, &mut declarations, &mut scope_errors);
-            scope.module = index;
-            scope.register_values(module, &mut next_id, &mut scope_errors);
-            errors.extend(scope_errors.into_iter().map(|error| LibraryDiagnostic {
-                module: index,
-                error: CheckError::Resolve(error),
-            }));
-            scope
-        })
-        .collect();
-    let mut bindings = Vec::new();
-    let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
-    let module_bindings = modules
-        .iter()
-        .zip(&scopes)
-        .map(|(module, scope)| {
-            let start = bindings.len();
-            collect_bindings(
-                module,
-                scope,
-                &declarations,
-                &mut bindings,
-                &mut members,
-                &mut errors,
-            );
-            start..bindings.len()
-        })
-        .collect();
-    let mut value_targets = HashMap::new();
-    for member in members.iter_mut().flatten() {
-        let MemberState::Pending(body) = member else {
-            continue;
-        };
-        if let Err(error) = resolve_type_body(
-            body.constructor,
-            body.bindings,
-            body.scope,
-            &mut next_id,
-            |name, target| {
-                value_targets.insert(ptr::from_ref(name), target);
-            },
-        ) {
-            *member = MemberState::Failed(record_resolve_failure(
-                &mut errors,
-                body.scope.module,
-                error,
-            ));
-        }
-    }
+    let (declarations, errors) = names::register_declarations(modules);
+    let names::ResolvedDefinitions {
+        bindings,
+        members,
+        module_bindings,
+        targets: value_targets,
+        dependencies,
+        constructor_ids_start,
+        errors,
+    } = names::resolve_definitions(modules, &declarations, errors);
     let binding_count = bindings.len();
-    let mut dependencies = vec![Vec::new(); binding_count];
-    for (binding, dependencies) in bindings.iter_mut().zip(&mut dependencies) {
-        let State::Pending(expr) = binding.state else {
-            continue;
-        };
-        if let Err(error) = resolve_definition(expr, binding.scope, &mut next_id, |name, target| {
-            value_targets.insert(ptr::from_ref(name), target);
-            if let ValueTarget::Binding(id) = target
-                && id.0 < binding_count
-                && !dependencies.contains(&id)
-            {
-                dependencies.push(id);
-            }
-        }) {
-            binding.state = State::Failed(record_resolve_failure(
-                &mut errors,
-                binding.scope.module,
-                error,
-            ));
-        }
-    }
+    let type_count = declarations.types.len();
     let empty_scope = ModuleScope::default();
     let mut checker = Checker {
-        declarations: &declarations,
+        declarations: &declarations.types,
         members,
-        type_candidates: (0..declarations.len())
-            .map(|_| TypeCandidates::default())
-            .collect(),
+        type_candidates: (0..type_count).map(|_| TypeCandidates::default()).collect(),
         type_signatures: HashMap::new(),
-        constructor_ids_start: next_id,
-        scope: scopes.first().unwrap_or(&empty_scope),
+        constructor_ids_start,
+        scope: declarations.initial_scope().unwrap_or(&empty_scope),
         type_parameters: Vec::new(),
         bindings,
         local_bindings: HashMap::new(),
         local_solutions: HashMap::new(),
         signatures: (0..binding_count).map(|_| None).collect(),
         incomplete_dependencies: vec![vec![]; binding_count],
-        checked_dependents: vec![vec![]; binding_count + declarations.len()],
+        checked_dependents: vec![vec![]; binding_count + type_count],
         checking_definition: None,
         value_targets,
         local_types: HashMap::new(),
@@ -507,166 +438,13 @@ pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<L
         .collect();
     Ok(CheckedLibrary {
         checked: CheckedBindings {
-            declarations,
+            declarations: declarations.types,
             members,
             bindings,
             warnings,
         },
         modules: module_bindings,
     })
-}
-
-fn collect_bindings<'a, 's>(
-    module: &'a syntax::Module,
-    scope: &'s ModuleScope<'a>,
-
-    declarations: &[TypeDeclaration],
-    bindings: &mut Vec<Binding<'a, 's>>,
-    members: &mut [Option<MemberState<'a, 's>>],
-    errors: &mut Vec<LibraryDiagnostic>,
-) {
-    for item in &module.items {
-        match &item.item {
-            syntax::ModuleItem::TypeDeclaration {
-                name,
-                parameters,
-                constructor,
-                members: declared,
-            } => {
-                let id = scope.types[name.as_str()];
-                if skip_type_declaration(scope, name, &mut members[id.0], errors) {
-                    continue;
-                }
-                let parameters = parameters.as_deref().unwrap_or_default();
-                let declared = (|| {
-                    Ok(DeclaredMembers {
-                        native_constructor: constructor
-                            .as_ref()
-                            .map(|inputs| {
-                                inputs
-                                    .iter()
-                                    .map(|input| {
-                                        resolve_type(&input.item, parameters, scope, declarations)
-                                    })
-                                    .collect::<Result<Vec<_>, _>>()
-                            })
-                            .transpose()?,
-                        members: collect_members(parameters, declared, scope, declarations)?,
-                        definition: None,
-                    })
-                })();
-                members[id.0] = Some(match declared {
-                    Ok(declared) => MemberState::Checked(declared),
-                    Err(error) => {
-                        MemberState::Failed(record_resolve_failure(errors, scope.module, error))
-                    }
-                });
-            }
-            syntax::ModuleItem::TypeDefinition {
-                name,
-                parameters,
-                constructor,
-                bindings,
-            } => {
-                let id = scope.types[name.as_str()];
-                if skip_type_declaration(scope, name, &mut members[id.0], errors) {
-                    continue;
-                }
-                members[id.0] = Some(MemberState::Pending(TypeBody {
-                    name,
-                    type_parameters: parameters.as_deref().unwrap_or_default(),
-                    constructor,
-                    bindings,
-                    scope,
-                }));
-            }
-            syntax::ModuleItem::Binding {
-                name,
-                body,
-                parameters,
-            } => {
-                let parameters = parameters.as_deref().unwrap_or_default();
-                let Some(ValueTarget::Binding(id)) = scope.values.get(name.as_str()).copied()
-                else {
-                    continue;
-                };
-                if id.0 < bindings.len() {
-                    continue;
-                }
-                debug_assert_eq!(id.0, bindings.len());
-                let state = if let Some(error) = scope.value_errors.get(name.as_str()) {
-                    State::Failed(record_resolve_failure(errors, scope.module, error.clone()))
-                } else {
-                    match body {
-                        syntax::BindingBody::Declaration(ty) => {
-                            match resolve_type(ty, parameters, scope, declarations) {
-                                Ok(ty) => State::Declared(ty),
-                                Err(error) => State::Failed(record_resolve_failure(
-                                    errors,
-                                    scope.module,
-                                    error,
-                                )),
-                            }
-                        }
-                        syntax::BindingBody::Definition(expr) => State::Pending(expr),
-                    }
-                };
-                bindings.push(Binding {
-                    name,
-                    parameters,
-                    enclosing_type_parameters: Vec::new(),
-                    scope,
-
-                    state,
-                });
-            }
-            _ => {}
-        }
-    }
-}
-
-fn skip_type_declaration(
-    scope: &ModuleScope<'_>,
-    name: &syntax::Identifier,
-    member: &mut Option<MemberState<'_, '_>>,
-    errors: &mut Vec<LibraryDiagnostic>,
-) -> bool {
-    if member.is_some() {
-        return true;
-    }
-    if let Some(error) = scope.type_errors.get(name.as_str()) {
-        *member = Some(MemberState::Failed(record_resolve_failure(
-            errors,
-            scope.module,
-            error.clone(),
-        )));
-        return true;
-    }
-    false
-}
-
-fn record_resolve_failure(
-    errors: &mut Vec<LibraryDiagnostic>,
-    module: usize,
-    error: ResolveError,
-) -> usize {
-    let error = CheckError::Resolve(error);
-    if matches!(
-        &error,
-        CheckError::Resolve(
-            ResolveError::DuplicateType { .. }
-                | ResolveError::DuplicateValue { .. }
-                | ResolveError::Unsupported { .. }
-        )
-    ) && let Some(id) = errors
-        .iter()
-        .position(|reported| reported.module == module && reported.error == error)
-    {
-        return id;
-    }
-    let id = errors.len();
-    errors.push(LibraryDiagnostic { module, error });
-    id
 }
 
 struct Binding<'a, 's> {
