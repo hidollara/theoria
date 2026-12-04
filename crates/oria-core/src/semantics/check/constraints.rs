@@ -5,6 +5,7 @@ use super::{
     CheckError, Checker, MatchType, State, Type, TypeTarget, ValueId, ValueTarget,
     collect_alternatives, is_assignable, same_type,
 };
+use crate::semantics::TypeId;
 use crate::syntax::{Expr, Identifier, Lambda, NameReference};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -20,7 +21,7 @@ enum Term {
     Array(TermId),
     Function(Vec<TermId>, TermId),
     Union(Vec<TermId>),
-    BranchResult(Vec<TermId>),
+    Pending(Vec<TermId>),
     Match {
         ty: Box<MatchType>,
         arguments: Option<Vec<Option<TermId>>>,
@@ -33,9 +34,15 @@ struct Requirement {
     expression: Option<*const Expr>,
 }
 
-struct PendingBranch<'expr> {
+enum Operation<'expr> {
+    Branch(&'expr [Lambda]),
+    Member(&'expr NameReference, bool),
+    Call(&'expr [Expr]),
+}
+
+struct PendingOperation<'expr> {
     result: TermId,
-    branches: &'expr [Lambda],
+    operation: Operation<'expr>,
 }
 
 enum RequirementState {
@@ -69,7 +76,7 @@ struct Constraints<'expr> {
     array_elements: Vec<TermId>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
     pending_matches: Vec<TermId>,
-    pending_branches: Vec<PendingBranch<'expr>>,
+    pending_operations: Vec<PendingOperation<'expr>>,
     dependency_error: Option<CheckError>,
 }
 
@@ -179,6 +186,14 @@ impl<'expr> Constraints<'expr> {
     ) -> Option<TermId> {
         match expr {
             Expr::Name(reference) => self.reference(checker, reference, called),
+            Expr::Member { base, name } => {
+                let receiver = self.expression(checker, base, false)?;
+                if self.member_owner(receiver).is_some() {
+                    self.member(checker, receiver, name, called)
+                } else {
+                    Some(self.defer(vec![receiver], Operation::Member(name, called)))
+                }
+            }
             Expr::Body(body) => {
                 let mut bindings = Vec::new();
                 for binding in body.bindings.iter().flatten() {
@@ -256,10 +271,7 @@ impl<'expr> Constraints<'expr> {
         if let Some(inputs) = self.branch_inputs(&terms) {
             return self.collect_branch_results(checker, &inputs, branches);
         }
-        let result = self.term(Term::BranchResult(terms));
-        self.pending_branches
-            .push(PendingBranch { result, branches });
-        Some(result)
+        Some(self.defer(terms, Operation::Branch(branches)))
     }
 
     fn branch_inputs(&self, terms: &[TermId]) -> Option<Vec<Type>> {
@@ -300,21 +312,62 @@ impl<'expr> Constraints<'expr> {
         }
     }
 
-    fn resolve_branches(&mut self, checker: &mut Checker<'_, '_>) -> Option<bool> {
+    fn resolve_operations(&mut self, checker: &mut Checker<'_, '_>) -> Option<bool> {
         let mut changed = false;
-        for pending in std::mem::take(&mut self.pending_branches) {
-            let Term::BranchResult(terms) = &self.terms[pending.result] else {
-                unreachable!("only branch results awaiting input types are pending");
+        for pending in std::mem::take(&mut self.pending_operations) {
+            let Term::Pending(terms) = &self.terms[pending.result] else {
+                unreachable!("an operation awaiting input types has a pending result");
             };
-            if let Some(inputs) = self.branch_inputs(terms) {
-                let result = self.collect_branch_results(checker, &inputs, pending.branches)?;
+            let result = match pending.operation {
+                Operation::Branch(branches) => match self.branch_inputs(terms) {
+                    Some(inputs) => Some(self.collect_branch_results(checker, &inputs, branches)?),
+                    None => None,
+                },
+                Operation::Member(name, called) => {
+                    let receiver = terms[0];
+                    if self.member_owner(receiver).is_some() {
+                        Some(self.member(checker, receiver, name, called)?)
+                    } else {
+                        None
+                    }
+                }
+                Operation::Call(arguments) => {
+                    let (&callee, actual) = terms.split_first().expect("a call has a callee");
+                    let callee = self.representative(callee);
+                    if self.awaiting_type(callee) {
+                        None
+                    } else {
+                        let actual = actual.to_vec();
+                        Some(self.apply_call(callee, &actual, arguments)?)
+                    }
+                }
+            };
+            if let Some(result) = result {
                 self.terms[pending.result] = Term::Link(result);
                 changed = true;
             } else {
-                self.pending_branches.push(pending);
+                self.pending_operations.push(pending);
             }
         }
         Some(changed)
+    }
+
+    fn defer(&mut self, dependencies: Vec<TermId>, operation: Operation<'expr>) -> TermId {
+        let result = self.term(Term::Pending(dependencies));
+        self.pending_operations
+            .push(PendingOperation { result, operation });
+        result
+    }
+
+    fn awaiting_type(&self, id: TermId) -> bool {
+        matches!(
+            self.terms[id],
+            Term::Pending(_)
+                | Term::Match {
+                    arguments: Some(_),
+                    ..
+                }
+        )
     }
 
     fn call(
@@ -327,13 +380,27 @@ impl<'expr> Constraints<'expr> {
             .iter()
             .map(|argument| self.expression(checker, argument, false))
             .collect::<Option<Vec<_>>>()?;
+        let callee = self.representative(callee);
+        if self.awaiting_type(callee) {
+            let dependencies = std::iter::once(callee).chain(actual).collect();
+            return Some(self.defer(dependencies, Operation::Call(arguments)));
+        }
+        self.apply_call(callee, &actual, arguments)
+    }
+
+    fn apply_call(
+        &mut self,
+        callee: TermId,
+        actual: &[TermId],
+        arguments: &[Expr],
+    ) -> Option<TermId> {
         if let Term::Function(parameters, result) = &self.terms[callee] {
             if parameters.len() != actual.len() {
                 return None;
             }
             self.requirements
                 .extend(arguments.iter().zip(actual).zip(parameters).map(
-                    |((expr, actual), &expected)| Requirement {
+                    |((expr, &actual), &expected)| Requirement {
                         actual,
                         expected,
                         expression: Some(ptr::from_ref(expr)),
@@ -342,7 +409,7 @@ impl<'expr> Constraints<'expr> {
             return Some(*result);
         }
         let result = self.term(Term::Variable);
-        let callable = self.term(Term::Function(actual, result));
+        let callable = self.term(Term::Function(actual.to_vec(), result));
         self.equalities.push((callee, callable));
         Some(result)
     }
@@ -395,7 +462,7 @@ impl<'expr> Constraints<'expr> {
         let ty = self.expression(checker, definition, false)?;
         if self.terms[start..]
             .iter()
-            .any(|term| matches!(term, Term::Variable | Term::BranchResult(_)))
+            .any(|term| matches!(term, Term::Variable | Term::Pending(_)))
         {
             // A local definition with its own unknowns must be solved separately.
             return None;
@@ -411,8 +478,21 @@ impl<'expr> Constraints<'expr> {
         called: bool,
     ) -> Option<TermId> {
         let key = ptr::from_ref(&reference.name);
-        let ValueTarget::Binding(id) = checker.value_targets[&key] else {
-            return None;
+        let id = match checker.value_targets[&key] {
+            ValueTarget::Binding(id) => id,
+            ValueTarget::Constructor(owner, parameters) => {
+                let signature = checker
+                    .constructor_type(owner, parameters, reference.name.cursor)
+                    .ok()?;
+                return self.reference_type(
+                    checker,
+                    reference,
+                    &signature,
+                    vec![],
+                    parameters.len(),
+                    called,
+                );
+            }
         };
         if reference.type_arguments.is_none() {
             if self.local_definitions.contains_key(&id) {
@@ -426,11 +506,10 @@ impl<'expr> Constraints<'expr> {
             }
         }
         let binding = checker.binding(id)?;
-        if !binding.enclosing_type_parameters.is_empty()
-            || binding
-                .parameters
-                .iter()
-                .any(|parameter| !parameter.bounds.is_empty())
+        if binding
+            .parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
         {
             return None;
         }
@@ -454,14 +533,55 @@ impl<'expr> Constraints<'expr> {
                 None
             };
         }
-        if reference.type_arguments.is_none() && !called {
+        let fixed = (0..binding.enclosing_type_parameters.len())
+            .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
+            .collect();
+        self.reference_type(checker, reference, signature, fixed, count, called)
+    }
+
+    fn member_owner(&self, receiver: TermId) -> Option<(TypeId, &[TermId])> {
+        let Term::Named(TypeTarget::Declaration(owner), arguments) =
+            &self.terms[self.representative(receiver)]
+        else {
+            return None;
+        };
+        Some((*owner, arguments))
+    }
+
+    fn member(
+        &mut self,
+        checker: &mut Checker<'_, '_>,
+        receiver: TermId,
+        name: &NameReference,
+        called: bool,
+    ) -> Option<TermId> {
+        let (owner, fixed) = self.member_owner(receiver)?;
+        let fixed = fixed.to_vec();
+        let (_, declaration) = checker
+            .member_declaration_for(owner, name, name.name.cursor)
+            .ok()??;
+        let count = declaration.type_parameters.len();
+        let ty = declaration.ty.clone();
+        self.reference_type(checker, name, &ty, fixed, count, called)
+    }
+
+    fn reference_type(
+        &mut self,
+        checker: &Checker<'_, '_>,
+        reference: &NameReference,
+        signature: &Type,
+        fixed: Vec<TermId>,
+        count: usize,
+        called: bool,
+    ) -> Option<TermId> {
+        if count > 0 && reference.type_arguments.is_none() && !called {
             return None;
         }
         let explicit = checker
             .explicit_type_arguments(reference, count, reference.name.cursor)
             .ok()?
             .unwrap_or_else(|| vec![None; count]);
-        self.application(key, signature, &[], &explicit)
+        self.instantiate(ptr::from_ref(&reference.name), signature, fixed, &explicit)
     }
 
     fn application(
@@ -471,10 +591,21 @@ impl<'expr> Constraints<'expr> {
         fixed: &[Type],
         explicit: &[Option<Type>],
     ) -> Option<TermId> {
-        let mut substitutions = fixed
+        let substitutions = fixed
             .iter()
             .map(|ty| self.type_term(ty, None))
             .collect::<Option<Vec<_>>>()?;
+        self.instantiate(key, signature, substitutions, explicit)
+    }
+
+    fn instantiate(
+        &mut self,
+        key: *const Identifier,
+        signature: &Type,
+        mut substitutions: Vec<TermId>,
+        explicit: &[Option<Type>],
+    ) -> Option<TermId> {
+        let fixed = substitutions.len();
         for arg in explicit {
             let term = match arg {
                 Some(ty) => self.type_term(ty, None)?,
@@ -482,9 +613,11 @@ impl<'expr> Constraints<'expr> {
             };
             substitutions.push(term);
         }
-        let arguments = substitutions[fixed.len()..].to_vec();
+        let arguments = substitutions[fixed..].to_vec();
         let ty = self.type_term(signature, Some(&substitutions))?;
-        self.applications.insert(key, arguments);
+        if !arguments.is_empty() {
+            self.applications.insert(key, arguments);
+        }
         Some(ty)
     }
 
@@ -568,7 +701,7 @@ impl<'expr> Constraints<'expr> {
             return true;
         }
         match &self.terms[id] {
-            Term::Named(_, arguments) | Term::Union(arguments) | Term::BranchResult(arguments) => {
+            Term::Named(_, arguments) | Term::Union(arguments) | Term::Pending(arguments) => {
                 arguments.iter().any(|&id| self.contains(id, variable))
             }
             Term::Array(element) => self.contains(*element, variable),
@@ -599,7 +732,7 @@ impl<'expr> Constraints<'expr> {
                 continue;
             }
             match (&self.terms[left], &self.terms[right]) {
-                (Term::BranchResult(_), _) | (_, Term::BranchResult(_)) => {
+                (Term::Pending(_), _) | (_, Term::Pending(_)) => {
                     unresolved.push((left, right));
                 }
                 (Term::Variable, _) if !self.contains(right, left) => {
@@ -641,7 +774,7 @@ impl<'expr> Constraints<'expr> {
         checker: &mut Checker<'_, '_>,
         root: TermId,
     ) -> Result<SolveStep, CheckError> {
-        let branches = self.resolve_branches(checker);
+        let branches = self.resolve_operations(checker);
         if let Some(error) = self.dependency_error.take() {
             return Err(error);
         }
@@ -663,7 +796,9 @@ impl<'expr> Constraints<'expr> {
         let Some(unresolved) = self.solve_equalities(equalities, |_| linked = true) else {
             return SolveStep::Conflict;
         };
-        if self.requirements.is_empty() && unresolved.is_empty() && self.pending_branches.is_empty()
+        if self.requirements.is_empty()
+            && unresolved.is_empty()
+            && self.pending_operations.is_empty()
         {
             return match self.solution(root) {
                 Some(solution) => SolveStep::Solved(solution),
@@ -767,10 +902,7 @@ impl<'expr> Constraints<'expr> {
         }
         if let Term::Union(alternatives) = &self.terms[required] {
             if self.concrete_type(required).is_none()
-                || matches!(
-                    self.terms[actual],
-                    Term::Match { .. } | Term::BranchResult(_)
-                )
+                || matches!(self.terms[actual], Term::Match { .. } | Term::Pending(_))
             {
                 return RequirementState::Pending;
             }
@@ -792,10 +924,10 @@ impl<'expr> Constraints<'expr> {
         }
         if matches!(
             self.terms[actual],
-            Term::Variable | Term::Match { .. } | Term::BranchResult(_)
+            Term::Variable | Term::Match { .. } | Term::Pending(_)
         ) || matches!(
             self.terms[required],
-            Term::Variable | Term::Match { .. } | Term::BranchResult(_)
+            Term::Variable | Term::Match { .. } | Term::Pending(_)
         ) {
             return RequirementState::Pending;
         }
@@ -1019,7 +1151,7 @@ impl<'expr> Constraints<'expr> {
             Term::Match {
                 arguments: Some(_), ..
             } => return None,
-            Term::Variable | Term::BranchResult(_) => return None,
+            Term::Variable | Term::Pending(_) => return None,
             Term::Link(_) => unreachable!("a representative has no link"),
         })
     }
@@ -1206,6 +1338,24 @@ mod tests {
         .unwrap();
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_constructor_and_a_member_of_an_inferred_receiver_supply_type_constraints() {
+        let module = parse_from_str(
+            "type A: {}
+             type Box<T>: [T] { project<U>: [U] T }
+             a: A
+             box: Box<A>
+             identity<T>: [T] T
+             apply<I, O>: [[I] O, I] O
+             constructed = apply(identity<_>, Box(a))
+             projected = apply(identity<_>, identity(box).project(a))",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[4].ty(), checked.bindings[1].ty());
+        assert_eq!(checked.bindings[5].ty(), checked.bindings[0].ty());
     }
 
     #[test]

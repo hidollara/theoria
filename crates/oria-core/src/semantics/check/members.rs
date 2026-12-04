@@ -105,6 +105,18 @@ impl<'a, 's> Checker<'a, 's> {
         type_parameters: &[syntax::TypeParameter],
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        Ok(TypedExpr {
+            ty: self.constructor_type(owner, type_parameters, cursor)?,
+            kind: ExprKind::Constructor(owner),
+        })
+    }
+
+    pub(super) fn constructor_type(
+        &mut self,
+        owner: TypeId,
+        type_parameters: &[syntax::TypeParameter],
+        cursor: Option<Cursor>,
+    ) -> Result<Type, CheckError> {
         if type_parameters.iter().any(|param| !param.bounds.is_empty()) {
             return Err(CheckError::Unsupported {
                 construct: "constructors with contract bounds",
@@ -145,20 +157,17 @@ impl<'a, 's> Checker<'a, 's> {
                 }
             }
         };
-        Ok(TypedExpr {
-            ty: Type::Function {
-                parameters,
-                result: Box::new(Type::Named {
-                    target: TypeTarget::Declaration(owner),
-                    arguments: (0..type_parameters.len())
-                        .map(|index| Type::Named {
-                            target: TypeTarget::Parameter(index),
-                            arguments: vec![],
-                        })
-                        .collect(),
-                }),
-            },
-            kind: ExprKind::Constructor(owner),
+        Ok(Type::Function {
+            parameters,
+            result: Box::new(Type::Named {
+                target: TypeTarget::Declaration(owner),
+                arguments: (0..type_parameters.len())
+                    .map(|index| Type::Named {
+                        target: TypeTarget::Parameter(index),
+                        arguments: vec![],
+                    })
+                    .collect(),
+            }),
         })
     }
 
@@ -344,35 +353,14 @@ impl<'a, 's> Checker<'a, 's> {
                 cursor,
             });
         };
-        self.check_type_definition(*owner, cursor)?;
-        let Some(MemberState::Checked(declared)) = &self.members[owner.0] else {
-            unreachable!("the receiver's type has been checked");
-        };
-        let (index, declaration) = declared
-            .members
-            .iter()
-            .enumerate()
-            .find(|(_, member)| member.name.as_ref() == name.name.as_str())
-            .ok_or_else(|| CheckError::UnknownMember {
+        let Some((member, declaration)) = self.member_declaration_for(*owner, name, cursor)? else {
+            return Err(CheckError::UnknownMember {
                 owner: self.describe(&base.ty),
                 name: name.name.as_str().into(),
                 cursor,
-            })?;
-        if declaration
-            .type_parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
-        {
-            return Err(CheckError::Unsupported {
-                construct: "members with contract bounds",
-                cursor,
             });
-        }
-        let owner_arguments = owner_arguments.clone();
-        let member = MemberId {
-            owner: *owner,
-            index,
         };
+        let owner_arguments = owner_arguments.clone();
         Ok(ResolvedMember {
             target: TypedExpr {
                 ty: declaration.ty.clone(),
@@ -385,6 +373,37 @@ impl<'a, 's> Checker<'a, 's> {
             owner_arguments,
             type_parameters: declaration.type_parameters.clone(),
         })
+    }
+
+    pub(super) fn member_declaration_for(
+        &mut self,
+        owner: TypeId,
+        name: &syntax::NameReference,
+        cursor: Option<Cursor>,
+    ) -> Result<Option<(MemberId, &MemberDeclaration)>, CheckError> {
+        self.check_type_definition(owner, cursor)?;
+        let Some(MemberState::Checked(declared)) = &self.members[owner.0] else {
+            unreachable!("the receiver's type has been checked");
+        };
+        let Some((index, declaration)) = declared
+            .members
+            .iter()
+            .enumerate()
+            .find(|(_, member)| member.name.as_ref() == name.name.as_str())
+        else {
+            return Ok(None);
+        };
+        if declaration
+            .type_parameters
+            .iter()
+            .any(|parameter| !parameter.bounds.is_empty())
+        {
+            return Err(CheckError::Unsupported {
+                construct: "members with contract bounds",
+                cursor,
+            });
+        }
+        Ok(Some((MemberId { owner, index }, declaration)))
     }
 }
 
