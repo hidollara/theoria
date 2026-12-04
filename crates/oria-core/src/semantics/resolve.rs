@@ -103,7 +103,11 @@ impl Error for ResolveError {}
 /// Resolve type names in the bindings of a single module.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
     let mut declarations = Vec::new();
-    let scope = ModuleScope::collect(module, &mut declarations)?;
+    let mut errors = Vec::new();
+    let scope = ModuleScope::collect_type_names(module, &mut declarations, &mut errors);
+    if let Some(error) = errors.into_iter().next() {
+        return Err(error);
+    }
     let mut bindings = Vec::new();
     for item in &module.items {
         if let syntax::ModuleItem::Binding {
@@ -139,7 +143,18 @@ pub(super) struct ModuleScope<'a> {
 }
 
 impl<'a> ModuleScope<'a> {
-    pub(super) fn register_values(
+    fn collect_names(
+        module: &'a syntax::Module,
+        declarations: &mut Vec<TypeDeclaration>,
+        next_id: &mut usize,
+        errors: &mut Vec<ResolveError>,
+    ) -> Self {
+        let mut scope = Self::collect_type_names(module, declarations, errors);
+        scope.register_values(module, next_id, errors);
+        scope
+    }
+
+    fn register_values(
         &mut self,
         module: &'a syntax::Module,
         next_id: &mut usize,
@@ -197,16 +212,7 @@ impl<'a> ModuleScope<'a> {
         }
     }
 
-    fn collect(
-        module: &'a syntax::Module,
-        declarations: &mut Vec<TypeDeclaration>,
-    ) -> Result<Self, ResolveError> {
-        let mut errors = Vec::new();
-        let scope = Self::collect_all(module, declarations, &mut errors);
-        errors.into_iter().next().map_or(Ok(scope), Err)
-    }
-
-    pub(super) fn collect_all(
+    fn collect_type_names(
         module: &'a syntax::Module,
         declarations: &mut Vec<TypeDeclaration>,
         errors: &mut Vec<ResolveError>,

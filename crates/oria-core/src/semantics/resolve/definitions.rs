@@ -71,11 +71,11 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
     let mut declarations = Vec::new();
     let mut next_id = 0;
     let mut errors = Vec::new();
-    let mut scope = ModuleScope::collect_all(root, &mut declarations, &mut errors);
-    scope.register_values(root, &mut next_id, &mut errors);
+    let scope = ModuleScope::collect_names(root, &mut declarations, &mut next_id, &mut errors);
+
     let mut bindings = Vec::new();
     let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
-    collect_module_items(
+    resolve_module_items(
         root,
         &scope,
         &declarations,
@@ -130,10 +130,9 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
     }
 }
 
-fn collect_module_items<'a>(
+fn resolve_module_items<'a>(
     module: &'a syntax::Module,
     scope: &ModuleScope<'a>,
-
     declarations: &[TypeDeclaration],
     bindings: &mut Vec<ResolvedBinding<'a>>,
     members: &mut [Option<ResolvedType<'a>>],
@@ -165,7 +164,12 @@ fn collect_module_items<'a>(
                                     .collect::<Result<Vec<_>, _>>()
                             })
                             .transpose()?,
-                        members: collect_members(parameters, declared, scope, declarations)?,
+                        members: resolve_member_declarations(
+                            parameters,
+                            declared,
+                            scope,
+                            declarations,
+                        )?,
                     })
                 })();
                 members[id.0] = Some(match declared {
@@ -349,7 +353,7 @@ impl TypeScope<'_, '_, '_> {
     }
 }
 
-fn collect_members(
+fn resolve_member_declarations(
     owner_parameters: &[syntax::TypeParameter],
     members: &[syntax::Attributed<syntax::TypeMember>],
     scope: &ModuleScope<'_>,
