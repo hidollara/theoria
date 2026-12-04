@@ -613,7 +613,11 @@ impl<'a, 's> Checker<'a, 's> {
         };
         let ty = solution.ty.clone();
         let previous = self.binding_solution.replace(solution);
-        let result = self.infer_expr(expr, Some(&ty), cursor);
+        let result = self.infer_expr(
+            expr,
+            expected.or_else(|| (!contains_match_type(&ty)).then_some(&ty)),
+            cursor,
+        );
         self.binding_solution = previous;
         result
     }
@@ -986,6 +990,15 @@ impl<'a, 's> Checker<'a, 's> {
                 ty.get_or_insert_with(|| expected.clone());
             }
         }
+        if let Some(inferred) = self
+            .binding_solution
+            .as_ref()
+            .and_then(|solution| solution.lambda_parameters.get(&ptr::from_ref(lambda)))
+        {
+            for (ty, inferred) in parameter_types.iter_mut().zip(inferred) {
+                ty.get_or_insert_with(|| inferred.clone());
+            }
+        }
         self.check_lambda(lambda, parameter_types, expected_result, cursor)
     }
 
@@ -1155,6 +1168,19 @@ impl<'a, 's> Checker<'a, 's> {
             Type::Union(items) if items.is_empty() => "!".into(),
             Type::Union(items) => list(items, " | "),
             Type::Match(ty) => self.describe(ty.upper()),
+        }
+    }
+}
+
+fn contains_match_type(ty: &Type) -> bool {
+    match ty {
+        Type::Match(_) => true,
+        Type::Array(element) => contains_match_type(element),
+        Type::Named { arguments, .. } | Type::Union(arguments) => {
+            arguments.iter().any(contains_match_type)
+        }
+        Type::Function { parameters, result } => {
+            parameters.iter().any(contains_match_type) || contains_match_type(result)
         }
     }
 }

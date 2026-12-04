@@ -1,9 +1,9 @@
-use super::branch::concrete_branch_parameters;
+use super::branch::MatchCoverage;
 use super::generic::has_parameter;
 use super::inference::intersect;
 use super::{
     CheckError, Checker, MatchType, State, Type, TypeTarget, ValueId, ValueTarget,
-    collect_alternatives, is_assignable, same_type,
+    collect_alternatives, contains_match_type, is_assignable, same_type,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Expr, Identifier, Lambda, NameReference};
@@ -52,6 +52,10 @@ struct Requirement {
 
 enum Operation<'expr> {
     Branch(&'expr [Lambda], ExprUse),
+    Project {
+        coverage: Option<Box<MatchCoverage>>,
+        present: Vec<bool>,
+    },
     Member(&'expr NameReference, bool),
     Call(&'expr [Expr]),
 }
@@ -87,7 +91,7 @@ struct Constraints<'expr> {
     requirements: Vec<Requirement>,
     expected: HashMap<*const Expr, Type>,
     local_values: HashMap<ValueId, TermId>,
-    lambda_parameters: Vec<TermId>,
+    lambda_parameters: HashMap<*const Lambda, Vec<TermId>>,
     local_definitions: HashMap<ValueId, Option<&'expr Expr>>,
     array_elements: Vec<TermId>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
@@ -100,6 +104,7 @@ pub(super) struct BindingSolution {
     pub(super) ty: Type,
     pub(super) applications: HashMap<*const Identifier, Vec<Type>>,
     pub(super) expected: HashMap<*const Expr, Type>,
+    pub(super) lambda_parameters: HashMap<*const Lambda, Vec<Type>>,
 }
 
 impl Checker<'_, '_> {
@@ -245,10 +250,11 @@ impl<'expr> Constraints<'expr> {
                     };
                     self.local_values
                         .insert(checker.local_id(&parameter.name), ty);
-                    self.lambda_parameters.push(ty);
                     parameters.push(ty);
                 }
                 let result = self.expression(checker, &lambda.body, usage.for_result())?;
+                self.lambda_parameters
+                    .insert(ptr::from_ref(lambda), parameters.clone());
                 Some(self.term(Term::Function(parameters, result)))
             }
             Expr::Call { callee, arguments } => {
@@ -313,10 +319,11 @@ impl<'expr> Constraints<'expr> {
                 checker.lambda_annotations(branch).ok()
             })
             .collect::<Option<Vec<_>>>()?;
-        let parameter_types = concrete_branch_parameters(inputs, &patterns)?;
         let mut results = Vec::new();
-        for (branch, parameters) in branches.iter().zip(parameter_types) {
-            let Some(parameters) = parameters else {
+        let mut coverage = MatchCoverage::new(inputs.to_vec());
+        for (branch, pattern) in branches.iter().zip(patterns) {
+            let Some(parameters) = coverage.select(pattern) else {
+                results.push(None);
                 continue;
             };
             for (parameter, ty) in branch.parameters.iter().zip(parameters) {
@@ -324,31 +331,61 @@ impl<'expr> Constraints<'expr> {
                 self.local_values
                     .insert(checker.local_id(&parameter.item.name), term);
             }
-            results.push(self.expression(checker, &branch.body, usage)?);
+            results.push(Some(self.expression(checker, &branch.body, usage)?));
         }
-        match results.as_slice() {
+        if !coverage.exhaustive() {
+            return None;
+        }
+        if coverage.deferred() {
+            let present = results.iter().map(Option::is_some).collect();
+            return Some(self.defer(
+                results.into_iter().flatten().collect(),
+                Operation::Project {
+                    coverage: Some(Box::new(coverage)),
+                    present,
+                },
+            ));
+        }
+        let alternatives: Vec<_> = results.into_iter().flatten().collect();
+        match alternatives.as_slice() {
             [result] => Some(*result),
-            _ => Some(self.term(Term::Union(results))),
+            _ => Some(self.term(Term::Union(alternatives))),
         }
     }
 
     fn resolve_operations(&mut self, checker: &mut Checker<'_, '_>) -> Option<bool> {
         let mut changed = false;
-        for pending in std::mem::take(&mut self.pending_operations) {
+        for mut pending in std::mem::take(&mut self.pending_operations) {
             let Term::Pending(terms) = &self.terms[pending.result] else {
                 unreachable!("an operation awaiting input types has a pending result");
             };
-            let result = match pending.operation {
+            let result = match &mut pending.operation {
                 Operation::Branch(branches, usage) => match self.branch_inputs(terms) {
                     Some(inputs) => {
-                        Some(self.collect_branch_results(checker, &inputs, branches, usage)?)
+                        Some(self.collect_branch_results(checker, &inputs, branches, *usage)?)
                     }
                     None => None,
                 },
+                Operation::Project { coverage, present } => {
+                    if let Some(types) = self.branch_inputs(terms) {
+                        let mut types = types.into_iter();
+                        let results = present
+                            .iter()
+                            .map(|&present| if present { types.next() } else { None })
+                            .collect();
+                        let ty = coverage
+                            .take()
+                            .expect("a pending projection has coverage")
+                            .result(results);
+                        Some(self.type_term(&ty, None)?)
+                    } else {
+                        None
+                    }
+                }
                 Operation::Member(name, called) => {
                     let receiver = terms[0];
                     if self.member_owner(receiver).is_some() {
-                        Some(self.member(checker, receiver, name, called)?)
+                        Some(self.member(checker, receiver, name, *called)?)
                     } else {
                         None
                     }
@@ -885,6 +922,7 @@ impl<'expr> Constraints<'expr> {
             }
             if matches!(required_type, Type::Union(_))
                 && !matches!(actual_type, Type::Union(_))
+                && !contains_match_type(&actual_type)
                 && let Some(expression) = requirement.expression
             {
                 self.expected.insert(expression, actual_type);
@@ -950,10 +988,24 @@ impl<'expr> Constraints<'expr> {
                 Some((name, arguments))
             })
             .collect::<Option<_>>()?;
+        let lambda_parameters = self
+            .lambda_parameters
+            .iter()
+            .map(|(&lambda, parameters)| {
+                Some((
+                    lambda,
+                    parameters
+                        .iter()
+                        .map(|&id| self.concrete_type(id))
+                        .collect::<Option<_>>()?,
+                ))
+            })
+            .collect::<Option<_>>()?;
         Some(BindingSolution {
             ty,
             applications,
             expected: std::mem::take(&mut self.expected),
+            lambda_parameters,
         })
     }
 
@@ -1004,7 +1056,8 @@ impl<'expr> Constraints<'expr> {
                 .any(|&id| self.representative(id) == variable);
             let parameter = self
                 .lambda_parameters
-                .iter()
+                .values()
+                .flatten()
                 .any(|&id| self.representative(id) == variable);
             let fits = |ty| {
                 bounds.lower.iter().all(|lower| is_assignable(lower, ty))
@@ -1312,6 +1365,25 @@ mod tests {
         .unwrap();
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[6].ty(), checked.bindings[1].ty());
+    }
+
+    #[test]
+    fn an_inferred_parameter_does_not_erase_a_symbolic_branch_result() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type Z: {}
+             a: A
+             b: B
+             expected: Z
+             toZ: [A] Z
+             use: [A] A
+             mapA<T> = [value: T, y] ?(value)[[hit: A] toZ(y), [rest] (rest) { needed = use(y) }]
+             mapped = mapA(a, a)
+             untouched = mapA(b, a)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[6].ty(), checked.bindings[2].ty());
+        assert_eq!(checked.bindings[7].ty(), checked.bindings[1].ty());
     }
 
     #[test]

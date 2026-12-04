@@ -131,22 +131,73 @@ fn input_regions(inputs: &[Type]) -> Vec<InputRegion> {
     }
 }
 
-pub(super) fn concrete_branch_parameters(
-    inputs: &[Type],
-    patterns: &[Pattern],
-) -> Option<Vec<Option<Vec<Type>>>> {
-    if has_generic_patterns(inputs, patterns) {
-        return None;
+pub(super) struct MatchCoverage {
+    inputs: Vec<Type>,
+    patterns: Vec<Pattern>,
+    remaining: Vec<InputRegion>,
+    deferred: bool,
+}
+
+impl MatchCoverage {
+    pub(super) fn new(inputs: Vec<Type>) -> Self {
+        Self {
+            remaining: input_regions(&inputs),
+            deferred: has_generic_patterns(&inputs, &[]),
+            inputs,
+            patterns: Vec::new(),
+        }
     }
-    let mut remaining = input_regions(inputs);
-    let parameters = patterns
-        .iter()
-        .map(|pattern| {
-            match_regions(&mut remaining, pattern)
-                .map(|region| region.into_iter().map(union).collect())
-        })
-        .collect();
-    remaining.is_empty().then_some(parameters)
+
+    pub(super) fn select(&mut self, pattern: Pattern) -> Option<Vec<Type>> {
+        self.deferred |= pattern.iter().flatten().any(|ty| has_parameter(ty, 0));
+        let matched = match_regions(&mut self.remaining, &pattern);
+        self.patterns.push(pattern);
+        Some(
+            matched?
+                .into_iter()
+                .enumerate()
+                .map(|(index, alternatives)| {
+                    let upper = union(alternatives);
+                    if self.deferred && may_narrow(&upper) {
+                        Type::Match(Box::new(MatchType {
+                            inputs: self.inputs.clone(),
+                            patterns: self.patterns.clone(),
+                            projection: Projection::Parameter(index),
+                            upper,
+                        }))
+                    } else {
+                        upper
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    pub(super) fn exhaustive(&self) -> bool {
+        self.remaining.is_empty()
+    }
+
+    pub(super) fn deferred(&self) -> bool {
+        self.deferred
+    }
+
+    pub(super) fn result(self, branch_results: Vec<Option<Type>>) -> Type {
+        let mut alternatives = Vec::new();
+        for ty in branch_results.iter().flatten() {
+            collect_alternatives(&mut alternatives, ty.clone());
+        }
+        let upper = union(alternatives);
+        if self.deferred {
+            Type::Match(Box::new(MatchType {
+                inputs: self.inputs,
+                patterns: self.patterns,
+                projection: Projection::Result(branch_results),
+                upper,
+            }))
+        } else {
+            upper
+        }
+    }
 }
 
 impl<'a> Checker<'a, '_> {
@@ -161,13 +212,10 @@ impl<'a> Checker<'a, '_> {
             checker.infer_expr(argument, None, cursor)
         })?;
         let inputs: Vec<_> = arguments.iter().map(|arg| arg.ty.clone()).collect();
-        let mut remaining = input_regions(&inputs);
-        let mut patterns = Vec::new();
+        let mut coverage = MatchCoverage::new(inputs);
         let mut branch_results = Vec::new();
-        let mut deferred = has_generic_patterns(&inputs, &[]);
         let mut checked_branches = Vec::new();
         let mut unreachable_branches = Vec::new();
-        let mut results = Vec::new();
         let mut pending = None;
         for branch in branches {
             let branch_cursor = branch
@@ -195,11 +243,8 @@ impl<'a> Checker<'a, '_> {
                         .transpose()
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            deferred |= constraints.iter().flatten().any(|ty| has_parameter(ty, 0));
-            let matched = match_regions(&mut remaining, &constraints);
-            patterns.push(constraints);
             branch_results.push(None);
-            let Some(matched) = matched else {
+            let Some(matched) = coverage.select(constraints) else {
                 unreachable_branches.push(branch_cursor);
                 continue;
             };
@@ -208,23 +253,7 @@ impl<'a> Checker<'a, '_> {
                 .iter()
                 .map(|parameter| self.local_id(&parameter.item.name))
                 .collect();
-            let mut parameter_types: Vec<_> = matched
-                .into_iter()
-                .enumerate()
-                .map(|(index, alternatives)| {
-                    let upper = union(alternatives);
-                    Some(if deferred && may_narrow(&upper) {
-                        Type::Match(Box::new(MatchType {
-                            inputs: inputs.clone(),
-                            patterns: patterns.clone(),
-                            projection: Projection::Parameter(index),
-                            upper,
-                        }))
-                    } else {
-                        upper
-                    })
-                })
-                .collect();
+            let mut parameter_types: Vec<_> = matched.into_iter().map(Some).collect();
             let body = self.check_parameter_scope(
                 &branch.parameters,
                 &parameters,
@@ -243,7 +272,6 @@ impl<'a> Checker<'a, '_> {
                 }
                 Err(error) => return Err(error),
             };
-            collect_alternatives(&mut results, body.ty.clone());
             *branch_results.last_mut().unwrap() = Some(body.ty.clone());
             checked_branches.push(TypedExpr {
                 ty: Type::Function {
@@ -259,26 +287,16 @@ impl<'a> Checker<'a, '_> {
         if let Some(error) = pending {
             return Err(error);
         }
-        if let Some(region) = remaining.into_iter().next() {
+        if let Some(region) = coverage.remaining.first() {
             return Err(CheckError::UncoveredMatchInputs {
                 inputs: region
-                    .into_iter()
-                    .map(|alternatives| self.describe(&union(alternatives)))
+                    .iter()
+                    .map(|alternatives| self.describe(&union(alternatives.clone())))
                     .collect(),
                 cursor,
             });
         }
-        let upper = union(results);
-        let ty = if deferred {
-            Type::Match(Box::new(MatchType {
-                inputs,
-                patterns,
-                projection: Projection::Result(branch_results),
-                upper,
-            }))
-        } else {
-            upper
-        };
+        let ty = coverage.result(branch_results);
         Ok(TypedExpr {
             ty,
             kind: ExprKind::Match {
