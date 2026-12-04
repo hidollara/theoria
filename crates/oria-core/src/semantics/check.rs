@@ -5,7 +5,7 @@ mod inference;
 mod members;
 
 pub use self::branch::MatchType;
-use self::constraints::{BindingSolution, ConstraintWork, Signature, SolveStep};
+use self::constraints::{ApplicationTypes, BindingSolution, ConstraintWork, Signature, SolveStep};
 use self::generic::CallTypeParameters;
 use self::inference::ParameterRequirements;
 pub use self::members::{CheckedTypeDefinition, MemberDeclaration, MemberId};
@@ -454,6 +454,7 @@ pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<L
         local_types: HashMap::new(),
         parameter_requirements: HashMap::new(),
         binding_solution: None,
+        diagnostic_applications: ApplicationTypes::new(),
         errors,
         propagated_failure: None,
     };
@@ -681,6 +682,7 @@ enum DefinitionWork<'a> {
     Unprepared,
     Solving(Box<ConstraintWork<'a>>),
     Solved(BindingSolution),
+    Stopped(ApplicationTypes),
     Diagnostic,
 }
 
@@ -793,6 +795,7 @@ struct Checker<'a, 's> {
     local_types: HashMap<ValueId, Type>,
     parameter_requirements: HashMap<ValueId, ParameterRequirements>,
     binding_solution: Option<BindingSolution>,
+    diagnostic_applications: ApplicationTypes,
     errors: Vec<LibraryDiagnostic>,
     propagated_failure: Option<usize>,
 }
@@ -832,10 +835,15 @@ impl<'a, 's> Checker<'a, 's> {
                 // A type body can use a binding's signature. Collect and propagate
                 // these signatures before validating the constructor and its members.
                 for (candidate, work) in self.type_candidates.iter_mut().zip(&mut type_work) {
-                    if let DefinitionWork::Solved(solution) =
-                        std::mem::replace(work, DefinitionWork::Diagnostic)
-                    {
-                        candidate.solution = Some(solution);
+                    match std::mem::replace(work, DefinitionWork::Diagnostic) {
+                        DefinitionWork::Solved(solution) => candidate.solution = Some(solution),
+                        DefinitionWork::Solving(constraints) => {
+                            candidate.diagnostic_applications = constraints.resolved_applications();
+                        }
+                        DefinitionWork::Stopped(applications) => {
+                            candidate.diagnostic_applications = applications;
+                        }
+                        _ => {}
                     }
                 }
                 for index in 0..self.members.len() {
@@ -886,7 +894,10 @@ impl<'a, 's> Checker<'a, 's> {
         body: TypeBody<'a, 's>,
         work: &mut DefinitionWork<'a>,
     ) -> bool {
-        if matches!(work, DefinitionWork::Solved(_) | DefinitionWork::Diagnostic) {
+        if matches!(
+            work,
+            DefinitionWork::Solved(_) | DefinitionWork::Stopped(_) | DefinitionWork::Diagnostic
+        ) {
             return false;
         }
         self.propagated_failure = None;
@@ -940,11 +951,15 @@ impl<'a, 's> Checker<'a, 's> {
                     constructor: parameters,
                     members,
                     solution: None,
+                    diagnostic_applications: ApplicationTypes::new(),
                 };
             }
             match step {
                 Ok(SolveStep::Pending { .. }) => {}
                 Ok(SolveStep::Solved(solution)) => *work = DefinitionWork::Solved(solution),
+                Ok(SolveStep::Unsupported) => {
+                    *work = DefinitionWork::Stopped(constraints.resolved_applications());
+                }
                 _ => *work = DefinitionWork::Diagnostic,
             }
         }
@@ -998,7 +1013,10 @@ impl<'a, 's> Checker<'a, 's> {
             let _ = self.infer_binding(id, binding.name.cursor);
             return true;
         }
-        if matches!(work, DefinitionWork::Solved(_) | DefinitionWork::Diagnostic) {
+        if matches!(
+            work,
+            DefinitionWork::Solved(_) | DefinitionWork::Stopped(_) | DefinitionWork::Diagnostic
+        ) {
             return false;
         }
 
@@ -1030,8 +1048,9 @@ impl<'a, 's> Checker<'a, 's> {
                     *work = DefinitionWork::Solved(solution);
                     changed = true;
                 }
-                SolveStep::Conflict | SolveStep::Unsupported => {
-                    *work = DefinitionWork::Diagnostic;
+                SolveStep::Conflict => *work = DefinitionWork::Diagnostic,
+                SolveStep::Unsupported => {
+                    *work = DefinitionWork::Stopped(constraints.resolved_applications())
                 }
             }
             Ok(changed)
@@ -1060,12 +1079,18 @@ impl<'a, 's> Checker<'a, 's> {
         }
         self.bindings[id.0].state = State::Inferring;
         let result = self.in_module_scope(id, |checker| {
-            match std::mem::replace(work, DefinitionWork::Diagnostic) {
+            let applications = match std::mem::replace(work, DefinitionWork::Diagnostic) {
                 DefinitionWork::Solved(solution) => {
-                    checker.materialize_solution(expr, None, cursor, solution)
+                    return checker.materialize_solution(expr, None, cursor, solution);
                 }
-                _ => checker.infer_expr(expr, None, cursor),
-            }
+                DefinitionWork::Solving(constraints) => constraints.resolved_applications(),
+                DefinitionWork::Stopped(applications) => applications,
+                _ => ApplicationTypes::new(),
+            };
+            let previous = std::mem::replace(&mut checker.diagnostic_applications, applications);
+            let result = checker.infer_expr(expr, None, cursor);
+            checker.diagnostic_applications = previous;
+            result
         });
         match result {
             Ok(expr) => self.bindings[id.0].state = State::Checked(expr),

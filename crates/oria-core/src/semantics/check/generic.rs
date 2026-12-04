@@ -216,18 +216,6 @@ impl<'a> Checker<'a, '_> {
                 }));
             }
         };
-        if resolved.iter().any(Option::is_none)
-            && let Some(expected) = expected
-            && let Some(arguments) = self.solve_reference_type_arguments(
-                reference,
-                actual,
-                parameters.fixed,
-                &resolved,
-                expected,
-            )?
-        {
-            return Ok(arguments);
-        }
         let Some(unresolved) =
             first_unresolved_type_argument(&resolved, parameters.inferred, cursor)
         else {
@@ -264,10 +252,11 @@ impl<'a> Checker<'a, '_> {
     }
 
     fn solved_type_arguments(&self, reference: &syntax::NameReference) -> Option<&[Type]> {
+        let site = ptr::from_ref(&reference.name);
         self.binding_solution
-            .as_ref()?
-            .applications
-            .get(&ptr::from_ref(&reference.name))
+            .as_ref()
+            .and_then(|solution| solution.applications.get(&site))
+            .or_else(|| self.diagnostic_applications.get(&site))
             .map(Vec::as_slice)
     }
 
@@ -296,24 +285,12 @@ impl<'a> Checker<'a, '_> {
 
         let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
         let fixed = type_parameters.fixed.len();
-        let mut explicit = if let Some(solved) = self.solved_type_arguments(reference) {
+        let explicit = if let Some(solved) = self.solved_type_arguments(reference) {
             solved.iter().cloned().map(Some).collect()
         } else {
             self.explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
                 .unwrap_or_else(|| vec![None; type_parameters.inferred.len()])
         };
-        if explicit.iter().any(Option::is_none)
-            && let Some(arguments) = self.solve_call_type_arguments(
-                reference,
-                &callee.ty,
-                type_parameters.fixed,
-                &explicit,
-                arguments,
-                expected,
-            )?
-        {
-            explicit = arguments.into_iter().map(Some).collect();
-        }
         if let Some(unresolved) =
             first_unresolved_type_argument(&explicit, type_parameters.inferred, cursor)
         {
