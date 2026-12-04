@@ -20,6 +20,7 @@ enum Term {
     Array(TermId),
     Function(Vec<TermId>, TermId),
     Union(Vec<TermId>),
+    BranchResult(Vec<TermId>),
     Match {
         ty: Box<MatchType>,
         arguments: Option<Vec<Option<TermId>>>,
@@ -32,6 +33,11 @@ struct Requirement {
     expression: Option<*const Expr>,
 }
 
+struct PendingBranch<'expr> {
+    result: TermId,
+    branches: &'expr [Lambda],
+}
+
 enum RequirementState {
     Satisfied,
     Pending,
@@ -42,6 +48,7 @@ enum SolveStep {
     Solved(BindingSolution),
     Pending { changed: bool },
     Conflict,
+    Unsupported,
 }
 
 #[derive(Default)]
@@ -62,6 +69,7 @@ struct Constraints<'expr> {
     array_elements: Vec<TermId>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
     pending_matches: Vec<TermId>,
+    pending_branches: Vec<PendingBranch<'expr>>,
     dependency_error: Option<CheckError>,
 }
 
@@ -96,7 +104,7 @@ impl Checker<'_, '_> {
                 expression: Some(ptr::from_ref(expr)),
             });
         }
-        Ok(solve_to_completion(constraints, root))
+        solve_to_completion(self, constraints, root)
     }
 
     pub(super) fn solve_call_type_arguments(
@@ -121,40 +129,46 @@ impl Checker<'_, '_> {
             return Err(error);
         }
         let Some(root) = root else { return Ok(None) };
-        Ok(constraints.solve_application(key, root, expected))
+        constraints.solve_application(self, key, root, expected)
     }
 
     pub(super) fn solve_reference_type_arguments(
-        &self,
+        &mut self,
         reference: &NameReference,
         signature: &Type,
         fixed: &[Type],
         explicit: &[Option<Type>],
         expected: &Type,
-    ) -> Option<Vec<Type>> {
+    ) -> Result<Option<Vec<Type>>, CheckError> {
         let mut constraints = Constraints::default();
         let key = ptr::from_ref(&reference.name);
-        let root = constraints.application(key, signature, fixed, explicit)?;
-        constraints.solve_application(key, root, Some(expected))
+        let Some(root) = constraints.application(key, signature, fixed, explicit) else {
+            return Ok(None);
+        };
+        constraints.solve_application(self, key, root, Some(expected))
     }
 }
 
 impl<'expr> Constraints<'expr> {
     fn solve_application(
         mut self,
+        checker: &mut Checker<'_, '_>,
         key: *const Identifier,
         root: TermId,
         expected: Option<&Type>,
-    ) -> Option<Vec<Type>> {
+    ) -> Result<Option<Vec<Type>>, CheckError> {
         if let Some(expected) = expected {
-            let expected = self.type_term(expected, None)?;
+            let Some(expected) = self.type_term(expected, None) else {
+                return Ok(None);
+            };
             self.requirements.push(Requirement {
                 actual: root,
                 expected,
                 expression: None,
             });
         }
-        solve_to_completion(self, root)?.applications.remove(&key)
+        Ok(solve_to_completion(checker, self, root)?
+            .and_then(|mut solution| solution.applications.remove(&key)))
     }
 
     fn expression(
@@ -235,13 +249,29 @@ impl<'expr> Constraints<'expr> {
         arguments: &'expr [Expr],
         branches: &'expr [Lambda],
     ) -> Option<TermId> {
-        let inputs = arguments
+        let terms = arguments
             .iter()
-            .map(|argument| {
-                let term = self.expression(checker, argument, false)?;
-                self.concrete_type(term)
-            })
+            .map(|argument| self.expression(checker, argument, false))
             .collect::<Option<Vec<_>>>()?;
+        if let Some(inputs) = self.branch_inputs(&terms) {
+            return self.collect_branch_results(checker, &inputs, branches);
+        }
+        let result = self.term(Term::BranchResult(terms));
+        self.pending_branches
+            .push(PendingBranch { result, branches });
+        Some(result)
+    }
+
+    fn branch_inputs(&self, terms: &[TermId]) -> Option<Vec<Type>> {
+        terms.iter().map(|&term| self.concrete_type(term)).collect()
+    }
+
+    fn collect_branch_results(
+        &mut self,
+        checker: &mut Checker<'_, '_>,
+        inputs: &[Type],
+        branches: &'expr [Lambda],
+    ) -> Option<TermId> {
         let patterns = branches
             .iter()
             .map(|branch| {
@@ -251,7 +281,7 @@ impl<'expr> Constraints<'expr> {
                 checker.lambda_annotations(branch).ok()
             })
             .collect::<Option<Vec<_>>>()?;
-        let parameter_types = concrete_branch_parameters(&inputs, &patterns)?;
+        let parameter_types = concrete_branch_parameters(inputs, &patterns)?;
         let mut results = Vec::new();
         for (branch, parameters) in branches.iter().zip(parameter_types) {
             let Some(parameters) = parameters else {
@@ -268,6 +298,23 @@ impl<'expr> Constraints<'expr> {
             [result] => Some(*result),
             _ => Some(self.term(Term::Union(results))),
         }
+    }
+
+    fn resolve_branches(&mut self, checker: &mut Checker<'_, '_>) -> Option<bool> {
+        let mut changed = false;
+        for pending in std::mem::take(&mut self.pending_branches) {
+            let Term::BranchResult(terms) = &self.terms[pending.result] else {
+                unreachable!("only branch results awaiting input types are pending");
+            };
+            if let Some(inputs) = self.branch_inputs(terms) {
+                let result = self.collect_branch_results(checker, &inputs, pending.branches)?;
+                self.terms[pending.result] = Term::Link(result);
+                changed = true;
+            } else {
+                self.pending_branches.push(pending);
+            }
+        }
+        Some(changed)
     }
 
     fn call(
@@ -348,7 +395,7 @@ impl<'expr> Constraints<'expr> {
         let ty = self.expression(checker, definition, false)?;
         if self.terms[start..]
             .iter()
-            .any(|term| matches!(term, Term::Variable))
+            .any(|term| matches!(term, Term::Variable | Term::BranchResult(_)))
         {
             // A local definition with its own unknowns must be solved separately.
             return None;
@@ -521,7 +568,7 @@ impl<'expr> Constraints<'expr> {
             return true;
         }
         match &self.terms[id] {
-            Term::Named(_, arguments) | Term::Union(arguments) => {
+            Term::Named(_, arguments) | Term::Union(arguments) | Term::BranchResult(arguments) => {
                 arguments.iter().any(|&id| self.contains(id, variable))
             }
             Term::Array(element) => self.contains(*element, variable),
@@ -552,6 +599,9 @@ impl<'expr> Constraints<'expr> {
                 continue;
             }
             match (&self.terms[left], &self.terms[right]) {
+                (Term::BranchResult(_), _) | (_, Term::BranchResult(_)) => {
+                    unresolved.push((left, right));
+                }
                 (Term::Variable, _) if !self.contains(right, left) => {
                     self.terms[left] = Term::Link(right);
                     on_link(left);
@@ -586,14 +636,35 @@ impl<'expr> Constraints<'expr> {
         Some(unresolved)
     }
 
-    fn step(&mut self, root: TermId) -> SolveStep {
+    fn step(
+        &mut self,
+        checker: &mut Checker<'_, '_>,
+        root: TermId,
+    ) -> Result<SolveStep, CheckError> {
+        let branches = self.resolve_branches(checker);
+        if let Some(error) = self.dependency_error.take() {
+            return Err(error);
+        }
+        let Some(branches) = branches else {
+            return Ok(SolveStep::Unsupported);
+        };
+        Ok(match self.solve_pending(root) {
+            SolveStep::Pending { changed } => SolveStep::Pending {
+                changed: changed || branches,
+            },
+            result => result,
+        })
+    }
+
+    fn solve_pending(&mut self, root: TermId) -> SolveStep {
         let resolved_match = self.resolve_matches();
         let equalities = std::mem::take(&mut self.equalities);
         let mut linked = false;
         let Some(unresolved) = self.solve_equalities(equalities, |_| linked = true) else {
             return SolveStep::Conflict;
         };
-        if self.requirements.is_empty() && unresolved.is_empty() {
+        if self.requirements.is_empty() && unresolved.is_empty() && self.pending_branches.is_empty()
+        {
             return match self.solution(root) {
                 Some(solution) => SolveStep::Solved(solution),
                 None => SolveStep::Pending {
@@ -696,7 +767,10 @@ impl<'expr> Constraints<'expr> {
         }
         if let Term::Union(alternatives) = &self.terms[required] {
             if self.concrete_type(required).is_none()
-                || matches!(self.terms[actual], Term::Match { .. })
+                || matches!(
+                    self.terms[actual],
+                    Term::Match { .. } | Term::BranchResult(_)
+                )
             {
                 return RequirementState::Pending;
             }
@@ -716,9 +790,13 @@ impl<'expr> Constraints<'expr> {
             }
             return RequirementState::Pending;
         }
-        if matches!(self.terms[actual], Term::Variable | Term::Match { .. })
-            || matches!(self.terms[required], Term::Variable | Term::Match { .. })
-        {
+        if matches!(
+            self.terms[actual],
+            Term::Variable | Term::Match { .. } | Term::BranchResult(_)
+        ) || matches!(
+            self.terms[required],
+            Term::Variable | Term::Match { .. } | Term::BranchResult(_)
+        ) {
             return RequirementState::Pending;
         }
         self.equalities.push((actual, required));
@@ -941,23 +1019,29 @@ impl<'expr> Constraints<'expr> {
             Term::Match {
                 arguments: Some(_), ..
             } => return None,
-            Term::Variable => return None,
+            Term::Variable | Term::BranchResult(_) => return None,
             Term::Link(_) => unreachable!("a representative has no link"),
         })
     }
 }
 
-fn solve_to_completion(mut constraints: Constraints<'_>, root: TermId) -> Option<BindingSolution> {
+fn solve_to_completion(
+    checker: &mut Checker<'_, '_>,
+    mut constraints: Constraints<'_>,
+    root: TermId,
+) -> Result<Option<BindingSolution>, CheckError> {
     loop {
-        match constraints.step(root) {
+        match constraints.step(checker, root)? {
             SolveStep::Solved(solution) => {
                 let useful = !solution.applications.is_empty()
                     || !solution.expected.is_empty()
                     || !constraints.lambda_parameters.is_empty();
-                return useful.then_some(solution);
+                return Ok(useful.then_some(solution));
             }
             SolveStep::Pending { changed: true } => {}
-            SolveStep::Pending { changed: false } | SolveStep::Conflict => return None,
+            SolveStep::Pending { changed: false }
+            | SolveStep::Conflict
+            | SolveStep::Unsupported => return Ok(None),
         }
     }
 }
@@ -1020,15 +1104,15 @@ mod tests {
             expression: None,
         });
         assert!(matches!(
-            constraints.step(root),
+            constraints.solve_pending(root),
             SolveStep::Pending { changed: true }
         ));
         assert!(matches!(
-            constraints.step(root),
+            constraints.solve_pending(root),
             SolveStep::Pending { changed: true }
         ));
         assert!(matches!(
-            constraints.step(root),
+            constraints.solve_pending(root),
             SolveStep::Solved(solution) if solution.ty == Type::Named {
                 target: TypeTarget::Declaration(TypeId(0)),
                 arguments: vec![],
@@ -1049,14 +1133,17 @@ mod tests {
             });
         }
         assert!(matches!(
-            constraints.step(left),
+            constraints.solve_pending(left),
             SolveStep::Pending { changed: false }
         ));
 
         let a = constraints.term(Term::Named(TypeTarget::Declaration(TypeId(0)), vec![]));
         let b = constraints.term(Term::Named(TypeTarget::Declaration(TypeId(1)), vec![]));
         constraints.equalities.extend([(left, a), (right, b)]);
-        assert!(matches!(constraints.step(left), SolveStep::Conflict));
+        assert!(matches!(
+            constraints.solve_pending(left),
+            SolveStep::Conflict
+        ));
     }
 
     #[test]
@@ -1105,6 +1192,51 @@ mod tests {
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
         assert_eq!(checked.warnings.len(), 1);
+    }
+
+    #[test]
+    fn a_match_waits_for_its_input_before_resolving_the_enclosing_call() {
+        let module = parse_from_str(
+            "type A: {}
+             a: A
+             identity<T>: [T] T
+             apply<I, O>: [[I] O, I] O
+             value = apply(identity<_>, ?(identity(a))[[hit: A] hit])",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_match_pattern_cannot_supply_the_type_of_an_unresolved_input() {
+        let module = parse_from_str(
+            "type A: {}
+             a: A
+             make<T>: [] T
+             same<T>: [T, T] T
+             value = same(?(make())[[hit: A] hit], a)",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "T"
+        ));
+    }
+
+    #[test]
+    fn a_deferred_match_checks_every_alternative_of_its_resolved_input() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             ab: A | B
+             identity<T>: [T] T
+             value = ?(identity(ab))[[hit: A] hit]",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::UncoveredMatchInputs { inputs, .. }) if inputs == ["B"]
+        ));
     }
 
     #[test]

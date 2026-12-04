@@ -193,7 +193,7 @@ impl<'a> Checker<'a, '_> {
     }
 
     pub(super) fn specialize_type_arguments(
-        &self,
+        &mut self,
         reference: &syntax::NameReference,
         parameters: CallTypeParameters<'_>,
         actual: &Type,
@@ -224,7 +224,7 @@ impl<'a> Checker<'a, '_> {
                 parameters.fixed,
                 &resolved,
                 expected,
-            )
+            )?
         {
             return Ok(arguments);
         }
