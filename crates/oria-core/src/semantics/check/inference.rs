@@ -6,7 +6,6 @@ use crate::{Cursor, syntax};
 
 #[derive(Default)]
 pub(super) struct ParameterRequirements {
-    candidate: Option<Type>,
     required: Vec<Type>,
 }
 
@@ -23,12 +22,10 @@ impl ParameterRequirements {
             }
             return Ok(expected.clone());
         }
-        self.candidate
-            .clone()
-            .ok_or_else(|| CheckError::CannotInferParameter {
-                name: name.as_str().into(),
-                cursor,
-            })
+        Err(CheckError::CannotInferParameter {
+            name: name.as_str().into(),
+            cursor,
+        })
     }
 }
 
@@ -45,94 +42,45 @@ impl<'a> Checker<'a, '_> {
                 self.local_types.insert(id, ty.clone());
             }
         }
-        let result = self
-            .solve_parameters(declarations, parameters, parameter_types, &mut check)
-            .and_then(|()| check(self));
+        let unresolved: Vec<_> = parameters
+            .iter()
+            .zip(parameter_types.iter())
+            .zip(declarations)
+            .filter_map(|((&id, ty), parameter)| ty.is_none().then_some((id, &parameter.item.name)))
+            .collect();
+        for &(id, _) in &unresolved {
+            self.parameter_requirements
+                .insert(id, ParameterRequirements::default());
+        }
+        let result = check(self);
+        let result = if let Some(&(_, name)) = unresolved.first()
+            && (result.is_ok() || result.as_ref().is_err_and(CheckError::needs_expected_type))
+        {
+            let conflict = unresolved.iter().find_map(|(id, parameter)| {
+                let requirements = &self.parameter_requirements[id].required;
+                if requirements.is_empty() || intersect(requirements).is_some() {
+                    return None;
+                }
+                Some(CheckError::ConflictingParameterRequirements {
+                    name: parameter.as_str().into(),
+                    requirements: requirements.iter().map(|ty| self.describe(ty)).collect(),
+                    cursor: parameter.cursor,
+                })
+            });
+            Err(
+                conflict.unwrap_or_else(|| CheckError::CannotInferParameter {
+                    name: name.as_str().into(),
+                    cursor: name.cursor,
+                }),
+            )
+        } else {
+            result
+        };
         for id in parameters {
             self.local_types.remove(id);
             self.parameter_requirements.remove(id);
         }
         result
-    }
-
-    fn solve_parameters<T>(
-        &mut self,
-        declarations: &[syntax::Attributed<syntax::Parameter>],
-        parameters: &[ValueId],
-        parameter_types: &mut [Option<Type>],
-        check: &mut impl FnMut(&mut Self) -> Result<T, CheckError>,
-    ) -> Result<(), CheckError> {
-        let unknown: Vec<_> = parameters
-            .iter()
-            .copied()
-            .zip(parameter_types.iter())
-            .zip(declarations)
-            .filter_map(|((id, ty), parameter)| ty.is_none().then_some((id, &parameter.item.name)))
-            .collect();
-        if !unknown.is_empty() {
-            for &(id, _) in &unknown {
-                self.parameter_requirements
-                    .insert(id, ParameterRequirements::default());
-            }
-            loop {
-                // Probe with the current parameter bounds. The checked body is built only after solving.
-                if let Err(error) = check(self)
-                    && !error.needs_expected_type()
-                {
-                    return Err(error);
-                }
-                let mut changed = false;
-                for &(id, name) in &unknown {
-                    let requirements = &self.parameter_requirements[&id];
-                    if requirements.required.is_empty() {
-                        continue;
-                    }
-                    let candidate = intersect(&requirements.required).ok_or_else(|| {
-                        CheckError::ConflictingParameterRequirements {
-                            name: name.as_str().into(),
-                            requirements: requirements
-                                .required
-                                .iter()
-                                .map(|ty| self.describe(ty))
-                                .collect(),
-                            cursor: name.cursor,
-                        }
-                    })?;
-                    let requirements = self
-                        .parameter_requirements
-                        .get_mut(&id)
-                        .expect("an unknown parameter has a slot");
-                    if requirements
-                        .candidate
-                        .as_ref()
-                        .is_none_or(|old| !same_type(old, &candidate))
-                    {
-                        requirements.candidate = Some(candidate);
-                        changed = true;
-                    }
-                }
-                // Each slot gains its first finite set of alternatives once. Later passes can only narrow it.
-                if !changed {
-                    break;
-                }
-            }
-
-            for ((&id, ty), parameter) in parameters.iter().zip(parameter_types).zip(declarations) {
-                if let Some(requirements) = self.parameter_requirements.remove(&id) {
-                    let name = &parameter.item.name;
-                    let candidate =
-                        requirements
-                            .candidate
-                            .ok_or_else(|| CheckError::CannotInferParameter {
-                                name: name.as_str().into(),
-                                cursor: name.cursor,
-                            })?;
-                    self.local_types.insert(id, candidate.clone());
-                    *ty = Some(candidate);
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(super) fn depends_on_parameter_requirements(&self, expr: &TypedExpr) -> bool {

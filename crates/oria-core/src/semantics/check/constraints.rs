@@ -63,6 +63,11 @@ enum Operation<'expr> {
         root: TermId,
         type_parameters: Vec<&'expr crate::syntax::TypeParameter>,
     },
+    LocalApplication {
+        reference: &'expr NameReference,
+        scheme: LocalScheme,
+        called: bool,
+    },
     Member(&'expr NameReference, bool),
     Call(&'expr [Expr]),
 }
@@ -80,7 +85,7 @@ struct ScopedDefinition<'expr> {
 
 #[derive(Clone)]
 struct LocalScheme {
-    signature: Type,
+    signature: TermId,
     enclosing: usize,
     parameters: usize,
 }
@@ -488,6 +493,21 @@ impl<'expr> Constraints<'expr> {
                         None
                     }
                 }
+                Operation::LocalApplication {
+                    reference,
+                    scheme,
+                    called,
+                } => {
+                    if let Some(signature) = self.concrete_type(scheme.signature) {
+                        Some(
+                            self.instantiate_local(
+                                checker, reference, scheme, &signature, *called,
+                            )?,
+                        )
+                    } else {
+                        None
+                    }
+                }
                 Operation::Member(name, called) => {
                     let receiver = terms[0];
                     if self.member_owner(receiver).is_some() {
@@ -647,10 +667,12 @@ impl<'expr> Constraints<'expr> {
             self.local_definitions = definitions;
             self.local_schemes = schemes;
             let captures = isolated.unresolved_captures(ty);
-            if !captures.is_empty() && parameters.is_empty() {
+            if !captures.is_empty() {
                 if let Some(requirements) = isolated.capture_requirements(checker, ty, &captures) {
                     for (&actual, requirement) in captures.iter().zip(requirements) {
-                        if let Some(expected) = self.type_term(&requirement, None) {
+                        if !has_parameter(&requirement, definition.enclosing)
+                            && let Some(expected) = self.type_term(&requirement, None)
+                        {
                             self.requirements.push(Requirement {
                                 actual,
                                 expected,
@@ -669,6 +691,16 @@ impl<'expr> Constraints<'expr> {
                     },
                 );
                 self.local_values.insert(id, ty);
+                if !parameters.is_empty() {
+                    self.local_schemes.insert(
+                        id,
+                        LocalScheme {
+                            signature: ty,
+                            enclosing: definition.enclosing,
+                            parameters: parameters.len(),
+                        },
+                    );
+                }
                 return Some(ty);
             }
             let result = solve_to_completion(checker, isolated, ty);
@@ -685,7 +717,7 @@ impl<'expr> Constraints<'expr> {
                 self.local_schemes.insert(
                     id,
                     LocalScheme {
-                        signature: result.ty,
+                        signature: ty,
                         enclosing: definition.enclosing,
                         parameters: parameters.len(),
                     },
@@ -802,7 +834,7 @@ impl<'expr> Constraints<'expr> {
     fn reference(
         &mut self,
         checker: &mut Checker<'expr, '_>,
-        reference: &NameReference,
+        reference: &'expr NameReference,
         called: bool,
     ) -> Option<TermId> {
         let key = ptr::from_ref(&reference.name);
@@ -825,17 +857,18 @@ impl<'expr> Constraints<'expr> {
         if self.local_definitions.contains_key(&id) {
             let ty = self.local_definition(checker, id)?;
             if let Some(scheme) = self.local_schemes.get(&id).cloned() {
-                let fixed = (0..scheme.enclosing)
-                    .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
-                    .collect();
-                return self.reference_type(
-                    checker,
-                    reference,
-                    &scheme.signature,
-                    fixed,
-                    scheme.parameters,
-                    called,
-                );
+                return if let Some(signature) = self.concrete_type(scheme.signature) {
+                    self.instantiate_local(checker, reference, &scheme, &signature, called)
+                } else {
+                    Some(self.defer(
+                        vec![scheme.signature],
+                        Operation::LocalApplication {
+                            reference,
+                            scheme,
+                            called,
+                        },
+                    ))
+                };
             }
             return reference.type_arguments.is_none().then_some(ty);
         }
@@ -879,6 +912,27 @@ impl<'expr> Constraints<'expr> {
             .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
             .collect();
         self.reference_type(checker, reference, signature, fixed, count, called)
+    }
+
+    fn instantiate_local(
+        &mut self,
+        checker: &Checker<'expr, '_>,
+        reference: &NameReference,
+        scheme: &LocalScheme,
+        signature: &Type,
+        called: bool,
+    ) -> Option<TermId> {
+        let fixed = (0..scheme.enclosing)
+            .map(|index| self.term(Term::Named(TypeTarget::Parameter(index), vec![])))
+            .collect();
+        self.reference_type(
+            checker,
+            reference,
+            signature,
+            fixed,
+            scheme.parameters,
+            called,
+        )
     }
 
     fn member_owner(&self, receiver: TermId) -> Option<(TypeId, &[TermId])> {
