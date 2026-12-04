@@ -41,6 +41,7 @@ pub struct MatchType {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum MatchProjection {
-    Parameter(usize),
+    /// The input at this index after matching the last stored pattern.
+    MatchedInput(usize),
     Result(Vec<Option<Type>>),
 }

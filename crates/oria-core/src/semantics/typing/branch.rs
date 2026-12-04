@@ -59,7 +59,7 @@ impl MatchType {
                 inputs,
                 patterns,
                 projection: match &self.projection {
-                    MatchProjection::Parameter(index) => MatchProjection::Parameter(*index),
+                    MatchProjection::MatchedInput(index) => MatchProjection::MatchedInput(*index),
                     MatchProjection::Result(types) => MatchProjection::Result(map_results(types)),
                 },
                 upper: substitute(&self.upper, arguments),
@@ -72,10 +72,10 @@ impl MatchType {
             let matched = match_regions(&mut remaining, pattern);
             if let Some(matched) = matched {
                 match &self.projection {
-                    MatchProjection::Parameter(parameter) if index + 1 == patterns.len() => {
-                        return union(matched.into_iter().nth(*parameter).unwrap());
+                    MatchProjection::MatchedInput(input) if index + 1 == patterns.len() => {
+                        return union(matched.into_iter().nth(*input).unwrap());
                     }
-                    MatchProjection::Parameter(_) => {}
+                    MatchProjection::MatchedInput(_) => {}
                     MatchProjection::Result(types) => {
                         if let Some(ty) = &types[index] {
                             collect_alternatives(&mut results, substitute(ty, arguments));
@@ -150,7 +150,7 @@ impl MatchCoverage {
                         Type::Match(Box::new(MatchType {
                             inputs: self.inputs.clone(),
                             patterns: self.patterns.clone(),
-                            projection: MatchProjection::Parameter(index),
+                            projection: MatchProjection::MatchedInput(index),
                             upper,
                         }))
                     } else {
