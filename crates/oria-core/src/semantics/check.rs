@@ -443,6 +443,7 @@ pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<L
         type_parameters: Vec::new(),
         bindings,
         local_bindings: HashMap::new(),
+        local_solutions: HashMap::new(),
         signatures: (0..binding_count).map(|_| None).collect(),
         incomplete_dependencies: vec![vec![]; binding_count],
         checked_dependents: vec![vec![]; binding_count + declarations.len()],
@@ -744,6 +745,7 @@ struct Checker<'a, 's> {
     type_parameters: Vec<&'a syntax::TypeParameter>,
     bindings: Vec<Binding<'a, 's>>,
     local_bindings: HashMap<ValueId, Binding<'a, 's>>,
+    local_solutions: HashMap<ValueId, BindingSolution>,
     signatures: Vec<Option<Signature>>,
     incomplete_dependencies: Vec<Vec<(ValueId, Option<Cursor>)>>,
     checked_dependents: Vec<Vec<Definition>>,
@@ -790,6 +792,13 @@ impl<'a, 's> Checker<'a, 's> {
             if !checked_types {
                 // A type body can use a binding's signature. Collect and propagate
                 // these signatures before validating the constructor and its members.
+                for (candidate, work) in self.type_candidates.iter_mut().zip(&mut type_work) {
+                    if let DefinitionWork::Solved(solution) =
+                        std::mem::replace(work, DefinitionWork::Diagnostic)
+                    {
+                        candidate.solution = Some(solution);
+                    }
+                }
                 for index in 0..self.members.len() {
                     if let Some(MemberState::Pending(body)) = &self.members[index] {
                         self.propagated_failure = None;
@@ -881,6 +890,7 @@ impl<'a, 's> Checker<'a, 's> {
                 self.type_candidates[owner.0] = TypeCandidates {
                     constructor: parameters,
                     members,
+                    solution: None,
                 };
             }
             match step {
@@ -1205,7 +1215,12 @@ impl<'a, 's> Checker<'a, 's> {
                 }
 
                 let previous_failure = self.propagated_failure.take();
-                let result = self.infer_expression_with_constraints(expr, None, definition_cursor);
+                let result = match self.local_solutions.get(&id).cloned() {
+                    Some(solution) => {
+                        self.materialize_solution(expr, None, definition_cursor, solution)
+                    }
+                    None => self.infer_expression_with_constraints(expr, None, definition_cursor),
+                };
                 self.scope = previous_scope;
                 self.checking_definition = previous_definition;
 
@@ -1231,6 +1246,17 @@ impl<'a, 's> Checker<'a, 's> {
                 }
             }
         }
+    }
+
+    fn reference_binding(
+        &mut self,
+        id: ValueId,
+        cursor: Option<Cursor>,
+    ) -> Result<Type, CheckError> {
+        if let Some(solution) = self.local_solutions.get(&id) {
+            return Ok(solution.ty.clone());
+        }
+        self.infer_binding(id, cursor)
     }
 
     fn infer_expression_with_constraints(
@@ -1318,7 +1344,7 @@ impl<'a, 's> Checker<'a, 's> {
                                     cursor,
                                 });
                             }
-                            self.infer_binding(id, cursor)?
+                            self.reference_binding(id, cursor)?
                         }
                     }
                 };
@@ -1546,6 +1572,13 @@ impl<'a, 's> Checker<'a, 's> {
         for binding in bindings {
             let binding = &binding.item;
             let id = self.local_id(&binding.name);
+            if let Some(solution) = self
+                .binding_solution
+                .as_ref()
+                .and_then(|solution| solution.local(id))
+            {
+                self.local_solutions.insert(id, solution.clone());
+            }
             self.local_bindings.insert(
                 id,
                 Binding {
@@ -1581,6 +1614,7 @@ impl<'a, 's> Checker<'a, 's> {
 
         let mut bindings = Vec::with_capacity(ids.len());
         for id in ids {
+            self.local_solutions.remove(&id);
             let binding = self
                 .local_bindings
                 .remove(&id)

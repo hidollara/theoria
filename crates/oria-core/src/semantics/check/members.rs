@@ -1,5 +1,5 @@
 use super::{
-    CheckError, Checker, Definition, ExprKind, LocalBinding, TypedExpr,
+    BindingSolution, CheckError, Checker, Definition, ExprKind, LocalBinding, TypedExpr,
     generic::{CallTypeParameters, substitute},
     upper_bound,
 };
@@ -37,6 +37,7 @@ pub(super) struct DeclaredMembers {
 pub(super) struct TypeCandidates {
     pub(super) constructor: Option<Vec<Type>>,
     pub(super) members: Vec<Option<MemberDeclaration>>,
+    pub(super) solution: Option<BindingSolution>,
 }
 
 impl TypeCandidates {
@@ -224,7 +225,12 @@ impl<'a, 's> Checker<'a, 's> {
             body.type_parameters.iter().collect(),
         );
         let previous_failure = self.propagated_failure.take();
+        let previous_solution = std::mem::replace(
+            &mut self.binding_solution,
+            self.type_candidates[owner.0].solution.take(),
+        );
         let checked = self.check_type_body(owner, body);
+        self.binding_solution = previous_solution;
         self.scope = previous_scope;
         self.checking_definition = previous_definition;
 

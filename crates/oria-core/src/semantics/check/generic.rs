@@ -156,7 +156,7 @@ impl<'a> Checker<'a, '_> {
         let enclosing = binding.enclosing_type_parameters.len();
         Ok((
             TypedExpr {
-                ty: self.infer_binding(id, cursor)?,
+                ty: self.reference_binding(id, cursor)?,
                 kind: ExprKind::Reference(id),
             },
             type_parameters,
