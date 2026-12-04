@@ -1,7 +1,5 @@
 use super::super::resolve::ModuleScope;
-use super::super::resolve::definitions::{
-    TypeScope, ValueTargets, constructor_annotations, constructor_id,
-};
+use super::super::resolve::definitions::{TypeScope, ValueTargets, constructor_id};
 use super::super::typed::MemberDeclaration;
 use super::super::{Type, TypeDeclaration, TypeId, ValueId};
 use super::constraints::Signature;
@@ -12,13 +10,13 @@ use std::{collections::HashMap, rc::Rc};
 
 pub(super) struct ConstraintContext<'a, 's, 'c> {
     pub(super) declarations: &'s [TypeDeclaration],
-    pub(super) members: &'c [Option<MemberState<'a, 's>>],
+    pub(super) members: &'c [Option<MemberState<'a>>],
     pub(super) type_candidates: &'c [TypeCandidates],
     pub(super) type_signatures: &'c HashMap<ValueId, (TypeId, Rc<Signature>)>,
     constructor_ids_start: usize,
     scope: &'s ModuleScope<'a>,
     pub(super) type_parameters: Vec<&'a syntax::TypeParameter>,
-    pub(super) bindings: &'c [Binding<'a, 's>],
+    pub(super) bindings: &'c [Binding<'a>],
     pub(super) signatures: &'c [Option<Signature>],
     pub(super) value_targets: &'c ValueTargets<'a>,
     errors: &'c [CheckError],
@@ -59,7 +57,9 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
             MemberState::Pending(body) | MemberState::Inferring(body) => {
                 match &self.type_candidates[owner.0].constructor {
                     Some(types) => types.clone(),
-                    None => constructor_annotations(*body, self.declarations)
+                    None => self
+                        .type_scope()
+                        .constructor_annotations(*body)
                         .ok()?
                         .into_iter()
                         .collect::<Option<_>>()?,

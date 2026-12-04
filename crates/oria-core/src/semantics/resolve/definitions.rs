@@ -20,35 +20,28 @@ pub(crate) enum ResolvedBindingBody<'a> {
     Failed(usize),
 }
 
-pub(crate) enum ResolvedType<'a, 's> {
+pub(crate) enum ResolvedType<'a> {
     Declaration {
         constructor: Option<Vec<Type>>,
         members: Vec<MemberDeclaration>,
     },
-    Definition(TypeBody<'a, 's>),
+    Definition(TypeBody<'a>),
     Failed(usize),
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct TypeBody<'a, 's> {
+pub(crate) struct TypeBody<'a> {
     pub(crate) name: &'a syntax::Identifier,
     pub(crate) type_parameters: &'a [syntax::TypeParameter],
     pub(crate) constructor: &'a [syntax::Attributed<syntax::Parameter>],
     pub(crate) bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
-    pub(crate) scope: &'s ModuleScope<'a>,
 }
 
-pub(crate) struct Declarations<'a> {
-    pub(crate) types: Vec<TypeDeclaration>,
-    scope: ModuleScope<'a>,
-    next_id: usize,
-}
-
-pub(crate) struct ResolvedDefinitions<'a, 's> {
-    pub(crate) declarations: &'s [TypeDeclaration],
-    pub(crate) scope: &'s ModuleScope<'a>,
+pub(crate) struct ResolvedModule<'a> {
+    pub(crate) declarations: Vec<TypeDeclaration>,
+    pub(crate) scope: ModuleScope<'a>,
     pub(crate) bindings: Vec<ResolvedBinding<'a>>,
-    pub(crate) members: Vec<Option<ResolvedType<'a, 's>>>,
+    pub(crate) members: Vec<Option<ResolvedType<'a>>>,
     pub(crate) targets: ValueTargets<'a>,
     pub(crate) dependencies: Vec<Vec<ValueId>>,
     pub(crate) constructor_ids_start: usize,
@@ -74,36 +67,18 @@ pub(crate) fn constructor_id(start: usize, owner: TypeId) -> ValueId {
     ValueId(start + owner.0)
 }
 
-pub(crate) fn collect_declarations<'a>(
-    root: &'a syntax::Module,
-) -> (Declarations<'a>, Vec<ResolveError>) {
+pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
     let mut declarations = Vec::new();
     let mut next_id = 0;
     let mut errors = Vec::new();
     let mut scope = ModuleScope::collect_all(root, &mut declarations, &mut errors);
     scope.register_values(root, &mut next_id, &mut errors);
-    (
-        Declarations {
-            types: declarations,
-            scope,
-            next_id,
-        },
-        errors,
-    )
-}
-
-pub(crate) fn resolve_names<'a, 's>(
-    root: &'a syntax::Module,
-    declarations: &'s Declarations<'a>,
-    mut errors: Vec<ResolveError>,
-) -> ResolvedDefinitions<'a, 's> {
-    let mut next_id = declarations.next_id;
     let mut bindings = Vec::new();
-    let mut members: Vec<_> = (0..declarations.types.len()).map(|_| None).collect();
-    collect_bindings(
+    let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
+    collect_module_items(
         root,
-        &declarations.scope,
-        &declarations.types,
+        &scope,
+        &declarations,
         &mut bindings,
         &mut members,
         &mut errors,
@@ -116,7 +91,7 @@ pub(crate) fn resolve_names<'a, 's>(
         if let Err(error) = resolve_type_body(
             body.constructor,
             body.bindings,
-            body.scope,
+            &scope,
             &mut next_id,
             |name, target| {
                 value_targets.insert(ptr::from_ref(name), target);
@@ -131,23 +106,21 @@ pub(crate) fn resolve_names<'a, 's>(
         let ResolvedBindingBody::Definition(expr) = binding.body else {
             continue;
         };
-        if let Err(error) =
-            resolve_definition(expr, &declarations.scope, &mut next_id, |name, target| {
-                value_targets.insert(ptr::from_ref(name), target);
-                if let ValueTarget::Binding(id) = target
-                    && id.0 < binding_count
-                    && !dependencies.contains(&id)
-                {
-                    dependencies.push(id);
-                }
-            })
-        {
+        if let Err(error) = resolve_definition(expr, &scope, &mut next_id, |name, target| {
+            value_targets.insert(ptr::from_ref(name), target);
+            if let ValueTarget::Binding(id) = target
+                && id.0 < binding_count
+                && !dependencies.contains(&id)
+            {
+                dependencies.push(id);
+            }
+        }) {
             binding.body = ResolvedBindingBody::Failed(record_resolve_failure(&mut errors, error));
         }
     }
-    ResolvedDefinitions {
-        declarations: &declarations.types,
-        scope: &declarations.scope,
+    ResolvedModule {
+        declarations,
+        scope,
         bindings,
         members,
         targets: ValueTargets(value_targets),
@@ -157,13 +130,13 @@ pub(crate) fn resolve_names<'a, 's>(
     }
 }
 
-fn collect_bindings<'a, 's>(
+fn collect_module_items<'a>(
     module: &'a syntax::Module,
-    scope: &'s ModuleScope<'a>,
+    scope: &ModuleScope<'a>,
 
     declarations: &[TypeDeclaration],
     bindings: &mut Vec<ResolvedBinding<'a>>,
-    members: &mut [Option<ResolvedType<'a, 's>>],
+    members: &mut [Option<ResolvedType<'a>>],
     errors: &mut Vec<ResolveError>,
 ) {
     for item in &module.items {
@@ -215,7 +188,6 @@ fn collect_bindings<'a, 's>(
                     type_parameters: parameters.as_deref().unwrap_or_default(),
                     constructor,
                     bindings,
-                    scope,
                 }));
             }
             syntax::ModuleItem::Binding {
@@ -263,7 +235,7 @@ fn collect_bindings<'a, 's>(
 fn skip_type_declaration(
     scope: &ModuleScope<'_>,
     name: &syntax::Identifier,
-    member: &mut Option<ResolvedType<'_, '_>>,
+    member: &mut Option<ResolvedType<'_>>,
     errors: &mut Vec<ResolveError>,
 ) -> bool {
     if member.is_some() {
@@ -358,23 +330,23 @@ impl TypeScope<'_, '_, '_> {
             .collect::<Result<_, _>>()
             .map(Some)
     }
-}
 
-pub(crate) fn constructor_annotations(
-    body: TypeBody<'_, '_>,
-    declarations: &[TypeDeclaration],
-) -> Result<Vec<Option<Type>>, ResolveError> {
-    body.constructor
-        .iter()
-        .map(|parameter| {
-            parameter
-                .item
-                .ty
-                .as_ref()
-                .map(|ty| resolve_type(ty, body.type_parameters, body.scope, declarations))
-                .transpose()
-        })
-        .collect()
+    pub(crate) fn constructor_annotations(
+        &self,
+        body: TypeBody<'_>,
+    ) -> Result<Vec<Option<Type>>, ResolveError> {
+        body.constructor
+            .iter()
+            .map(|parameter| {
+                parameter
+                    .item
+                    .ty
+                    .as_ref()
+                    .map(|ty| resolve_type(ty, body.type_parameters, self.scope, self.declarations))
+                    .transpose()
+            })
+            .collect()
+    }
 }
 
 fn collect_members(

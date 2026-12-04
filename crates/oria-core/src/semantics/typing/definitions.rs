@@ -204,7 +204,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
     fn advance_type_definition(
         &mut self,
         owner: TypeId,
-        body: TypeBody<'a, 's>,
+        body: TypeBody<'a>,
         work: &mut DefinitionWork<'a>,
     ) -> bool {
         if matches!(
@@ -214,7 +214,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
             return false;
         }
         self.propagated_failure = None;
-        let previous_scope = std::mem::replace(&mut self.scope, body.scope);
         let previous_parameters = std::mem::replace(
             &mut self.type_parameters,
             body.type_parameters.iter().collect(),
@@ -277,7 +276,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 _ => *work = DefinitionWork::Diagnostic,
             }
         }
-        self.scope = previous_scope;
         self.type_parameters = previous_parameters;
         self.checking_definition = previous_definition;
         changed
@@ -317,7 +315,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             return false;
         }
 
-        let result = self.in_module_scope(id, |checker| {
+        let result = self.in_binding_scope(id, |checker| {
             if matches!(work, DefinitionWork::Unprepared) {
                 *work = match checker.with_constraint_context(|context| {
                     context.prepare_definition_constraints(expr)

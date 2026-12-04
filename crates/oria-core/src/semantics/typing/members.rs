@@ -1,7 +1,7 @@
-use super::super::resolve::definitions::{TypeBody, constructor_annotations};
+use super::super::resolve::definitions::TypeBody;
 use super::super::typed::{CheckedMembers, CheckedTypeDefinition, MemberDeclaration, MemberId};
 use super::constraints::ApplicationTypes;
-use super::solve::DefinitionResult;
+use super::definitions::DefinitionResult;
 use super::{
     CheckError, Definition, ExprKind, TypeChecker, TypedExpr,
     generic::{CallTypeParameters, substitute},
@@ -37,9 +37,9 @@ struct ResolvedMember {
     type_parameters: Vec<syntax::TypeParameter>,
 }
 
-pub(super) enum MemberState<'a, 's> {
-    Pending(TypeBody<'a, 's>),
-    Inferring(TypeBody<'a, 's>),
+pub(super) enum MemberState<'a> {
+    Pending(TypeBody<'a>),
+    Inferring(TypeBody<'a>),
     Checked(CheckedMembers),
     Failed(usize),
 }
@@ -97,7 +97,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .iter()
                     .all(|parameter| parameter.item.ty.is_some()) =>
             {
-                constructor_annotations(*body, self.declarations)?
+                self.type_scope()
+                    .constructor_annotations(*body)?
                     .into_iter()
                     .map(|ty| ty.expect("each parameter has an annotation"))
                     .collect()
@@ -138,7 +139,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         };
         self.members[owner.0] = Some(MemberState::Inferring(body));
         let previous_definition = self.checking_definition.replace(Definition::Type(owner));
-        let previous_scope = std::mem::replace(&mut self.scope, body.scope);
 
         let previous_parameters = std::mem::replace(
             &mut self.type_parameters,
@@ -165,7 +165,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         });
         self.binding_solution = previous_solution;
         self.diagnostic_applications = previous_applications;
-        self.scope = previous_scope;
         self.checking_definition = previous_definition;
 
         self.type_parameters = previous_parameters;
@@ -186,7 +185,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
     fn check_type_body(
         &mut self,
         owner: TypeId,
-        body: TypeBody<'a, 's>,
+        body: TypeBody<'a>,
     ) -> Result<CheckedMembers, CheckError> {
         let parameters: Vec<_> = body
             .constructor
@@ -195,7 +194,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             .collect();
         let mut parameter_types = match &self.type_candidates[owner.0].constructor {
             Some(types) => types.iter().cloned().map(Some).collect(),
-            None => constructor_annotations(body, self.declarations)?,
+            None => self.type_scope().constructor_annotations(body)?,
         };
         let (_, bindings) = self.check_parameter_scope(
             body.constructor,

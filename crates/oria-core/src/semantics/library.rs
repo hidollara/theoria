@@ -1,4 +1,4 @@
-use super::resolve::definitions::{collect_declarations, resolve_names};
+use super::resolve::definitions::resolve_module;
 use super::typed::{
     CheckedBinding, CheckedBindingBody, CheckedMembers, CheckedTypeDefinition, MemberDeclaration,
     MemberId,
@@ -17,9 +17,11 @@ pub struct CheckedLibrary {
 
 /// Check a library from its root module and report independent errors.
 pub fn check_library(root: &syntax::Module) -> Result<CheckedLibrary, Vec<CheckError>> {
-    let (declarations, errors) = collect_declarations(root);
-    let definitions = resolve_names(root, &declarations, errors);
-    let TypedDefinitions { bindings, members } = type_check_definitions(definitions)?;
+    let TypedDefinitions {
+        declarations,
+        bindings,
+        members,
+    } = type_check_definitions(resolve_module(root))?;
 
     let mut warnings = Vec::new();
     for binding in &bindings {
@@ -36,7 +38,7 @@ pub fn check_library(root: &syntax::Module) -> Result<CheckedLibrary, Vec<CheckE
     }
 
     Ok(CheckedLibrary {
-        declarations: declarations.types,
+        declarations,
         members,
         bindings,
         warnings,

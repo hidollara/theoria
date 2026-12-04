@@ -1,11 +1,11 @@
 mod branch;
 mod constraint_context;
 mod constraints;
+mod definitions;
 mod expression;
 mod generic;
 mod inference;
 mod members;
-mod solve;
 
 use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
@@ -13,8 +13,7 @@ use self::members::{MemberState, TypeCandidates};
 use super::resolve::{
     ModuleScope,
     definitions::{
-        ResolvedBinding, ResolvedBindingBody, ResolvedDefinitions, ResolvedType, TypeScope,
-        ValueTargets,
+        ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope, ValueTargets,
     },
 };
 use super::typed::{
@@ -32,10 +31,10 @@ pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, 
     check_library(module).map_err(|mut errors| errors.remove(0))
 }
 
-pub(super) fn type_check_definitions<'a, 's>(
-    definitions: ResolvedDefinitions<'a, 's>,
+pub(super) fn type_check_definitions(
+    module: ResolvedModule<'_>,
 ) -> Result<TypedDefinitions, Vec<CheckError>> {
-    let ResolvedDefinitions {
+    let ResolvedModule {
         declarations,
         scope,
         bindings,
@@ -44,12 +43,11 @@ pub(super) fn type_check_definitions<'a, 's>(
         dependencies,
         constructor_ids_start,
         errors,
-    } = definitions;
+    } = module;
     let binding_count = bindings.len();
     let type_count = declarations.len();
-    let empty_scope = ModuleScope::default();
     let mut checker = TypeChecker {
-        declarations,
+        declarations: &declarations,
         members: members
             .into_iter()
             .map(|member| {
@@ -70,7 +68,7 @@ pub(super) fn type_check_definitions<'a, 's>(
         type_candidates: (0..type_count).map(|_| TypeCandidates::default()).collect(),
         type_signatures: HashMap::new(),
         constructor_ids_start,
-        scope: &empty_scope,
+        scope: &scope,
         type_parameters: Vec::new(),
         bindings: bindings
             .into_iter()
@@ -83,7 +81,6 @@ pub(super) fn type_check_definitions<'a, 's>(
                     name,
                     parameters,
                     enclosing_type_parameters: Vec::new(),
-                    scope,
                     state: match body {
                         ResolvedBindingBody::Declaration(ty) => State::Declared(ty),
                         ResolvedBindingBody::Definition(expr) => State::Pending(expr),
@@ -130,23 +127,27 @@ pub(super) fn type_check_definitions<'a, 's>(
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(TypedDefinitions { members, bindings })
+    Ok(TypedDefinitions {
+        declarations,
+        members,
+        bindings,
+    })
 }
 
 pub(super) struct TypedDefinitions {
+    pub(super) declarations: Vec<TypeDeclaration>,
     pub(super) bindings: Vec<CheckedBinding>,
     pub(super) members: Vec<Option<CheckedMembers>>,
 }
 
-struct Binding<'a, 's> {
+struct Binding<'a> {
     name: &'a syntax::Identifier,
     parameters: &'a [syntax::TypeParameter],
     enclosing_type_parameters: Vec<&'a syntax::TypeParameter>,
-    scope: &'s ModuleScope<'a>,
     state: State<'a>,
 }
 
-impl Binding<'_, '_> {
+impl Binding<'_> {
     fn check_bounds(&self, cursor: Option<Cursor>) -> Result<(), CheckError> {
         if self
             .parameters
@@ -178,15 +179,15 @@ enum Definition {
 
 struct TypeChecker<'a, 's> {
     declarations: &'s [TypeDeclaration],
-    members: Vec<Option<MemberState<'a, 's>>>,
+    members: Vec<Option<MemberState<'a>>>,
     type_candidates: Vec<TypeCandidates>,
     type_signatures: HashMap<ValueId, (TypeId, Rc<Signature>)>,
     constructor_ids_start: usize,
     scope: &'s ModuleScope<'a>,
 
     type_parameters: Vec<&'a syntax::TypeParameter>,
-    bindings: Vec<Binding<'a, 's>>,
-    local_bindings: HashMap<ValueId, Binding<'a, 's>>,
+    bindings: Vec<Binding<'a>>,
+    local_bindings: HashMap<ValueId, Binding<'a>>,
     local_solutions: HashMap<ValueId, BindingSolution>,
     signatures: Vec<Option<Signature>>,
     incomplete_dependencies: Vec<Vec<(ValueId, Option<Cursor>)>>,
@@ -256,19 +257,17 @@ impl<'a, 's> TypeChecker<'a, 's> {
         }
     }
 
-    fn in_module_scope<T>(
+    fn in_binding_scope<T>(
         &mut self,
         id: ValueId,
         check: impl FnOnce(&mut Self) -> Result<T, CheckError>,
     ) -> Result<T, CheckError> {
         self.propagated_failure = None;
         let binding = &self.bindings[id.0];
-        let previous_scope = std::mem::replace(&mut self.scope, binding.scope);
         let previous_definition = self.checking_definition.replace(Definition::Binding(id));
         let parameters = binding.parameters.iter().collect();
         let previous_parameters = std::mem::replace(&mut self.type_parameters, parameters);
         let result = check(self);
-        self.scope = previous_scope;
         self.checking_definition = previous_definition;
         self.type_parameters = previous_parameters;
         result
@@ -278,13 +277,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
         self.value_targets.local_id(name)
     }
 
-    fn binding(&self, id: ValueId) -> Option<&Binding<'a, 's>> {
+    fn binding(&self, id: ValueId) -> Option<&Binding<'a>> {
         self.bindings
             .get(id.0)
             .or_else(|| self.local_bindings.get(&id))
     }
 
-    fn binding_mut(&mut self, id: ValueId) -> &mut Binding<'a, 's> {
+    fn binding_mut(&mut self, id: ValueId) -> &mut Binding<'a> {
         self.bindings
             .get_mut(id.0)
             .or_else(|| self.local_bindings.get_mut(&id))

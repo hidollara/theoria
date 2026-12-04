@@ -1,7 +1,7 @@
 use super::super::{Type, ValueId, values::ValueTarget};
 use super::constraints::BindingSolution;
+use super::definitions::DefinitionResult;
 use super::generic::CallTypeParameters;
-use super::solve::DefinitionResult;
 use super::{
     Binding, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker, TypedExpr,
     collect_alternatives, contains_match_type, is_assignable, same_type, upper_bound,
@@ -18,7 +18,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let cursor = binding.name.cursor;
         let name = binding.name.as_str();
         self.bindings[id.0].state = State::Inferring;
-        let result = self.in_module_scope(id, |checker| match result {
+        let result = self.in_binding_scope(id, |checker| match result {
             DefinitionResult::Solved(solution) => {
                 checker.materialize_solution(expr, None, cursor, solution)
             }
@@ -75,7 +75,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
             }),
             State::Pending(expr) => {
                 let expr = *expr;
-                let scope = binding.scope;
 
                 let type_parameters = binding
                     .enclosing_type_parameters
@@ -86,7 +85,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 let definition_cursor = binding.name.cursor;
                 let definition_name = binding.name.as_str();
                 binding.state = State::Inferring;
-                let previous_scope = std::mem::replace(&mut self.scope, scope);
 
                 let previous_parameters =
                     std::mem::replace(&mut self.type_parameters, type_parameters);
@@ -110,7 +108,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
                         })),
                     None => self.check_expr(expr, None, definition_cursor),
                 };
-                self.scope = previous_scope;
                 self.checking_definition = previous_definition;
 
                 self.type_parameters = previous_parameters;
@@ -440,7 +437,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     name: &binding.name,
                     parameters: binding.parameters.as_deref().unwrap_or_default(),
                     enclosing_type_parameters: self.type_parameters.clone(),
-                    scope: self.scope,
 
                     state: State::Pending(&binding.expr),
                 },

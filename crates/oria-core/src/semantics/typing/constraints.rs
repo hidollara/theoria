@@ -1,13 +1,13 @@
 use super::super::types::MatchType;
 mod solver;
 
-use super::super::resolve::definitions::{TypeBody, constructor_annotations};
+use super::super::resolve::definitions::TypeBody;
 use super::super::values::ValueTarget;
 use super::branch::MatchCoverage;
 use super::constraint_context::ConstraintContext;
+use super::definitions::unresolved_cycle;
 use super::generic::has_parameter;
 use super::members::constructed_type;
-use super::solve::unresolved_cycle;
 use super::{
     CheckError, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives, is_assignable,
     upper_bound,
@@ -375,14 +375,14 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
     pub(super) fn prepare_type_constraints(
         &mut self,
         owner: TypeId,
-        body: TypeBody<'a, 's>,
+        body: TypeBody<'a>,
     ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
         let parameters: Vec<_> = body
             .constructor
             .iter()
             .map(|parameter| self.value_targets.local_id(&parameter.item.name))
             .collect();
-        let annotations = constructor_annotations(body, self.declarations)?;
+        let annotations = self.type_scope().constructor_annotations(body)?;
         let mut constraints = Constraints::default();
         for (&id, annotation) in parameters.iter().zip(&annotations) {
             let term = if let Some(ty) = annotation {
