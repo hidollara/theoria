@@ -16,7 +16,7 @@ use super::{
     values::{ValueTarget, resolve_definition, resolve_type_body},
 };
 use crate::{Cursor, syntax};
-use std::{collections::HashMap, error::Error, fmt, ops::Range, ptr};
+use std::{collections::HashMap, error::Error, fmt, ops::Range, ptr, rc::Rc};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckedBindings {
@@ -439,6 +439,8 @@ pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<L
         type_candidates: (0..declarations.len())
             .map(|_| TypeCandidates::default())
             .collect(),
+        type_signatures: HashMap::new(),
+        constructor_ids_start: next_id,
         scope: scopes.first().unwrap_or(&empty_scope),
         type_parameters: Vec::new(),
         bindings,
@@ -775,6 +777,8 @@ struct Checker<'a, 's> {
     declarations: &'s [TypeDeclaration],
     members: Vec<Option<MemberState<'a, 's>>>,
     type_candidates: Vec<TypeCandidates>,
+    type_signatures: HashMap<ValueId, (TypeId, Rc<Signature>)>,
+    constructor_ids_start: usize,
     scope: &'s ModuleScope<'a>,
 
     type_parameters: Vec<&'a syntax::TypeParameter>,
@@ -894,7 +898,7 @@ impl<'a, 's> Checker<'a, 's> {
         let previous_definition = self.checking_definition.replace(Definition::Type(owner));
         let mut changed = false;
         if matches!(work, DefinitionWork::Unprepared) {
-            *work = match self.prepare_type_constraints(body) {
+            *work = match self.prepare_type_constraints(owner, body) {
                 Ok(Some(constraints)) => {
                     changed = true;
                     DefinitionWork::Solving(Box::new(constraints))
@@ -909,19 +913,29 @@ impl<'a, 's> Checker<'a, 's> {
                 Ok(SolveStep::Pending { changed: true } | SolveStep::Solved(_))
             );
             if changed {
+                let constructor = self.constructor_id(owner);
+                self.type_signatures.insert(
+                    constructor,
+                    (owner, Rc::new(constraints.signature(constructor))),
+                );
                 let parameters = constraints.constructor_parameters();
-                let members = body
-                    .bindings
-                    .iter()
-                    .map(|binding| {
-                        let local = &binding.item;
+                let mut members = Vec::with_capacity(body.bindings.len());
+                for binding in body.bindings {
+                    let local = &binding.item;
+                    let id = self.local_id(&local.name);
+                    let signature = constraints.local_signature(id);
+                    if let Some(signature) = signature {
+                        self.type_signatures
+                            .insert(id, (owner, Rc::clone(signature)));
+                    }
+                    members.push(signature.and_then(|signature| {
                         Some(MemberDeclaration {
                             name: local.name.as_str().into(),
                             type_parameters: local.parameters.clone().unwrap_or_default(),
-                            ty: constraints.local_candidate(self.local_id(&local.name))?,
+                            ty: signature.known.clone()?,
                         })
-                    })
-                    .collect();
+                    }));
+                }
                 self.type_candidates[owner.0] = TypeCandidates {
                     constructor: parameters,
                     members,
@@ -938,6 +952,10 @@ impl<'a, 's> Checker<'a, 's> {
         self.type_parameters = previous_parameters;
         self.checking_definition = previous_definition;
         changed
+    }
+
+    fn constructor_id(&self, owner: TypeId) -> ValueId {
+        ValueId(self.constructor_ids_start + owner.0)
     }
 
     fn stalled_cycle(
@@ -986,7 +1004,7 @@ impl<'a, 's> Checker<'a, 's> {
 
         let result = self.in_module_scope(id, |checker| {
             if matches!(work, DefinitionWork::Unprepared) {
-                *work = match checker.prepare_expression_constraints(expr, None, true)? {
+                *work = match checker.prepare_definition_constraints(expr)? {
                     Some(constraints) => DefinitionWork::Solving(Box::new(constraints)),
                     None => DefinitionWork::Diagnostic,
                 };
@@ -1238,7 +1256,7 @@ impl<'a, 's> Checker<'a, 's> {
                     Some(solution) => {
                         self.materialize_solution(expr, None, definition_cursor, solution)
                     }
-                    None => self.infer_expression_with_constraints(expr, None, definition_cursor),
+                    None => self.infer_expr(expr, None, definition_cursor),
                 };
                 self.scope = previous_scope;
                 self.checking_definition = previous_definition;
@@ -1276,19 +1294,6 @@ impl<'a, 's> Checker<'a, 's> {
             return Ok(solution.ty.clone());
         }
         self.infer_binding(id, cursor)
-    }
-
-    fn infer_expression_with_constraints(
-        &mut self,
-        expr: &'a syntax::Expr,
-        expected: Option<&Type>,
-        cursor: Option<Cursor>,
-    ) -> Result<TypedExpr, CheckError> {
-        let solution = self.solve_expression_constraints(expr, expected)?;
-        let Some(solution) = solution else {
-            return self.infer_expr(expr, expected, cursor);
-        };
-        self.materialize_solution(expr, expected, cursor, solution)
     }
 
     fn materialize_solution(
@@ -1546,16 +1551,7 @@ impl<'a, 's> Checker<'a, 's> {
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         self.check_body(body, |checker, result| {
-            if checker.binding_solution.is_none()
-                && body
-                    .bindings
-                    .as_ref()
-                    .is_some_and(|bindings| !bindings.is_empty())
-            {
-                checker.infer_expression_with_constraints(result, expected, cursor)
-            } else {
-                checker.infer_expr(result, expected, cursor)
-            }
+            checker.infer_expr(result, expected, cursor)
         })
     }
 

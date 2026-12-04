@@ -1,10 +1,11 @@
 use super::branch::MatchCoverage;
 use super::generic::has_parameter;
 use super::inference::intersect;
+use super::members::constructed_type;
 use super::{
     CheckError, Checker, MatchType, MemberState, State, Type, TypeBody, TypeTarget, ValueId,
     ValueTarget, collect_alternatives, contains_match_type, is_assignable, same_type,
-    unresolved_cycle,
+    unresolved_cycle, upper_bound,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -182,13 +183,17 @@ struct DefinitionTerm {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Projection {
     source: DefinitionTerm,
+    scope: ValueId,
     arguments: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
 enum SignatureTerm {
     Known(Type),
-    Alias(DefinitionTerm),
+    Alias {
+        source: DefinitionTerm,
+        scope: ValueId,
+    },
     Array(TermId),
     Function(Vec<TermId>, TermId),
     Named(TypeTarget, Vec<TermId>),
@@ -200,6 +205,16 @@ pub(super) struct Signature {
     root: TermId,
     pub(super) known: Option<Type>,
     terms: HashMap<TermId, SignatureTerm>,
+    nested: HashMap<ValueId, Rc<Signature>>,
+}
+
+impl Signature {
+    fn nested(&self, id: ValueId) -> Option<&Signature> {
+        self.nested
+            .get(&id)
+            .map(Rc::as_ref)
+            .or_else(|| self.nested.values().find_map(|child| child.nested(id)))
+    }
 }
 
 impl<'a> ConstraintWork<'a> {
@@ -212,8 +227,8 @@ impl<'a> ConstraintWork<'a> {
             .branch_inputs(&self.constraints.scope_parameters)
     }
 
-    pub(super) fn local_candidate(&self, id: ValueId) -> Option<Type> {
-        self.constraints.local_signatures.get(&id)?.known.clone()
+    pub(super) fn local_signature(&self, id: ValueId) -> Option<&Rc<Signature>> {
+        self.constraints.local_signatures.get(&id)
     }
 
     pub(super) fn signature(&self, binding: ValueId) -> Signature {
@@ -254,6 +269,7 @@ impl Constraints<'_> {
             root,
             known: self.concrete_type(root),
             terms: HashMap::new(),
+            nested: self.local_signatures.clone(),
         };
         let mut pending = vec![root];
         while let Some(term) = pending.pop() {
@@ -273,24 +289,26 @@ impl Constraints<'_> {
             let shape = if let Some(projection) = source {
                 // An instantiated projection uses its caller's type-argument slots.
                 // Its foreign signature is only meaningful here once substituted.
-                if projection.arguments.is_some()
-                    || self
-                        .local_signatures
-                        .contains_key(&projection.source.binding)
-                {
+                if projection.arguments.is_some() {
                     let Some(ty) = self.concrete_type(term) else {
                         continue;
                     };
                     SignatureTerm::Known(ty)
                 } else {
-                    SignatureTerm::Alias(projection.source)
+                    SignatureTerm::Alias {
+                        source: projection.source,
+                        scope: projection.scope,
+                    }
                 }
             } else if representative != term {
                 pending.push(representative);
-                SignatureTerm::Alias(DefinitionTerm {
-                    binding,
-                    term: representative,
-                })
+                SignatureTerm::Alias {
+                    source: DefinitionTerm {
+                        binding,
+                        term: representative,
+                    },
+                    scope: binding,
+                }
             } else {
                 match &self.terms[term] {
                     Term::Array(element) => {
@@ -324,29 +342,9 @@ impl Constraints<'_> {
 }
 
 impl<'a, 's> Checker<'a, 's> {
-    pub(super) fn solve_constructor_parameters(
-        &mut self,
-        parameters: &[ValueId],
-        annotations: &[Option<Type>],
-        bindings: &'a [Attributed<BindingDefinition>],
-    ) -> Result<Option<Vec<Type>>, CheckError> {
-        let Some(work) =
-            self.prepare_constructor_constraints(parameters, annotations, bindings, false)?
-        else {
-            return Ok(None);
-        };
-        Ok(
-            solve_to_completion(self, work.constraints, work.root)?.map(
-                |solution| match solution.ty {
-                    Type::Function { parameters, .. } => parameters,
-                    _ => unreachable!("constructor parameters were collected as a signature"),
-                },
-            ),
-        )
-    }
-
     pub(super) fn prepare_type_constraints(
         &mut self,
+        owner: TypeId,
         body: TypeBody<'a, 's>,
     ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
         let parameters: Vec<_> = body
@@ -355,21 +353,11 @@ impl<'a, 's> Checker<'a, 's> {
             .map(|parameter| self.local_id(&parameter.item.name))
             .collect();
         let annotations = self.constructor_parameter_types(body)?;
-        self.prepare_constructor_constraints(&parameters, &annotations, body.bindings, true)
-    }
-
-    fn prepare_constructor_constraints(
-        &mut self,
-        parameters: &[ValueId],
-        annotations: &[Option<Type>],
-        bindings: &'a [Attributed<BindingDefinition>],
-        defer_definitions: bool,
-    ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
         let mut constraints = Constraints {
-            defer_definitions,
+            defer_definitions: true,
             ..Constraints::default()
         };
-        for (&id, annotation) in parameters.iter().zip(annotations) {
+        for (&id, annotation) in parameters.iter().zip(&annotations) {
             let term = if let Some(ty) = annotation {
                 let Some(term) = constraints.type_term(ty, None) else {
                     return Ok(None);
@@ -381,63 +369,34 @@ impl<'a, 's> Checker<'a, 's> {
             constraints.local_values.insert(id, term);
             constraints.scope_parameters.push(term);
         }
-        let collected = constraints.collect_bindings(self, bindings);
+        let collected = constraints.collect_bindings(self, body.bindings);
         if let Some(error) = constraints.dependency_error {
             return Err(error);
         }
         if collected.is_none() {
             return Ok(None);
         }
-        let result = constraints.term(Term::Union(vec![]));
+        let output = constructed_type(owner, body.type_parameters.len());
+        let result = constraints
+            .type_term(&output, None)
+            .expect("a constructor result is representable");
         let root = constraints.term(Term::Function(constraints.scope_parameters.clone(), result));
         Ok(Some(ConstraintWork { constraints, root }))
     }
 
-    pub(super) fn solve_expression_constraints(
+    pub(super) fn prepare_definition_constraints(
         &mut self,
         expr: &'a Expr,
-        expected: Option<&Type>,
-    ) -> Result<Option<BindingSolution>, CheckError> {
-        let Some(work) = self.prepare_expression_constraints(expr, expected, false)? else {
-            return Ok(None);
-        };
-        solve_to_completion(self, work.constraints, work.root)
-    }
-
-    pub(super) fn prepare_expression_constraints(
-        &mut self,
-        expr: &'a Expr,
-        expected: Option<&Type>,
-        defer_definitions: bool,
     ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
-        if !self.parameter_requirements.is_empty() {
-            return Ok(None);
-        }
         let mut constraints = Constraints {
-            defer_definitions,
+            defer_definitions: true,
             ..Constraints::default()
         };
-        let usage = if expected.is_some() {
-            ExprUse::Expected
-        } else {
-            ExprUse::Value
-        };
-        let root = constraints.expression(self, expr, usage);
+        let root = constraints.expression(self, expr, ExprUse::Value);
         if let Some(error) = constraints.dependency_error {
             return Err(error);
         }
-        let Some(root) = root else { return Ok(None) };
-        if let Some(expected) = expected {
-            let Some(expected) = constraints.type_term(expected, None) else {
-                return Ok(None);
-            };
-            constraints.requirements.push(Requirement {
-                actual: root,
-                expected,
-                expression: Some(ptr::from_ref(expr)),
-            });
-        }
-        Ok(Some(ConstraintWork { constraints, root }))
+        Ok(root.map(|root| ConstraintWork { constraints, root }))
     }
 
     pub(super) fn solve_call_type_arguments(
@@ -888,7 +847,22 @@ impl<'expr> Constraints<'expr> {
         }
         let root = root.expect("the definition has published a partial signature");
         let explicit = self.reference_arguments(checker, reference, count, called)?;
-        let supplied = self.type_argument_terms(&explicit)?;
+        let source = DefinitionTerm {
+            binding: id,
+            term: root,
+        };
+        self.project_reference(reference, source, fixed, &explicit)
+            .map(Some)
+    }
+
+    fn project_reference(
+        &mut self,
+        reference: &NameReference,
+        source: DefinitionTerm,
+        fixed: Vec<TermId>,
+        explicit: &[Option<Type>],
+    ) -> Option<TermId> {
+        let supplied = self.type_argument_terms(explicit)?;
         let arguments = if fixed.is_empty() && supplied.is_empty() {
             None
         } else {
@@ -901,11 +875,11 @@ impl<'expr> Constraints<'expr> {
             }
             Some(index)
         };
-        let source = DefinitionTerm {
-            binding: id,
-            term: root,
-        };
-        Some(Some(self.projection(Projection { source, arguments })))
+        Some(self.projection(Projection {
+            source,
+            scope: source.binding,
+            arguments,
+        }))
     }
 
     fn published_signature<'s>(
@@ -918,6 +892,12 @@ impl<'expr> Constraints<'expr> {
             .or_else(|| self.enclosing_signatures.get(&id))
             .map(Rc::as_ref)
             .or_else(|| checker.signatures.get(id.0)?.as_ref())
+            .or_else(|| {
+                checker
+                    .type_signatures
+                    .get(&id)
+                    .map(|(_, signature)| signature.as_ref())
+            })
     }
 
     fn projection(&mut self, projection: Projection) -> TermId {
@@ -937,6 +917,7 @@ impl<'expr> Constraints<'expr> {
         result: TermId,
     ) -> Option<Option<TermId>> {
         let mut source = projection.source;
+        let mut scope = projection.scope;
         let mut arguments = projection.arguments;
         let mut aliases = HashSet::new();
         let shape = loop {
@@ -946,13 +927,29 @@ impl<'expr> Constraints<'expr> {
                 self.dependency_error = Some(checker.propagate_failure(failure));
                 return None;
             }
-            let Some(term) = self
-                .published_signature(checker, source.binding)
-                .and_then(|signature| signature.terms.get(&source.term))
+            if let Some((owner, _)) = checker.type_signatures.get(&source.binding)
+                && let Some(MemberState::Failed(failure)) = checker.members[owner.0]
+            {
+                self.dependency_error = Some(checker.propagate_failure(failure));
+                return None;
+            }
+            let signature =
+                if let Some(signature) = self.published_signature(checker, source.binding) {
+                    scope = source.binding;
+                    Some(signature)
+                } else {
+                    self.published_signature(checker, scope)
+                        .and_then(|signature| signature.nested(source.binding))
+                };
+            let Some(term) = signature.and_then(|signature| signature.terms.get(&source.term))
             else {
                 return Some(None);
             };
-            let SignatureTerm::Alias(target) = term else {
+            let SignatureTerm::Alias {
+                source: target,
+                scope: target_scope,
+            } = term
+            else {
                 break term.clone();
             };
             if !aliases.insert(source) {
@@ -960,6 +957,9 @@ impl<'expr> Constraints<'expr> {
             }
             if source.binding != target.binding {
                 arguments = None;
+            }
+            if self.published_signature(checker, *target_scope).is_some() {
+                scope = *target_scope;
             }
             source = *target;
         };
@@ -972,6 +972,7 @@ impl<'expr> Constraints<'expr> {
                     binding: source.binding,
                     term,
                 },
+                scope,
                 arguments,
             });
             (!self.contains(term, result)).then_some(term)
@@ -981,7 +982,7 @@ impl<'expr> Constraints<'expr> {
                 let arguments = arguments.map(|id| self.projection_arguments[id].clone());
                 return self.type_term(ty, arguments.as_deref()).map(Some);
             }
-            SignatureTerm::Alias(_) => unreachable!("aliases were resolved above"),
+            SignatureTerm::Alias { .. } => unreachable!("aliases were resolved above"),
             SignatureTerm::Array(element) => child(*element).map(Term::Array),
             SignatureTerm::Function(parameters, returns) => {
                 let parameters = parameters
@@ -1053,10 +1054,21 @@ impl<'expr> Constraints<'expr> {
 
     fn apply_call(
         &mut self,
-        callee: TermId,
+        mut callee: TermId,
         actual: &[TermId],
         arguments: &[Expr],
     ) -> Option<TermId> {
+        if let Term::Match {
+            ty,
+            arguments: None,
+        } = &self.terms[callee]
+        {
+            let signature = upper_bound(ty.upper()).clone();
+            if !matches!(signature, Type::Function { .. }) {
+                return None;
+            }
+            callee = self.type_term(&signature, None)?;
+        }
         if let Term::Function(parameters, result) = &self.terms[callee] {
             if parameters.len() != actual.len() {
                 return None;
@@ -1375,6 +1387,7 @@ impl<'expr> Constraints<'expr> {
 
     fn constructor_ready(&self, checker: &Checker<'expr, '_>, owner: TypeId) -> bool {
         !self.defer_definitions
+            || self.published_constructor(checker, owner).is_some()
             || checker.type_candidates[owner.0].constructor.is_some()
             || match checker.members[owner.0] {
                 Some(MemberState::Pending(body) | MemberState::Inferring(body)) => body
@@ -1393,6 +1406,18 @@ impl<'expr> Constraints<'expr> {
         reference: &NameReference,
         called: bool,
     ) -> Option<TermId> {
+        if let Some(source) = self.published_constructor(checker, owner) {
+            if parameters
+                .iter()
+                .any(|parameter| !parameter.bounds.is_empty())
+            {
+                return None;
+            }
+            checker.record_checked_dependency(super::Definition::Type(owner));
+            let explicit =
+                self.reference_arguments(checker, reference, parameters.len(), called)?;
+            return self.project_reference(reference, source, vec![], &explicit);
+        }
         let signature = checker
             .constructor_type(owner, parameters, reference.name.cursor)
             .ok()?;
@@ -1406,6 +1431,25 @@ impl<'expr> Constraints<'expr> {
         )
     }
 
+    fn published_constructor(
+        &self,
+        checker: &Checker<'expr, '_>,
+        owner: TypeId,
+    ) -> Option<DefinitionTerm> {
+        if !matches!(
+            checker.members[owner.0],
+            Some(MemberState::Pending(_) | MemberState::Inferring(_))
+        ) {
+            return None;
+        }
+        let binding = checker.constructor_id(owner);
+        let (_, signature) = checker.type_signatures.get(&binding)?;
+        Some(DefinitionTerm {
+            binding,
+            term: signature.root,
+        })
+    }
+
     fn member_ready(
         &self,
         checker: &Checker<'expr, '_>,
@@ -1414,14 +1458,38 @@ impl<'expr> Constraints<'expr> {
     ) -> bool {
         self.member_owner(receiver).is_some_and(|(owner, _)| {
             !self.defer_definitions
-                || checker.type_candidates[owner.0]
-                    .member(name.name.as_str())
-                    .is_some()
+                || Self::published_member(checker, owner, name).is_some()
                 || !matches!(
                     checker.members[owner.0],
                     Some(MemberState::Pending(_) | MemberState::Inferring(_))
                 )
         })
+    }
+
+    fn published_member<'s>(
+        checker: &'s Checker<'expr, '_>,
+        owner: TypeId,
+        name: &NameReference,
+    ) -> Option<(DefinitionTerm, &'expr [crate::syntax::TypeParameter])> {
+        let Some(MemberState::Pending(body) | MemberState::Inferring(body)) =
+            &checker.members[owner.0]
+        else {
+            return None;
+        };
+        let definition = &body
+            .bindings
+            .iter()
+            .find(|binding| binding.item.name.as_str() == name.name.as_str())?
+            .item;
+        let binding = checker.local_id(&definition.name);
+        let (_, signature) = checker.type_signatures.get(&binding)?;
+        Some((
+            DefinitionTerm {
+                binding,
+                term: signature.root,
+            },
+            definition.parameters.as_deref().unwrap_or_default(),
+        ))
     }
 
     fn member(
@@ -1433,6 +1501,17 @@ impl<'expr> Constraints<'expr> {
     ) -> Option<TermId> {
         let (owner, fixed) = self.member_owner(receiver)?;
         let fixed = fixed.to_vec();
+        if let Some((source, parameters)) = Self::published_member(checker, owner, name) {
+            if parameters
+                .iter()
+                .any(|parameter| !parameter.bounds.is_empty())
+            {
+                return None;
+            }
+            checker.record_checked_dependency(super::Definition::Type(owner));
+            let explicit = self.reference_arguments(checker, name, parameters.len(), called)?;
+            return self.project_reference(name, source, fixed, &explicit);
+        }
         let (_, declaration) = checker
             .member_declaration_for(owner, name, name.name.cursor)
             .ok()??;
@@ -1799,6 +1878,7 @@ impl<'expr> Constraints<'expr> {
         }
         if let Term::Union(arms) = &self.terms[actual]
             && !matches!(self.terms[required], Term::Variable)
+            && !self.awaiting_type(required)
         {
             self.requirements
                 .extend(arms.iter().map(|&actual| Requirement {
@@ -2144,17 +2224,6 @@ impl<'expr> Constraints<'expr> {
     }
 }
 
-fn solve_to_completion<'expr>(
-    checker: &mut Checker<'expr, '_>,
-    mut constraints: Constraints<'expr>,
-    root: TermId,
-) -> Result<Option<BindingSolution>, CheckError> {
-    Ok(match constraints.finish(checker, root)? {
-        SolveStep::Solved(solution) => Some(solution),
-        _ => None,
-    })
-}
-
 fn add_bounds(existing: &mut Vec<Type>, new: Vec<Type>) -> bool {
     let mut changed = false;
     for ty in new {
@@ -2226,6 +2295,39 @@ mod tests {
                 target: TypeTarget::Declaration(TypeId(0)),
                 arguments: vec![],
             }
+        ));
+    }
+
+    #[test]
+    fn a_union_stays_whole_while_the_expected_type_is_a_pending_projection() {
+        let mut constraints = Constraints::default();
+        let first = constraints.term(Term::Named(TypeTarget::Declaration(TypeId(0)), vec![]));
+        let second = constraints.term(Term::Named(TypeTarget::Declaration(TypeId(1)), vec![]));
+        let union = constraints.term(Term::Union(vec![first, second]));
+        let expected = constraints.term(Term::Pending(vec![]));
+        constraints.requirements.push(Requirement {
+            actual: union,
+            expected,
+            expression: None,
+        });
+        assert!(matches!(
+            constraints.solve_pending(expected),
+            SolveStep::Pending { changed: false }
+        ));
+
+        let parameter = constraints.term(Term::Variable);
+        constraints.terms[expected] = Term::Link(parameter);
+        assert!(matches!(
+            constraints.solve_pending(expected),
+            SolveStep::Pending { changed: true }
+        ));
+        assert!(matches!(
+            constraints.solve_pending(expected),
+            SolveStep::Pending { changed: true }
+        ));
+        assert!(matches!(
+            constraints.solve_pending(expected),
+            SolveStep::Solved(solution) if Some(&solution.ty) == constraints.concrete_type(union).as_ref()
         ));
     }
 
@@ -2630,6 +2732,7 @@ mod tests {
             "f = [x] (g(x)(x): Item) g = [x: Item] [y] f(y)",
             "g = [x: Item] [y] f(y) f = [x] (g(x)(x): Item)",
             "f<T> = [x] (g<T>(x)(x): T) g<T> = [x: T] [y] f<T>(y)",
+            "f = [x] (g(x)(x): Item) g = (inner) { inner = [x: Item] [y] f(y) }",
         ] {
             let module = parse_from_str(&format!(
                 "type Item: {{}} item: Item value = (f(item)) {{ {definitions} }}"

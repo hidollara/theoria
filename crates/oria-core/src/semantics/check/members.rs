@@ -79,6 +79,18 @@ pub(super) enum MemberState<'a, 's> {
     Failed(usize),
 }
 
+pub(super) fn constructed_type(owner: TypeId, type_parameters: usize) -> Type {
+    Type::Named {
+        target: TypeTarget::Declaration(owner),
+        arguments: (0..type_parameters)
+            .map(|index| Type::Named {
+                target: TypeTarget::Parameter(index),
+                arguments: vec![],
+            })
+            .collect(),
+    }
+}
+
 pub(super) fn collect_members(
     owner_parameters: &[syntax::TypeParameter],
     members: &[syntax::Attributed<syntax::TypeMember>],
@@ -184,15 +196,7 @@ impl<'a, 's> Checker<'a, 's> {
         };
         Ok(Type::Function {
             parameters,
-            result: Box::new(Type::Named {
-                target: TypeTarget::Declaration(owner),
-                arguments: (0..type_parameters.len())
-                    .map(|index| Type::Named {
-                        target: TypeTarget::Parameter(index),
-                        arguments: vec![],
-                    })
-                    .collect(),
-            }),
+            result: Box::new(constructed_type(owner, type_parameters.len())),
         })
     }
 
@@ -283,12 +287,6 @@ impl<'a, 's> Checker<'a, 's> {
             Some(types) => types.iter().cloned().map(Some).collect(),
             None => self.constructor_parameter_types(body)?,
         };
-        if parameter_types.iter().any(Option::is_none)
-            && let Some(inferred) =
-                self.solve_constructor_parameters(&parameters, &parameter_types, body.bindings)?
-        {
-            parameter_types = inferred.into_iter().map(Some).collect();
-        }
         let (_, bindings) = self.check_parameter_scope(
             body.constructor,
             &parameters,
@@ -514,6 +512,69 @@ mod tests {
                 parameters: vec![item.clone()],
                 result: Box::new(item.clone()),
             }
+        );
+    }
+
+    #[test]
+    fn an_incomplete_member_signature_can_constrain_a_recursive_call() {
+        let module = parse_from_str(
+            "type Item: {} item: Item
+             type Panel = [] { draw = [y: Item] [z] paint(z) }
+             paint = [x] (Panel().draw(x)(x): Item)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let item = checked.bindings[0].ty();
+        assert_eq!(
+            checked.bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![item.clone()],
+                result: Box::new(item.clone()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_known_constructor_parameter_can_break_a_cycle_with_an_unknown_parameter() {
+        let module = parse_from_str(
+            "type Item: {} item: Item
+             type Panel = [known: Item, other] { draw = paint(other) }
+             paint = [x] (Panel(x, item).draw: Item)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        let item = checked.bindings[0].ty();
+        assert_eq!(
+            checked.bindings[1].ty(),
+            &Type::Function {
+                parameters: vec![item.clone()],
+                result: Box::new(item.clone()),
+            }
+        );
+        let panel = checked.type_definition(TypeId(1)).unwrap();
+        assert_eq!(
+            panel
+                .parameters
+                .iter()
+                .map(|(_, ty)| ty)
+                .collect::<Vec<_>>(),
+            vec![item, item]
+        );
+    }
+
+    #[test]
+    fn a_cycle_between_a_binding_and_a_member_reports_only_one_error() {
+        let module = parse_from_str(
+            "type Item: {} item: Item require: [Item] Item
+             type Panel = [] { draw = paint() }
+             paint = [] Panel().draw
+             result = require(paint())",
+        )
+        .unwrap();
+        let errors = super::super::check_bindings_all(&module).unwrap_err();
+        assert!(
+            matches!(errors.as_slice(), [CheckError::CannotInferCycle { .. }]),
+            "{errors:?}"
         );
     }
 

@@ -259,9 +259,7 @@ impl<'a> Checker<'a, '_> {
                 &branch.parameters,
                 &parameters,
                 &mut parameter_types,
-                |checker| {
-                    checker.infer_expression_with_constraints(&branch.body, expected, branch_cursor)
-                },
+                |checker| checker.infer_expr(&branch.body, expected, branch_cursor),
             );
             let body = match body {
                 Ok(body) => body,
