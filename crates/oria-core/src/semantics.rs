@@ -8,9 +8,9 @@ use crate::{Cursor, syntax};
 use std::{collections::HashMap, error::Error, fmt};
 
 pub use self::check::{
-    CheckError, CheckWarning, CheckedBinding, CheckedBindingBody, CheckedBindings,
-    CheckedTypeDefinition, ExprKind, LocalBinding, MatchType, MemberDeclaration, MemberId,
-    TypedExpr, check_bindings, check_bindings_all,
+    CheckError, CheckWarning, CheckedBinding, CheckedBindingBody, CheckedBindings, CheckedLibrary,
+    CheckedTypeDefinition, ExprKind, LibraryDiagnostic, LocalBinding, MatchType, MemberDeclaration,
+    MemberId, TypedExpr, check_bindings, check_bindings_all, check_library,
 };
 pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
@@ -174,6 +174,7 @@ pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, Re
 
 #[derive(Default)]
 struct ModuleScope<'a> {
+    module: usize,
     types: HashMap<&'a str, TypeId>,
     values: HashMap<&'a str, ValueTarget<'a>>,
     type_errors: HashMap<&'a str, ResolveError>,

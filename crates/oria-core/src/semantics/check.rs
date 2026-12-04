@@ -16,7 +16,7 @@ use super::{
     values::{ValueTarget, resolve_definition, resolve_type_body},
 };
 use crate::{Cursor, syntax};
-use std::{collections::HashMap, error::Error, fmt, ptr};
+use std::{collections::HashMap, error::Error, fmt, ops::Range, ptr};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckedBindings {
@@ -46,6 +46,26 @@ impl CheckedBindings {
     pub fn type_definition(&self, id: TypeId) -> Option<&CheckedTypeDefinition> {
         self.members.get(id.0)?.as_ref()?.definition.as_ref()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedLibrary {
+    pub checked: CheckedBindings,
+    modules: Vec<Range<usize>>,
+}
+
+impl CheckedLibrary {
+    /// Bindings belonging to the module at this zero-based input index.
+    pub fn module_bindings(&self, module: usize) -> Option<&[CheckedBinding]> {
+        self.checked.bindings.get(self.modules.get(module)?.clone())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LibraryDiagnostic {
+    /// Zero-based index of the module containing the root cause.
+    pub module: usize,
+    pub error: CheckError,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -321,22 +341,54 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
 
 /// Check a module and report the independent causes that prevented type checking.
 pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Vec<CheckError>> {
+    check_library(std::slice::from_ref(module))
+        .map(|library| library.checked)
+        .map_err(|diagnostics| {
+            diagnostics
+                .into_iter()
+                .map(|diagnostic| diagnostic.error)
+                .collect()
+        })
+}
+
+/// Check a library's modules in one analysis, keeping each module's names within its scope.
+pub fn check_library(modules: &[syntax::Module]) -> Result<CheckedLibrary, Vec<LibraryDiagnostic>> {
     let mut declarations = Vec::new();
-    let mut scope_errors = Vec::new();
-    let mut scope = ModuleScope::collect_all(module, &mut declarations, &mut scope_errors);
     let mut next_id = 0;
-    scope.register_values(module, &mut next_id, &mut scope_errors);
-    let mut errors: Vec<_> = scope_errors.into_iter().map(CheckError::Resolve).collect();
+    let mut errors = Vec::new();
+    let scopes: Vec<_> = modules
+        .iter()
+        .enumerate()
+        .map(|(index, module)| {
+            let mut scope_errors = Vec::new();
+            let mut scope = ModuleScope::collect_all(module, &mut declarations, &mut scope_errors);
+            scope.module = index;
+            scope.register_values(module, &mut next_id, &mut scope_errors);
+            errors.extend(scope_errors.into_iter().map(|error| LibraryDiagnostic {
+                module: index,
+                error: CheckError::Resolve(error),
+            }));
+            scope
+        })
+        .collect();
     let mut bindings = Vec::new();
     let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
-    collect_bindings(
-        module,
-        &scope,
-        &declarations,
-        &mut bindings,
-        &mut members,
-        &mut errors,
-    );
+    let module_bindings = modules
+        .iter()
+        .zip(&scopes)
+        .map(|(module, scope)| {
+            let start = bindings.len();
+            collect_bindings(
+                module,
+                scope,
+                &declarations,
+                &mut bindings,
+                &mut members,
+                &mut errors,
+            );
+            start..bindings.len()
+        })
+        .collect();
     let mut value_targets = HashMap::new();
     for member in members.iter_mut().flatten() {
         let MemberState::Pending(body) = member else {
@@ -351,7 +403,11 @@ pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Ve
                 value_targets.insert(ptr::from_ref(name), target);
             },
         ) {
-            *member = MemberState::Failed(record_resolve_failure(&mut errors, error));
+            *member = MemberState::Failed(record_resolve_failure(
+                &mut errors,
+                body.scope.module,
+                error,
+            ));
         }
     }
     let binding_count = bindings.len();
@@ -369,13 +425,18 @@ pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Ve
                 dependencies.push(id);
             }
         }) {
-            binding.state = State::Failed(record_resolve_failure(&mut errors, error));
+            binding.state = State::Failed(record_resolve_failure(
+                &mut errors,
+                binding.scope.module,
+                error,
+            ));
         }
     }
+    let empty_scope = ModuleScope::default();
     let mut checker = Checker {
         declarations: &declarations,
         members,
-        scope: &scope,
+        scope: scopes.first().unwrap_or(&empty_scope),
         type_parameters: Vec::new(),
         bindings,
         local_bindings: HashMap::new(),
@@ -426,11 +487,14 @@ pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Ve
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(CheckedBindings {
-        declarations,
-        members,
-        bindings,
-        warnings,
+    Ok(CheckedLibrary {
+        checked: CheckedBindings {
+            declarations,
+            members,
+            bindings,
+            warnings,
+        },
+        modules: module_bindings,
     })
 }
 
@@ -441,7 +505,7 @@ fn collect_bindings<'a, 's>(
     declarations: &[TypeDeclaration],
     bindings: &mut Vec<Binding<'a, 's>>,
     members: &mut [Option<MemberState<'a, 's>>],
-    errors: &mut Vec<CheckError>,
+    errors: &mut Vec<LibraryDiagnostic>,
 ) {
     for item in &module.items {
         match &item.item {
@@ -475,7 +539,9 @@ fn collect_bindings<'a, 's>(
                 })();
                 members[id.0] = Some(match declared {
                     Ok(declared) => MemberState::Checked(declared),
-                    Err(error) => MemberState::Failed(record_resolve_failure(errors, error)),
+                    Err(error) => {
+                        MemberState::Failed(record_resolve_failure(errors, scope.module, error))
+                    }
                 });
             }
             syntax::ModuleItem::TypeDefinition {
@@ -511,13 +577,17 @@ fn collect_bindings<'a, 's>(
                 }
                 debug_assert_eq!(id.0, bindings.len());
                 let state = if let Some(error) = scope.value_errors.get(name.as_str()) {
-                    State::Failed(record_resolve_failure(errors, error.clone()))
+                    State::Failed(record_resolve_failure(errors, scope.module, error.clone()))
                 } else {
                     match body {
                         syntax::BindingBody::Declaration(ty) => {
                             match resolve_type(ty, parameters, scope, declarations) {
                                 Ok(ty) => State::Declared(ty),
-                                Err(error) => State::Failed(record_resolve_failure(errors, error)),
+                                Err(error) => State::Failed(record_resolve_failure(
+                                    errors,
+                                    scope.module,
+                                    error,
+                                )),
                             }
                         }
                         syntax::BindingBody::Definition(expr) => State::Pending(expr),
@@ -541,7 +611,7 @@ fn skip_type_declaration(
     scope: &ModuleScope<'_>,
     name: &syntax::Identifier,
     member: &mut Option<MemberState<'_, '_>>,
-    errors: &mut Vec<CheckError>,
+    errors: &mut Vec<LibraryDiagnostic>,
 ) -> bool {
     if member.is_some() {
         return true;
@@ -549,6 +619,7 @@ fn skip_type_declaration(
     if let Some(error) = scope.type_errors.get(name.as_str()) {
         *member = Some(MemberState::Failed(record_resolve_failure(
             errors,
+            scope.module,
             error.clone(),
         )));
         return true;
@@ -556,7 +627,11 @@ fn skip_type_declaration(
     false
 }
 
-fn record_resolve_failure(errors: &mut Vec<CheckError>, error: ResolveError) -> usize {
+fn record_resolve_failure(
+    errors: &mut Vec<LibraryDiagnostic>,
+    module: usize,
+    error: ResolveError,
+) -> usize {
     let error = CheckError::Resolve(error);
     if matches!(
         &error,
@@ -565,12 +640,14 @@ fn record_resolve_failure(errors: &mut Vec<CheckError>, error: ResolveError) -> 
                 | ResolveError::DuplicateValue { .. }
                 | ResolveError::Unsupported { .. }
         )
-    ) && let Some(id) = errors.iter().position(|reported| reported == &error)
+    ) && let Some(id) = errors
+        .iter()
+        .position(|reported| reported.module == module && reported.error == error)
     {
         return id;
     }
     let id = errors.len();
-    errors.push(error);
+    errors.push(LibraryDiagnostic { module, error });
     id
 }
 
@@ -602,7 +679,7 @@ struct Checker<'a, 's> {
     local_types: HashMap<ValueId, Type>,
     parameter_requirements: HashMap<ValueId, ParameterRequirements>,
     binding_solution: Option<BindingSolution>,
-    errors: Vec<CheckError>,
+    errors: Vec<LibraryDiagnostic>,
     propagated_failure: Option<usize>,
 }
 
@@ -678,7 +755,7 @@ impl<'a, 's> Checker<'a, 's> {
         let state = match result {
             Ok(None) => State::Pending(expr),
             Ok(Some(expr)) => State::Checked(expr),
-            Err(error) => State::Failed(self.record_failure(&error)),
+            Err(error) => State::Failed(self.record_failure(scope.module, &error)),
         };
         let pending = matches!(state, State::Pending(_));
         self.bindings[id.0].state = state;
@@ -740,16 +817,19 @@ impl<'a, 's> Checker<'a, 's> {
 
     fn propagate_failure(&mut self, failure: usize) -> CheckError {
         self.propagated_failure = Some(failure);
-        self.errors[failure].clone()
+        self.errors[failure].error.clone()
     }
 
-    fn record_failure(&mut self, error: &CheckError) -> usize {
+    fn record_failure(&mut self, module: usize, error: &CheckError) -> usize {
         let id = self
             .propagated_failure
-            .filter(|&id| &self.errors[id] == error)
+            .filter(|&id| &self.errors[id].error == error)
             .unwrap_or_else(|| {
                 let id = self.errors.len();
-                self.errors.push(error.clone());
+                self.errors.push(LibraryDiagnostic {
+                    module,
+                    error: error.clone(),
+                });
                 id
             });
         self.propagated_failure = Some(id);
@@ -772,7 +852,8 @@ impl<'a, 's> Checker<'a, 's> {
                 cursor,
             };
             if is_module_binding {
-                let failure = self.record_failure(&error);
+                let module = binding.scope.module;
+                let failure = self.record_failure(module, &error);
                 self.binding_mut(id).state = State::Failed(failure);
             }
             return Err(error);
@@ -823,7 +904,7 @@ impl<'a, 's> Checker<'a, 's> {
                     }
                     Err(error) => {
                         let state = if is_module_binding {
-                            State::Failed(self.record_failure(&error))
+                            State::Failed(self.record_failure(scope.module, &error))
                         } else {
                             State::Pending(expr)
                         };
@@ -2175,6 +2256,54 @@ mod tests {
 mod diagnostic_tests {
     use super::*;
     use crate::parse_from_str;
+
+    #[test]
+    fn a_library_keeps_type_identity_and_binding_ranges_separate_between_modules() {
+        let source = "type Item: {} item: Item
+            use<T>: [T] T
+            value = use(item)";
+        let modules = [
+            parse_from_str(source).unwrap(),
+            parse_from_str(source).unwrap(),
+        ];
+        let library = check_library(&modules).unwrap();
+        let first = library.module_bindings(0).unwrap();
+        let second = library.module_bindings(1).unwrap();
+        assert_eq!(first[2].ty(), first[0].ty());
+        assert_eq!(second[2].ty(), second[0].ty());
+        assert_ne!(first[0].ty(), second[0].ty());
+        assert_eq!(library.module_bindings(2), None);
+    }
+
+    #[test]
+    fn identical_failures_of_separate_modules_keep_their_source_origins() {
+        let source = "type Item: {} item: Item broken = item() dependent = broken";
+        let modules = [
+            parse_from_str(source).unwrap(),
+            parse_from_str(source).unwrap(),
+        ];
+        let errors = check_library(&modules).unwrap_err();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].module, 0);
+        assert_eq!(errors[1].module, 1);
+        assert_eq!(errors[0].error, errors[1].error);
+        assert!(matches!(errors[0].error, CheckError::NotCallable { .. }));
+    }
+
+    #[test]
+    fn a_name_in_another_module_is_not_visible_implicitly() {
+        let modules = [
+            parse_from_str("type A: {} shared: A").unwrap(),
+            parse_from_str("value = shared").unwrap(),
+        ];
+        assert!(matches!(
+            check_library(&modules).unwrap_err().as_slice(),
+            [LibraryDiagnostic {
+                module: 1,
+                error: CheckError::Resolve(ResolveError::UnknownValue { name, .. })
+            }] if name.as_ref() == "shared"
+        ));
+    }
 
     #[test]
     fn independent_errors_are_reported_once_across_forward_dependencies() {

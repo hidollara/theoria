@@ -210,7 +210,7 @@ impl<'a, 's> Checker<'a, 's> {
                 Ok(())
             }
             Err(error) => {
-                let failure = self.record_failure(&error);
+                let failure = self.record_failure(body.scope.module, &error);
                 self.members[owner.0] = Some(MemberState::Failed(failure));
                 Err(error)
             }
