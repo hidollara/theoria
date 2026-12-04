@@ -322,13 +322,11 @@ pub fn check_bindings(module: &syntax::Module) -> Result<CheckedBindings, CheckE
 /// Check a module and report the independent causes that prevented type checking.
 pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Vec<CheckError>> {
     let mut declarations = Vec::new();
-    let mut scope = ModuleScope::collect(module, &mut declarations)
-        .map_err(|error| vec![CheckError::Resolve(error)])?;
+    let mut scope_errors = Vec::new();
+    let mut scope = ModuleScope::collect_all(module, &mut declarations, &mut scope_errors);
     let mut next_id = 0;
-    scope
-        .register_values(module, &mut next_id)
-        .map_err(|error| vec![CheckError::Resolve(error)])?;
-    let mut errors = Vec::new();
+    scope.register_values(module, &mut next_id, &mut scope_errors);
+    let mut errors: Vec<_> = scope_errors.into_iter().map(CheckError::Resolve).collect();
     let mut bindings = Vec::new();
     let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
     collect_bindings(
@@ -353,8 +351,7 @@ pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Ve
                 value_targets.insert(ptr::from_ref(name), target);
             },
         ) {
-            *member = MemberState::Failed(errors.len());
-            errors.push(CheckError::Resolve(error));
+            *member = MemberState::Failed(record_resolve_failure(&mut errors, error));
         }
     }
     let binding_count = bindings.len();
@@ -372,8 +369,7 @@ pub fn check_bindings_all(module: &syntax::Module) -> Result<CheckedBindings, Ve
                 dependencies.push(id);
             }
         }) {
-            binding.state = State::Failed(errors.len());
-            errors.push(CheckError::Resolve(error));
+            binding.state = State::Failed(record_resolve_failure(&mut errors, error));
         }
     }
     let mut checker = Checker {
@@ -456,6 +452,9 @@ fn collect_bindings<'a, 's>(
                 members: declared,
             } => {
                 let id = scope.types[name.as_str()];
+                if skip_type_declaration(scope, name, &mut members[id.0], errors) {
+                    continue;
+                }
                 let parameters = parameters.as_deref().unwrap_or_default();
                 let declared = (|| {
                     Ok(DeclaredMembers {
@@ -476,11 +475,7 @@ fn collect_bindings<'a, 's>(
                 })();
                 members[id.0] = Some(match declared {
                     Ok(declared) => MemberState::Checked(declared),
-                    Err(error) => {
-                        let id = errors.len();
-                        errors.push(CheckError::Resolve(error));
-                        MemberState::Failed(id)
-                    }
+                    Err(error) => MemberState::Failed(record_resolve_failure(errors, error)),
                 });
             }
             syntax::ModuleItem::TypeDefinition {
@@ -490,6 +485,9 @@ fn collect_bindings<'a, 's>(
                 bindings,
             } => {
                 let id = scope.types[name.as_str()];
+                if skip_type_declaration(scope, name, &mut members[id.0], errors) {
+                    continue;
+                }
                 members[id.0] = Some(MemberState::Pending(TypeBody {
                     name,
                     type_parameters: parameters.as_deref().unwrap_or_default(),
@@ -504,22 +502,26 @@ fn collect_bindings<'a, 's>(
                 parameters,
             } => {
                 let parameters = parameters.as_deref().unwrap_or_default();
-                let ValueTarget::Binding(id) = scope.values[name.as_str()] else {
-                    unreachable!("a binding has a binding target");
+                let Some(ValueTarget::Binding(id)) = scope.values.get(name.as_str()).copied()
+                else {
+                    continue;
                 };
+                if id.0 < bindings.len() {
+                    continue;
+                }
                 debug_assert_eq!(id.0, bindings.len());
-                let state = match body {
-                    syntax::BindingBody::Declaration(ty) => {
-                        match resolve_type(ty, parameters, scope, declarations) {
-                            Ok(ty) => State::Declared(ty),
-                            Err(error) => {
-                                let id = errors.len();
-                                errors.push(CheckError::Resolve(error));
-                                State::Failed(id)
+                let state = if let Some(error) = scope.value_errors.get(name.as_str()) {
+                    State::Failed(record_resolve_failure(errors, error.clone()))
+                } else {
+                    match body {
+                        syntax::BindingBody::Declaration(ty) => {
+                            match resolve_type(ty, parameters, scope, declarations) {
+                                Ok(ty) => State::Declared(ty),
+                                Err(error) => State::Failed(record_resolve_failure(errors, error)),
                             }
                         }
+                        syntax::BindingBody::Definition(expr) => State::Pending(expr),
                     }
-                    syntax::BindingBody::Definition(expr) => State::Pending(expr),
                 };
                 bindings.push(Binding {
                     name,
@@ -533,6 +535,43 @@ fn collect_bindings<'a, 's>(
             _ => {}
         }
     }
+}
+
+fn skip_type_declaration(
+    scope: &ModuleScope<'_>,
+    name: &syntax::Identifier,
+    member: &mut Option<MemberState<'_, '_>>,
+    errors: &mut Vec<CheckError>,
+) -> bool {
+    if member.is_some() {
+        return true;
+    }
+    if let Some(error) = scope.type_errors.get(name.as_str()) {
+        *member = Some(MemberState::Failed(record_resolve_failure(
+            errors,
+            error.clone(),
+        )));
+        return true;
+    }
+    false
+}
+
+fn record_resolve_failure(errors: &mut Vec<CheckError>, error: ResolveError) -> usize {
+    let error = CheckError::Resolve(error);
+    if matches!(
+        &error,
+        CheckError::Resolve(
+            ResolveError::DuplicateType { .. }
+                | ResolveError::DuplicateValue { .. }
+                | ResolveError::Unsupported { .. }
+        )
+    ) && let Some(id) = errors.iter().position(|reported| reported == &error)
+    {
+        return id;
+    }
+    let id = errors.len();
+    errors.push(error);
+    id
 }
 
 struct Binding<'a, 's> {
@@ -2158,6 +2197,55 @@ mod diagnostic_tests {
             matches!(&errors[1], CheckError::TypeMismatch { expected, actual, .. }
             if expected == "A" && actual == "B")
         );
+    }
+
+    #[test]
+    fn ambiguous_names_do_not_hide_independent_errors_or_duplicate_their_diagnostics() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             type Duplicate: [] {}
+             type Duplicate: {}
+             a: A b: B
+             repeated = a
+             repeated = b
+             dependent = repeated
+             aliasType: Duplicate
+             constructed = Duplicate()
+             invalid = a: B",
+        )
+        .unwrap();
+        let errors = check_bindings_all(&module).unwrap_err();
+        assert!(matches!(
+            errors.as_slice(),
+            [
+                CheckError::Resolve(ResolveError::DuplicateType { .. }),
+                CheckError::Resolve(ResolveError::DuplicateValue { .. }),
+                CheckError::TypeMismatch { .. }
+            ]
+        ));
+    }
+
+    #[test]
+    fn referring_to_an_unsupported_module_preserves_its_original_diagnostic() {
+        let module = parse_from_str(
+            "module unavailable {}
+             type A: {} a: A
+             imported = unavailable.value
+             declared: unavailable.A
+             bad = a()",
+        )
+        .unwrap();
+        let errors = check_bindings_all(&module).unwrap_err();
+        assert!(matches!(
+            errors.as_slice(),
+            [
+                CheckError::Resolve(ResolveError::Unsupported {
+                    construct: "module declarations",
+                    ..
+                }),
+                CheckError::NotCallable { .. }
+            ]
+        ));
     }
 
     #[test]

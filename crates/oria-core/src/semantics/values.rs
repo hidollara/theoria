@@ -177,14 +177,25 @@ impl<'a> Resolver<'a, '_> {
         match expr {
             syntax::Expr::Name(reference) => {
                 let name = &reference.name;
-                let target = self
-                    .local_value(name.as_str())
-                    .map(ValueTarget::Binding)
-                    .or_else(|| {
-                        self.module
-                            .and_then(|scope| scope.values.get(name.as_str()).copied())
-                    })
-                    .ok_or_else(|| unknown_value(name))?;
+                let target = if let Some(target) = self.local_value(name.as_str()) {
+                    ValueTarget::Binding(target)
+                } else if let Some(scope) = self.module {
+                    if let Some(error) = scope.value_errors.get(name.as_str()) {
+                        return Err(error.clone());
+                    }
+                    match scope.values.get(name.as_str()) {
+                        Some(target) => *target,
+                        None => {
+                            return Err(scope
+                                .module_errors
+                                .get(name.as_str())
+                                .cloned()
+                                .unwrap_or_else(|| unknown_value(name)));
+                        }
+                    }
+                } else {
+                    return Err(unknown_value(name));
+                };
                 self.reference(name, target, references);
             }
             syntax::Expr::Member { base, .. } => self.resolve(base, references)?,
