@@ -1,8 +1,8 @@
 use super::generic::has_parameter;
 use super::inference::intersect;
 use super::{
-    CheckError, Checker, State, Type, TypeTarget, ValueId, ValueTarget, collect_alternatives,
-    is_assignable, same_type,
+    CheckError, Checker, MatchType, State, Type, TypeTarget, ValueId, ValueTarget,
+    collect_alternatives, is_assignable, same_type,
 };
 use crate::syntax::{Expr, Identifier, NameReference};
 use std::{
@@ -19,6 +19,10 @@ enum Term {
     Array(TermId),
     Function(Vec<TermId>, TermId),
     Union(Vec<TermId>),
+    Match {
+        ty: Box<MatchType>,
+        arguments: Option<Vec<Option<TermId>>>,
+    },
 }
 
 struct Requirement {
@@ -56,6 +60,7 @@ struct Constraints<'expr> {
     local_definitions: HashMap<ValueId, Option<&'expr Expr>>,
     array_elements: Vec<TermId>,
     applications: HashMap<*const Identifier, Vec<TermId>>,
+    pending_matches: Vec<TermId>,
     dependency_error: Option<CheckError>,
 }
 
@@ -428,7 +433,25 @@ impl<'expr> Constraints<'expr> {
                         .collect::<Option<_>>()?,
                 )
             }
-            Type::Match(_) => return None,
+            Type::Match(ty) => {
+                let arguments = arguments.map(|arguments| {
+                    arguments
+                        .iter()
+                        .enumerate()
+                        .map(|(index, &argument)| {
+                            ty.references_parameter(&|parameter| parameter == index)
+                                .then_some(argument)
+                        })
+                        .collect()
+                });
+                if arguments.is_some() {
+                    self.pending_matches.push(self.terms.len());
+                }
+                Term::Match {
+                    ty: ty.clone(),
+                    arguments,
+                }
+            }
         };
         Some(self.term(term))
     }
@@ -459,6 +482,11 @@ impl<'expr> Constraints<'expr> {
             Term::Function(parameters, result) => parameters
                 .iter()
                 .chain([result])
+                .any(|&id| self.contains(id, variable)),
+            Term::Match { arguments, .. } => arguments
+                .iter()
+                .flatten()
+                .flatten()
                 .any(|&id| self.contains(id, variable)),
             Term::Variable => false,
             Term::Link(_) => unreachable!("a representative has no link"),
@@ -498,7 +526,8 @@ impl<'expr> Constraints<'expr> {
                     equalities.extend(left.iter().copied().zip(right.iter().copied()));
                     equalities.push((*a, *b));
                 }
-                (Term::Union(_), _) | (_, Term::Union(_)) => {
+                (Term::Union(_) | Term::Match { .. }, _)
+                | (_, Term::Union(_) | Term::Match { .. }) => {
                     match (self.concrete_type(left), self.concrete_type(right)) {
                         (Some(left), Some(right)) if same_type(&left, &right) => {}
                         (Some(_), Some(_)) => return None,
@@ -512,6 +541,7 @@ impl<'expr> Constraints<'expr> {
     }
 
     fn step(&mut self, root: TermId) -> SolveStep {
+        let resolved_match = self.resolve_matches();
         let equalities = std::mem::take(&mut self.equalities);
         let mut linked = false;
         let Some(unresolved) = self.solve_equalities(equalities, |_| linked = true) else {
@@ -520,7 +550,9 @@ impl<'expr> Constraints<'expr> {
         if self.requirements.is_empty() && unresolved.is_empty() {
             return match self.solution(root) {
                 Some(solution) => SolveStep::Solved(solution),
-                None => SolveStep::Pending { changed: false },
+                None => SolveStep::Pending {
+                    changed: linked || resolved_match,
+                },
             };
         }
 
@@ -539,13 +571,50 @@ impl<'expr> Constraints<'expr> {
             return SolveStep::Conflict;
         }
 
-        let changed = linked
+        let changed = resolved_match
+            || linked
             || pending.len() != count
             || self.add_bound_equalities(&pending)
             || self.add_residual_equalities(&pending, &unresolved);
         self.requirements = pending;
         self.equalities.extend(unresolved);
         SolveStep::Pending { changed }
+    }
+
+    fn resolve_matches(&mut self) -> bool {
+        let mut pending = std::mem::take(&mut self.pending_matches);
+        let count = pending.len();
+        pending.retain(|&id| {
+            let Term::Match {
+                ty,
+                arguments: Some(arguments),
+            } = &self.terms[id]
+            else {
+                unreachable!("only matches awaiting type arguments are pending");
+            };
+            let substitutions = arguments
+                .iter()
+                .enumerate()
+                .map(|(index, argument)| match argument {
+                    Some(id) => self.concrete_type(*id),
+                    None => Some(Type::Named {
+                        target: TypeTarget::Parameter(index),
+                        arguments: vec![],
+                    }),
+                })
+                .collect::<Option<Vec<_>>>();
+            let Some(substitutions) = substitutions else {
+                return true;
+            };
+            let ty = ty.substitute(&substitutions);
+            let resolved = self
+                .type_term(&ty, None)
+                .expect("a resolved match type is representable");
+            self.terms[id] = Term::Link(resolved);
+            false
+        });
+        self.pending_matches = pending;
+        self.pending_matches.len() != count
     }
 
     fn satisfy(&mut self, requirement: &Requirement) -> RequirementState {
@@ -570,7 +639,7 @@ impl<'expr> Constraints<'expr> {
         }
         if let Term::Union(alternatives) = &self.terms[required] {
             if self.concrete_type(required).is_none()
-                || matches!(self.terms[actual], Term::Union(_))
+                || matches!(self.terms[actual], Term::Union(_) | Term::Match { .. })
             {
                 return RequirementState::Pending;
             }
@@ -590,8 +659,8 @@ impl<'expr> Constraints<'expr> {
             }
             return RequirementState::Pending;
         }
-        if matches!(self.terms[actual], Term::Variable)
-            || matches!(self.terms[required], Term::Variable)
+        if matches!(self.terms[actual], Term::Variable | Term::Match { .. })
+            || matches!(self.terms[required], Term::Variable | Term::Match { .. })
         {
             return RequirementState::Pending;
         }
@@ -808,6 +877,13 @@ impl<'expr> Constraints<'expr> {
                     .map(|&id| self.concrete_type(id))
                     .collect::<Option<_>>()?,
             ),
+            Term::Match {
+                ty,
+                arguments: None,
+            } => Type::Match(ty.clone()),
+            Term::Match {
+                arguments: Some(_), ..
+            } => return None,
             Term::Variable => return None,
             Term::Link(_) => unreachable!("a representative has no link"),
         })
@@ -940,6 +1016,39 @@ mod tests {
         .unwrap();
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[5].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_specialized_match_result_can_resolve_another_generic_call() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type Z: {}
+             ab: A | B
+             expected: Z | B
+             toZ: [A] Z
+             id<T>: [T] T
+             apply<I, O>: [[I] O, I] O
+             mapA<T> = [value: T] ?(value)[[hit: A] toZ(hit), [rest] rest]
+             value = apply(id<_>, mapA(ab))",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[6].ty(), checked.bindings[1].ty());
+    }
+
+    #[test]
+    fn a_required_match_result_does_not_choose_the_input_type() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type Z: {}
+             toZ: [A] Z
+             make<T>: [] T
+             mapA<T> = [value: T] ?(value)[[hit: A] toZ(hit), [rest] rest]
+             value = mapA(make()): B",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { parameter, .. }) if parameter.as_ref() == "T"
+        ));
     }
 
     #[test]
