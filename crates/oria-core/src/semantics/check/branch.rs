@@ -131,6 +131,7 @@ fn input_regions(inputs: &[Type]) -> Vec<InputRegion> {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct MatchCoverage {
     inputs: Vec<Type>,
     patterns: Vec<Pattern>,

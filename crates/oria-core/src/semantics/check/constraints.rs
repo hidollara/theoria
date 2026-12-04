@@ -8,7 +8,7 @@ use super::{
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ptr,
 };
 
@@ -52,16 +52,27 @@ struct Requirement {
     expression: Option<*const Expr>,
 }
 
+#[derive(Clone)]
 enum Operation<'expr> {
+    Definition {
+        id: ValueId,
+        reference: &'expr NameReference,
+        called: bool,
+    },
+    Projection(DefinitionTerm),
     Branch(&'expr [Lambda], ExprUse),
     Project {
         coverage: Option<Box<MatchCoverage>>,
         present: Vec<bool>,
     },
     Local {
-        plan: Option<Box<Constraints<'expr>>>,
+        plan: Box<Constraints<'expr>>,
+        probe: Option<Box<ConstraintWork<'expr>>>,
+        capture_types: HashSet<TermId>,
         root: TermId,
         type_parameters: Vec<&'expr crate::syntax::TypeParameter>,
+        captures_bound: bool,
+        enclosing: usize,
     },
     LocalApplication {
         reference: &'expr NameReference,
@@ -72,6 +83,7 @@ enum Operation<'expr> {
     Call(&'expr [Expr]),
 }
 
+#[derive(Clone)]
 struct PendingOperation<'expr> {
     result: TermId,
     operation: Operation<'expr>,
@@ -109,9 +121,12 @@ struct Bounds {
     upper: Vec<Type>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Constraints<'expr> {
     terms: Vec<Term>,
+    defer_definitions: bool,
+    projections: HashMap<DefinitionTerm, TermId>,
+    projection_sources: HashMap<TermId, DefinitionTerm>,
     frozen_terms: usize,
     equalities: Vec<(TermId, TermId)>,
     requirements: Vec<Requirement>,
@@ -143,14 +158,98 @@ pub(super) struct BindingSolution {
     pub(super) lambda_parameters: HashMap<*const Lambda, Vec<Type>>,
 }
 
+#[derive(Clone)]
 pub(super) struct ConstraintWork<'a> {
     constraints: Constraints<'a>,
     root: TermId,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct DefinitionTerm {
+    binding: ValueId,
+    term: TermId,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SignatureTerm {
+    Known(Type),
+    Alias(DefinitionTerm),
+    Array(TermId),
+    Function(Vec<TermId>, TermId),
+    Named(TypeTarget, Vec<TermId>),
+    Union(Vec<TermId>),
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct Signature {
+    root: TermId,
+    pub(super) known: Option<Type>,
+    terms: HashMap<TermId, SignatureTerm>,
+}
+
 impl<'a> ConstraintWork<'a> {
     pub(super) fn step(&mut self, checker: &mut Checker<'a, '_>) -> Result<SolveStep, CheckError> {
         self.constraints.step(checker, self.root)
+    }
+
+    pub(super) fn signature(&self, binding: ValueId) -> Signature {
+        let mut signature = Signature {
+            root: self.root,
+            known: self.constraints.concrete_type(self.root),
+            terms: HashMap::new(),
+        };
+        let mut pending = vec![self.root];
+        while let Some(term) = pending.pop() {
+            if signature.terms.contains_key(&term) {
+                continue;
+            }
+            let mut representative = term;
+            let source = loop {
+                if let Some(&source) = self.constraints.projection_sources.get(&representative) {
+                    break Some(source);
+                }
+                match self.constraints.terms[representative] {
+                    Term::Link(next) => representative = next,
+                    _ => break None,
+                }
+            };
+            let shape = if let Some(source) = source {
+                SignatureTerm::Alias(source)
+            } else if representative != term {
+                pending.push(representative);
+                SignatureTerm::Alias(DefinitionTerm {
+                    binding,
+                    term: representative,
+                })
+            } else {
+                match &self.constraints.terms[term] {
+                    Term::Array(element) => {
+                        pending.push(*element);
+                        SignatureTerm::Array(*element)
+                    }
+                    Term::Function(parameters, result) => {
+                        pending.extend(parameters);
+                        pending.push(*result);
+                        SignatureTerm::Function(parameters.clone(), *result)
+                    }
+                    Term::Named(target, arguments) => {
+                        pending.extend(arguments);
+                        SignatureTerm::Named(*target, arguments.clone())
+                    }
+                    Term::Union(arms) => {
+                        pending.extend(arms);
+                        SignatureTerm::Union(arms.clone())
+                    }
+                    Term::Match {
+                        ty,
+                        arguments: None,
+                    } => SignatureTerm::Known(Type::Match(ty.clone())),
+                    _ => continue,
+                }
+            };
+            signature.terms.insert(term, shape);
+        }
+        signature
     }
 }
 
@@ -196,7 +295,7 @@ impl<'a> Checker<'a, '_> {
         expr: &'a Expr,
         expected: Option<&Type>,
     ) -> Result<Option<BindingSolution>, CheckError> {
-        let Some(work) = self.prepare_expression_constraints(expr, expected)? else {
+        let Some(work) = self.prepare_expression_constraints(expr, expected, false)? else {
             return Ok(None);
         };
         solve_to_completion(self, work.constraints, work.root)
@@ -206,11 +305,15 @@ impl<'a> Checker<'a, '_> {
         &mut self,
         expr: &'a Expr,
         expected: Option<&Type>,
+        defer_definitions: bool,
     ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
         if !self.parameter_requirements.is_empty() {
             return Ok(None);
         }
-        let mut constraints = Constraints::default();
+        let mut constraints = Constraints {
+            defer_definitions,
+            ..Constraints::default()
+        };
         let usage = if expected.is_some() {
             ExprUse::Expected
         } else {
@@ -465,6 +568,14 @@ impl<'expr> Constraints<'expr> {
                 unreachable!("an operation awaiting input types has a pending result");
             };
             let result = match &mut pending.operation {
+                Operation::Definition {
+                    id,
+                    reference,
+                    called,
+                } => self.definition_reference(checker, *id, reference, *called)?,
+                Operation::Projection(source) => {
+                    self.resolve_projection(checker, *source, pending.result)?
+                }
                 Operation::Branch(branches, usage) => match self.branch_inputs(terms) {
                     Some(inputs) => {
                         Some(self.collect_branch_results(checker, &inputs, branches, *usage)?)
@@ -489,30 +600,78 @@ impl<'expr> Constraints<'expr> {
                 }
                 Operation::Local {
                     plan,
+                    probe,
+                    capture_types,
                     root,
                     type_parameters,
+                    captures_bound,
+                    enclosing,
                 } => {
-                    if let Some(captures) = self.branch_inputs(terms) {
-                        let mut plan = *plan.take().expect("a pending local definition has a plan");
+                    if !*captures_bound {
+                        let Some(captures) = self.branch_inputs(terms) else {
+                            if let Some(work) = probe.as_mut() {
+                                std::mem::swap(&mut checker.type_parameters, type_parameters);
+                                let previous_failure = checker.propagated_failure;
+                                let step = work.step(checker);
+                                checker.propagated_failure = previous_failure;
+                                std::mem::swap(&mut checker.type_parameters, type_parameters);
+                                if let Ok(SolveStep::Pending { .. } | SolveStep::Solved(_)) = &step
+                                {
+                                    changed |=
+                                        matches!(step, Ok(SolveStep::Pending { changed: true }));
+                                    let inferred: Vec<_> = terms
+                                        .iter()
+                                        .copied()
+                                        .filter(|term| !capture_types.contains(term))
+                                        .filter_map(|term| {
+                                            Some((term, work.constraints.concrete_type(term)?))
+                                        })
+                                        .collect();
+                                    for (actual, inferred) in inferred {
+                                        capture_types.insert(actual);
+                                        if !has_parameter(&inferred, *enclosing)
+                                            && let Some(expected) = self.type_term(&inferred, None)
+                                        {
+                                            self.requirements.push(Requirement {
+                                                actual,
+                                                expected,
+                                                expression: None,
+                                            });
+                                            changed = true;
+                                        }
+                                    }
+                                }
+                                if !matches!(step, Ok(SolveStep::Pending { .. })) {
+                                    *probe = None;
+                                }
+                            }
+                            self.pending_operations.push(pending);
+                            continue;
+                        };
                         for (&captured, ty) in terms.iter().zip(captures) {
                             let term = plan.type_term(&ty, None)?;
                             plan.terms[captured] = Term::Link(term);
                         }
-                        let enclosing = std::mem::replace(
-                            &mut checker.type_parameters,
-                            std::mem::take(type_parameters),
-                        );
-                        let solution = solve_to_completion(checker, plan, *root);
-                        checker.type_parameters = enclosing;
-                        match solution {
-                            Ok(solution) => Some(self.type_term(&solution?.ty, None)?),
-                            Err(error) => {
-                                self.dependency_error = Some(error);
-                                return None;
-                            }
+                        *captures_bound = true;
+                        changed = true;
+                    }
+                    *probe = None;
+                    std::mem::swap(&mut checker.type_parameters, type_parameters);
+                    let step = plan.step(checker, *root);
+                    std::mem::swap(&mut checker.type_parameters, type_parameters);
+                    match step {
+                        Ok(SolveStep::Solved(solution)) => {
+                            Some(self.type_term(&solution.ty, None)?)
                         }
-                    } else {
-                        None
+                        Ok(SolveStep::Pending { changed: progress }) => {
+                            changed |= progress;
+                            None
+                        }
+                        Ok(SolveStep::Conflict | SolveStep::Unsupported) => return None,
+                        Err(error) => {
+                            self.dependency_error = Some(error);
+                            return None;
+                        }
                     }
                 }
                 Operation::LocalApplication {
@@ -557,6 +716,126 @@ impl<'expr> Constraints<'expr> {
             }
         }
         Some(changed)
+    }
+
+    fn definition_reference(
+        &mut self,
+        checker: &mut Checker<'expr, '_>,
+        id: ValueId,
+        reference: &'expr NameReference,
+        called: bool,
+    ) -> Option<Option<TermId>> {
+        let binding = &checker.bindings[id.0];
+        let known = match &binding.state {
+            State::Declared(ty) => Some(ty),
+            State::Checked(expr) => Some(&expr.ty),
+            State::Failed(failure) => {
+                self.dependency_error = Some(checker.propagate_failure(*failure));
+                return None;
+            }
+            _ => checker.signatures[id.0]
+                .as_ref()
+                .and_then(|signature| signature.known.as_ref()),
+        };
+        if let Some(ty) = known {
+            return self
+                .reference_type(
+                    checker,
+                    reference,
+                    ty,
+                    vec![],
+                    binding.parameters.len(),
+                    called,
+                )
+                .map(Some);
+        }
+        if binding.parameters.is_empty()
+            && reference.type_arguments.is_none()
+            && let Some(signature) = &checker.signatures[id.0]
+        {
+            let source = DefinitionTerm {
+                binding: id,
+                term: signature.root,
+            };
+            return Some(Some(self.projection(source)));
+        }
+        Some(None)
+    }
+
+    fn projection(&mut self, source: DefinitionTerm) -> TermId {
+        if let Some(&term) = self.projections.get(&source) {
+            return term;
+        }
+        let term = self.defer(vec![], Operation::Projection(source));
+        self.projections.insert(source, term);
+        self.projection_sources.insert(term, source);
+        term
+    }
+
+    fn resolve_projection(
+        &mut self,
+        checker: &mut Checker<'expr, '_>,
+        mut source: DefinitionTerm,
+        result: TermId,
+    ) -> Option<Option<TermId>> {
+        let mut aliases = HashSet::new();
+        let shape = loop {
+            if let State::Failed(failure) = checker.bindings[source.binding.0].state {
+                self.dependency_error = Some(checker.propagate_failure(failure));
+                return None;
+            }
+            let Some(term) = checker.signatures[source.binding.0]
+                .as_ref()
+                .and_then(|signature| signature.terms.get(&source.term))
+            else {
+                return Some(None);
+            };
+            let SignatureTerm::Alias(target) = term else {
+                break term;
+            };
+            if !aliases.insert(source) {
+                return Some(None);
+            }
+            source = *target;
+        };
+
+        // A recursive type can reach its own projection through one or more definitions.
+        // Its unresolved edge stays pending, so the library can report it at a fixed point.
+        let mut child = |term| {
+            let term = self.projection(DefinitionTerm {
+                binding: source.binding,
+                term,
+            });
+            (!self.contains(term, result)).then_some(term)
+        };
+        let shape = match shape {
+            SignatureTerm::Known(ty) => return self.type_term(ty, None).map(Some),
+            SignatureTerm::Alias(_) => unreachable!("aliases were resolved above"),
+            SignatureTerm::Array(element) => child(*element).map(Term::Array),
+            SignatureTerm::Function(parameters, returns) => {
+                let parameters = parameters
+                    .iter()
+                    .copied()
+                    .map(&mut child)
+                    .collect::<Option<_>>();
+                parameters
+                    .zip(child(*returns))
+                    .map(|(parameters, returns)| Term::Function(parameters, returns))
+            }
+            SignatureTerm::Named(target, arguments) => arguments
+                .iter()
+                .copied()
+                .map(child)
+                .collect::<Option<_>>()
+                .map(|arguments| Term::Named(*target, arguments)),
+            SignatureTerm::Union(arms) => arms
+                .iter()
+                .copied()
+                .map(child)
+                .collect::<Option<_>>()
+                .map(Term::Union),
+        };
+        Some(shape.map(|term| self.term(term)))
     }
 
     fn defer(&mut self, dependencies: Vec<TermId>, operation: Operation<'expr>) -> TermId {
@@ -689,52 +968,26 @@ impl<'expr> Constraints<'expr> {
             self.local_definitions = definitions;
             self.local_schemes = schemes;
             let captures = isolated.unresolved_captures(ty);
-            if !captures.is_empty() {
-                if let Some(requirements) = isolated.capture_requirements(checker, ty, &captures) {
-                    for (&actual, requirement) in captures.iter().zip(requirements) {
-                        if !has_parameter(&requirement, definition.enclosing)
-                            && let Some(expected) = self.type_term(&requirement, None)
-                        {
-                            self.requirements.push(Requirement {
-                                actual,
-                                expected,
-                                expression: None,
-                            });
-                        }
-                    }
-                }
-                let type_parameters = std::mem::replace(&mut checker.type_parameters, enclosing);
-                ty = self.defer(
-                    captures,
-                    Operation::Local {
-                        plan: Some(Box::new(isolated)),
-                        root: ty,
-                        type_parameters,
-                    },
-                );
-                self.local_values.insert(id, ty);
-                if !parameters.is_empty() {
-                    self.local_schemes.insert(
-                        id,
-                        LocalScheme {
-                            signature: ty,
-                            enclosing: definition.enclosing,
-                            parameters: parameters.len(),
-                        },
-                    );
-                }
-                return Some(ty);
-            }
-            let result = solve_to_completion(checker, isolated, ty);
-            checker.type_parameters = enclosing;
-            let result = match result {
-                Ok(solution) => solution?,
-                Err(error) => {
-                    self.dependency_error = Some(error);
-                    return None;
-                }
-            };
-            ty = self.type_term(&result.ty, None)?;
+            let probe = (!captures.is_empty()).then(|| {
+                let mut constraints = isolated.clone();
+                constraints.frozen_terms = 0;
+                constraints.scope_parameters.clone_from(&captures);
+                let root = constraints.term(Term::Function(captures.clone(), ty));
+                Box::new(ConstraintWork { constraints, root })
+            });
+            let type_parameters = std::mem::replace(&mut checker.type_parameters, enclosing);
+            ty = self.defer(
+                captures,
+                Operation::Local {
+                    plan: Box::new(isolated),
+                    probe,
+                    capture_types: HashSet::new(),
+                    root: ty,
+                    type_parameters,
+                    captures_bound: false,
+                    enclosing: definition.enclosing,
+                },
+            );
             if !parameters.is_empty() {
                 self.local_schemes.insert(
                     id,
@@ -750,33 +1003,6 @@ impl<'expr> Constraints<'expr> {
         }
         self.local_values.insert(id, ty);
         Some(ty)
-    }
-
-    fn capture_requirements(
-        &self,
-        checker: &mut Checker<'expr, '_>,
-        result: TermId,
-        captures: &[TermId],
-    ) -> Option<Vec<Type>> {
-        if !self.pending_operations.is_empty() {
-            return None;
-        }
-        let mut probe = Self {
-            terms: self.terms.clone(),
-            equalities: self.equalities.clone(),
-            requirements: self.requirements.clone(),
-            scope_parameters: captures.to_vec(),
-            lambda_parameters: self.lambda_parameters.clone(),
-            applications: self.applications.clone(),
-            array_items: self.array_items.clone(),
-            pending_matches: self.pending_matches.clone(),
-            ..Self::default()
-        };
-        let root = probe.term(Term::Function(captures.to_vec(), result));
-        match solve_to_completion(checker, probe, root).ok()??.ty {
-            Type::Function { parameters, .. } => Some(parameters),
-            _ => unreachable!("capture requirements were collected as a signature"),
-        }
     }
 
     fn unresolved_captures(&self, root: TermId) -> Vec<TermId> {
@@ -836,8 +1062,11 @@ impl<'expr> Constraints<'expr> {
             }
             outside
         });
-        Self {
+        let isolated = Self {
             terms: self.terms.clone(),
+            defer_definitions: self.defer_definitions,
+            projections: self.projections.clone(),
+            projection_sources: self.projection_sources.clone(),
             frozen_terms: start.terms,
             equalities: self.equalities.split_off(start.equalities),
             requirements: self.requirements.split_off(start.requirements),
@@ -850,7 +1079,11 @@ impl<'expr> Constraints<'expr> {
             pending_matches: self.pending_matches.split_off(start.matches),
             pending_operations: self.pending_operations.split_off(start.operations),
             ..Self::default()
-        }
+        };
+        self.projections.retain(|_, term| *term < start.terms);
+        self.projection_sources
+            .retain(|&term, _| term < start.terms);
+        isolated
     }
 
     fn reference(
@@ -909,6 +1142,23 @@ impl<'expr> Constraints<'expr> {
             .any(|parameter| !parameter.bounds.is_empty())
         {
             return None;
+        }
+        if let State::Failed(failure) = binding.state {
+            self.dependency_error = Some(checker.propagate_failure(failure));
+            return None;
+        }
+        if self.defer_definitions
+            && id.0 < checker.bindings.len()
+            && matches!(binding.state, State::Pending(_) | State::Inferring)
+        {
+            return Some(self.defer(
+                vec![],
+                Operation::Definition {
+                    id,
+                    reference,
+                    called,
+                },
+            ));
         }
         if matches!(binding.state, State::Pending(_))
             && let Err(error) = checker.infer_binding(id, reference.name.cursor)
