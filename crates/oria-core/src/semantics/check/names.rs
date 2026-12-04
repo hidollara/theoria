@@ -1,9 +1,9 @@
 use super::super::{
-    ModuleScope, ResolveError, TypeDeclaration, ValueId, resolve_type,
+    ModuleScope, ResolveError, Type, TypeDeclaration, ValueId, resolve_type, resolve_type_with,
     values::{ValueTarget, resolve_definition, resolve_type_body},
 };
 use super::members::{DeclaredMembers, MemberState, TypeBody, collect_members};
-use super::{Binding, CheckError, LibraryDiagnostic, State};
+use super::{Binding, CheckError, Checker, LibraryDiagnostic, State};
 use crate::syntax;
 use std::{collections::HashMap, ops::Range, ptr};
 
@@ -17,15 +17,17 @@ pub(super) struct ResolvedDefinitions<'a, 's> {
     pub(super) bindings: Vec<Binding<'a, 's>>,
     pub(super) members: Vec<Option<MemberState<'a, 's>>>,
     pub(super) module_bindings: Vec<Range<usize>>,
-    pub(super) targets: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
+    pub(super) targets: ValueTargets<'a>,
     pub(super) dependencies: Vec<Vec<ValueId>>,
     pub(super) constructor_ids_start: usize,
     pub(super) errors: Vec<LibraryDiagnostic>,
 }
 
-impl<'a> Declarations<'a> {
-    pub(super) fn initial_scope(&self) -> Option<&ModuleScope<'a>> {
-        self.scopes.first()
+pub(super) struct ValueTargets<'a>(HashMap<*const syntax::Identifier, ValueTarget<'a>>);
+
+impl<'a> ValueTargets<'a> {
+    pub(super) fn get(&self, name: &syntax::Identifier) -> Option<ValueTarget<'a>> {
+        self.0.get(&ptr::from_ref(name)).copied()
     }
 }
 
@@ -131,7 +133,7 @@ pub(super) fn resolve_definitions<'a, 's>(
         bindings,
         members,
         module_bindings,
-        targets: value_targets,
+        targets: ValueTargets(value_targets),
         dependencies,
         constructor_ids_start: next_id,
         errors,
@@ -289,4 +291,38 @@ fn record_resolve_failure(
     let id = errors.len();
     errors.push(LibraryDiagnostic { module, error });
     id
+}
+
+impl Checker<'_, '_> {
+    pub(super) fn resolve_annotation(&self, ty: &syntax::Type) -> Result<Type, CheckError> {
+        resolve_type_with(
+            ty,
+            &|name| {
+                self.type_parameters
+                    .iter()
+                    .rposition(|parameter| parameter.name.as_str() == name)
+            },
+            self.scope,
+            self.declarations,
+        )
+        .map_err(CheckError::Resolve)
+    }
+
+    pub(super) fn lambda_annotations(
+        &self,
+        lambda: &syntax::Lambda,
+    ) -> Result<Vec<Option<Type>>, CheckError> {
+        lambda
+            .parameters
+            .iter()
+            .map(|parameter| {
+                parameter
+                    .item
+                    .ty
+                    .as_ref()
+                    .map(|ty| self.resolve_annotation(ty))
+                    .transpose()
+            })
+            .collect()
+    }
 }

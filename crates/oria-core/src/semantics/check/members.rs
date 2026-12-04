@@ -1,6 +1,7 @@
+use super::constraints::ApplicationTypes;
+use super::solve::DefinitionResult;
 use super::{
-    ApplicationTypes, BindingSolution, CheckError, Checker, Definition, ExprKind, LocalBinding,
-    TypedExpr,
+    CheckError, Checker, Definition, ExprKind, LocalBinding, TypedExpr,
     generic::{CallTypeParameters, substitute},
     upper_bound,
 };
@@ -38,8 +39,7 @@ pub(super) struct DeclaredMembers {
 pub(super) struct TypeCandidates {
     pub(super) constructor: Option<Vec<Type>>,
     pub(super) members: Vec<Option<MemberDeclaration>>,
-    pub(super) solution: Option<BindingSolution>,
-    pub(super) diagnostic_applications: ApplicationTypes,
+    pub(super) result: Option<DefinitionResult>,
 }
 
 impl TypeCandidates {
@@ -231,14 +231,14 @@ impl<'a, 's> Checker<'a, 's> {
             body.type_parameters.iter().collect(),
         );
         let previous_failure = self.propagated_failure.take();
-        let previous_solution = std::mem::replace(
-            &mut self.binding_solution,
-            self.type_candidates[owner.0].solution.take(),
-        );
-        let previous_applications = std::mem::replace(
-            &mut self.diagnostic_applications,
-            std::mem::take(&mut self.type_candidates[owner.0].diagnostic_applications),
-        );
+        let (solution, applications) = match self.type_candidates[owner.0].result.take() {
+            Some(DefinitionResult::Solved(solution)) => (Some(solution), ApplicationTypes::new()),
+            Some(DefinitionResult::Unresolved(applications)) => (None, applications),
+            None => (None, ApplicationTypes::new()),
+        };
+        let previous_solution = std::mem::replace(&mut self.binding_solution, solution);
+        let previous_applications =
+            std::mem::replace(&mut self.diagnostic_applications, applications);
         let checked = self.check_type_body(owner, body).and_then(|members| {
             if self.binding_solution.is_some() {
                 Ok(members)

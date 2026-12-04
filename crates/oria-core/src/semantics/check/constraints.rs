@@ -1,11 +1,11 @@
 use super::branch::MatchCoverage;
 use super::generic::has_parameter;
 use super::inference::intersect;
-use super::members::constructed_type;
+use super::members::{TypeBody, constructed_type};
+use super::solve::unresolved_cycle;
 use super::{
-    CheckError, Checker, MatchType, MemberState, State, Type, TypeBody, TypeTarget, ValueId,
-    ValueTarget, collect_alternatives, contains_match_type, is_assignable, same_type,
-    unresolved_cycle, upper_bound,
+    CheckError, Checker, MatchType, MemberState, State, Type, TypeTarget, ValueId, ValueTarget,
+    collect_alternatives, contains_match_type, is_assignable, same_type, upper_bound,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -1227,8 +1227,11 @@ impl<'expr> Constraints<'expr> {
         reference: &'expr NameReference,
         called: bool,
     ) -> Option<TermId> {
-        let key = ptr::from_ref(&reference.name);
-        let id = match checker.value_targets[&key] {
+        let id = match checker
+            .value_targets
+            .get(&reference.name)
+            .expect("the value name was resolved")
+        {
             ValueTarget::Binding(id) => id,
             ValueTarget::Constructor(owner, parameters) => {
                 if self.constructor_ready(checker, owner) {

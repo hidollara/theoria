@@ -1,6 +1,7 @@
 use super::constraints::{union_remainder, union_type};
+use super::expression::expression_cursor;
 use super::{
-    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, collect_alternatives, expression_cursor,
+    CheckError, Checker, ExprKind, TypedExpr, ValueTarget, collect_alternatives,
     inference::intersect, is_assignable, same_type, upper_bound,
 };
 use crate::{
@@ -101,25 +102,28 @@ impl<'a> Checker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        let (target, parameters, enclosing) =
-            match self.value_targets[&ptr::from_ref(&reference.name)] {
-                ValueTarget::Binding(id)
-                    if self
-                        .binding(id)
-                        .is_some_and(|binding| !binding.parameters.is_empty()) =>
-                {
-                    self.generic_reference(id, cursor)?
-                }
-                ValueTarget::Binding(_) => {
-                    return Err(CheckError::Unsupported {
-                        construct: "type arguments on a non-generic value",
-                        cursor,
-                    });
-                }
-                ValueTarget::Constructor(id, parameters) => {
-                    (self.constructor(id, parameters, cursor)?, parameters, 0)
-                }
-            };
+        let (target, parameters, enclosing) = match self
+            .value_targets
+            .get(&reference.name)
+            .expect("the value name was resolved")
+        {
+            ValueTarget::Binding(id)
+                if self
+                    .binding(id)
+                    .is_some_and(|binding| !binding.parameters.is_empty()) =>
+            {
+                self.generic_reference(id, cursor)?
+            }
+            ValueTarget::Binding(_) => {
+                return Err(CheckError::Unsupported {
+                    construct: "type arguments on a non-generic value",
+                    cursor,
+                });
+            }
+            ValueTarget::Constructor(id, parameters) => {
+                (self.constructor(id, parameters, cursor)?, parameters, 0)
+            }
+        };
         let enclosing = enclosing_arguments(enclosing);
         let type_arguments = self.specialize_type_arguments(
             reference,

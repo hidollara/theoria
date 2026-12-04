@@ -1,5 +1,6 @@
+use super::expression::expression_cursor;
 use super::{
-    CheckError, Checker, ExprKind, Type, TypedExpr, collect_alternatives, expression_cursor,
+    CheckError, Checker, ExprKind, Type, TypedExpr, collect_alternatives,
     generic::{has_parameter, references_parameter, substitute},
     is_assignable, same_type,
 };
