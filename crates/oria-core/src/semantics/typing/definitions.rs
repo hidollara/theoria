@@ -1,4 +1,4 @@
-use super::super::resolve::definitions::{TypeBody, constructor_id};
+use super::super::resolve::{TypeBody, constructor_id};
 use super::super::{Type, TypeId, ValueId};
 use super::constraints::{ApplicationTypes, BindingSolution, ConstraintWork, SolveStep};
 use super::members::{MemberState, TypeCandidates};

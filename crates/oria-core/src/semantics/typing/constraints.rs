@@ -1,7 +1,7 @@
 use super::super::types::MatchType;
 mod solver;
 
-use super::super::resolve::definitions::TypeBody;
+use super::super::resolve::TypeBody;
 use super::super::values::ValueTarget;
 use super::branch::MatchCoverage;
 use super::constraint_context::ConstraintContext;

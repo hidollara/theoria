@@ -1,4 +1,4 @@
-use super::super::resolve::definitions::TypeBody;
+use super::super::resolve::TypeBody;
 use super::super::typed::{CheckedMembers, CheckedTypeDefinition, MemberDeclaration, MemberId};
 use super::constraints::ApplicationTypes;
 use super::definitions::DefinitionResult;

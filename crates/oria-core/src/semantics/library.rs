@@ -1,4 +1,4 @@
-use super::resolve::definitions::resolve_module;
+use super::resolve::resolve_module;
 use super::typed::{
     CheckedBinding, CheckedBindingBody, CheckedMembers, CheckedTypeDefinition, MemberDeclaration,
     MemberId,

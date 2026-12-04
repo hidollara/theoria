@@ -11,10 +11,8 @@ use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 use self::members::{MemberState, TypeCandidates};
 use super::resolve::{
-    ModuleScope,
-    definitions::{
-        ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope, ValueTargets,
-    },
+    ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope,
+    ValueTargets,
 };
 use super::typed::{
     CheckedBinding, CheckedBindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration,
