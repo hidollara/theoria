@@ -131,6 +131,24 @@ fn input_regions(inputs: &[Type]) -> Vec<InputRegion> {
     }
 }
 
+pub(super) fn concrete_branch_parameters(
+    inputs: &[Type],
+    patterns: &[Pattern],
+) -> Option<Vec<Option<Vec<Type>>>> {
+    if has_generic_patterns(inputs, patterns) {
+        return None;
+    }
+    let mut remaining = input_regions(inputs);
+    let parameters = patterns
+        .iter()
+        .map(|pattern| {
+            match_regions(&mut remaining, pattern)
+                .map(|region| region.into_iter().map(union).collect())
+        })
+        .collect();
+    remaining.is_empty().then_some(parameters)
+}
+
 impl<'a> Checker<'a, '_> {
     pub(super) fn infer_match(
         &mut self,

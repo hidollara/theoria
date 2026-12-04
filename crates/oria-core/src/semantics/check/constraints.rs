@@ -1,10 +1,11 @@
+use super::branch::concrete_branch_parameters;
 use super::generic::has_parameter;
 use super::inference::intersect;
 use super::{
     CheckError, Checker, MatchType, State, Type, TypeTarget, ValueId, ValueTarget,
     collect_alternatives, is_assignable, same_type,
 };
-use crate::syntax::{Expr, Identifier, NameReference};
+use crate::syntax::{Expr, Identifier, Lambda, NameReference};
 use std::{
     collections::{BTreeMap, HashMap},
     ptr,
@@ -201,6 +202,10 @@ impl<'expr> Constraints<'expr> {
                 let callee = self.expression(checker, callee, true)?;
                 self.call(checker, callee, arguments)
             }
+            Expr::Match {
+                arguments,
+                branches,
+            } => self.match_expression(checker, arguments, branches),
             Expr::Array(items) if !items.is_empty() => self.array(checker, items, false),
             Expr::Ascribed { expr, ty } => {
                 let expected = self.type_term(&checker.resolve_annotation(ty).ok()?, None)?;
@@ -221,6 +226,47 @@ impl<'expr> Constraints<'expr> {
                 Some(expected)
             }
             _ => None,
+        }
+    }
+
+    fn match_expression(
+        &mut self,
+        checker: &mut Checker<'_, '_>,
+        arguments: &'expr [Expr],
+        branches: &'expr [Lambda],
+    ) -> Option<TermId> {
+        let inputs = arguments
+            .iter()
+            .map(|argument| {
+                let term = self.expression(checker, argument, false)?;
+                self.concrete_type(term)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let patterns = branches
+            .iter()
+            .map(|branch| {
+                if branch.parameters.len() != inputs.len() {
+                    return None;
+                }
+                checker.lambda_annotations(branch).ok()
+            })
+            .collect::<Option<Vec<_>>>()?;
+        let parameter_types = concrete_branch_parameters(&inputs, &patterns)?;
+        let mut results = Vec::new();
+        for (branch, parameters) in branches.iter().zip(parameter_types) {
+            let Some(parameters) = parameters else {
+                continue;
+            };
+            for (parameter, ty) in branch.parameters.iter().zip(parameters) {
+                let term = self.type_term(&ty, None)?;
+                self.local_values
+                    .insert(checker.local_id(&parameter.item.name), term);
+            }
+            results.push(self.expression(checker, &branch.body, false)?);
+        }
+        match results.as_slice() {
+            [result] => Some(*result),
+            _ => Some(self.term(Term::Union(results))),
         }
     }
 
@@ -576,7 +622,7 @@ impl<'expr> Constraints<'expr> {
             || pending.len() != count
             || self.add_bound_equalities(&pending)
             || self.add_residual_equalities(&pending, &unresolved);
-        self.requirements = pending;
+        self.requirements.extend(pending);
         self.equalities.extend(unresolved);
         SolveStep::Pending { changed }
     }
@@ -637,9 +683,20 @@ impl<'expr> Constraints<'expr> {
             }
             return RequirementState::Satisfied;
         }
+        if let Term::Union(arms) = &self.terms[actual]
+            && !matches!(self.terms[required], Term::Variable)
+        {
+            self.requirements
+                .extend(arms.iter().map(|&actual| Requirement {
+                    actual,
+                    expected: required,
+                    expression: None,
+                }));
+            return RequirementState::Satisfied;
+        }
         if let Term::Union(alternatives) = &self.terms[required] {
             if self.concrete_type(required).is_none()
-                || matches!(self.terms[actual], Term::Union(_) | Term::Match { .. })
+                || matches!(self.terms[actual], Term::Match { .. })
             {
                 return RequirementState::Pending;
             }
@@ -1033,6 +1090,36 @@ mod tests {
         .unwrap();
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[6].ty(), checked.bindings[1].ty());
+    }
+
+    #[test]
+    fn a_concrete_match_expression_can_resolve_a_callback_in_the_same_call() {
+        let module = parse_from_str(
+            "type A: {}
+             a: A
+             id<T>: [T] T
+             apply<I, O>: [[I] O, I] O
+             value = apply(id<_>, ?(a)[[hit: A] hit, [rest] a(a)])",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[3].ty(), checked.bindings[0].ty());
+        assert_eq!(checked.warnings.len(), 1);
+    }
+
+    #[test]
+    fn an_expected_match_result_is_required_of_every_reachable_branch() {
+        let module = parse_from_str(
+            "type A: {} type B: {}
+             ab: A | B
+             a: A
+             make<T>: [] T
+             same<T>: [T, T] T
+             value = same(?(ab)[[x: A] make(), [y: B] make()], a)",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[4].ty(), checked.bindings[1].ty());
     }
 
     #[test]
