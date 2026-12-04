@@ -14,6 +14,22 @@ use std::{
 
 type TermId = usize;
 
+#[derive(Clone, Copy)]
+enum ExprUse {
+    Value,
+    Callee,
+    Expected,
+}
+
+impl ExprUse {
+    fn for_result(self) -> Self {
+        match self {
+            Self::Callee => Self::Value,
+            usage => usage,
+        }
+    }
+}
+
 enum Term {
     Variable,
     Link(TermId),
@@ -35,7 +51,7 @@ struct Requirement {
 }
 
 enum Operation<'expr> {
-    Branch(&'expr [Lambda]),
+    Branch(&'expr [Lambda], ExprUse),
     Member(&'expr NameReference, bool),
     Call(&'expr [Expr]),
 }
@@ -96,7 +112,12 @@ impl Checker<'_, '_> {
             return Ok(None);
         }
         let mut constraints = Constraints::default();
-        let root = constraints.expression(self, expr, false);
+        let usage = if expected.is_some() {
+            ExprUse::Expected
+        } else {
+            ExprUse::Value
+        };
+        let root = constraints.expression(self, expr, usage);
         if let Some(error) = constraints.dependency_error {
             return Err(error);
         }
@@ -182,12 +203,15 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         checker: &mut Checker<'_, '_>,
         expr: &'expr Expr,
-        called: bool,
+        usage: ExprUse,
     ) -> Option<TermId> {
         match expr {
-            Expr::Name(reference) => self.reference(checker, reference, called),
+            Expr::Name(reference) => {
+                self.reference(checker, reference, matches!(usage, ExprUse::Callee))
+            }
             Expr::Member { base, name } => {
-                let receiver = self.expression(checker, base, false)?;
+                let receiver = self.expression(checker, base, ExprUse::Value)?;
+                let called = matches!(usage, ExprUse::Callee);
                 if self.member_owner(receiver).is_some() {
                     self.member(checker, receiver, name, called)
                 } else {
@@ -208,7 +232,7 @@ impl<'expr> Constraints<'expr> {
                 for id in bindings {
                     self.local_definition(checker, id)?;
                 }
-                self.expression(checker, &body.result, called)
+                self.expression(checker, &body.result, usage)
             }
             Expr::Lambda(lambda) => {
                 let mut parameters = Vec::new();
@@ -224,29 +248,23 @@ impl<'expr> Constraints<'expr> {
                     self.lambda_parameters.push(ty);
                     parameters.push(ty);
                 }
-                let result = self.expression(checker, &lambda.body, false)?;
+                let result = self.expression(checker, &lambda.body, usage.for_result())?;
                 Some(self.term(Term::Function(parameters, result)))
             }
             Expr::Call { callee, arguments } => {
-                let callee = self.expression(checker, callee, true)?;
+                let callee = self.expression(checker, callee, ExprUse::Callee)?;
                 self.call(checker, callee, arguments)
             }
             Expr::Match {
                 arguments,
                 branches,
-            } => self.match_expression(checker, arguments, branches),
-            Expr::Array(items) if !items.is_empty() => self.array(checker, items, false),
+            } => self.match_expression(checker, arguments, branches, usage.for_result()),
+            Expr::Array(items) if !items.is_empty() || matches!(usage, ExprUse::Expected) => {
+                self.array(checker, items, usage.for_result())
+            }
             Expr::Ascribed { expr, ty } => {
                 let expected = self.type_term(&checker.resolve_annotation(ty).ok()?, None)?;
-                let actual = if let Term::Union(arms) = &self.terms[expected]
-                    && arms
-                        .iter()
-                        .any(|&arm| matches!(self.terms[arm], Term::Array(_)))
-                {
-                    self.array_expression(checker, expr)?
-                } else {
-                    self.expression(checker, expr, false)?
-                };
+                let actual = self.expression(checker, expr, ExprUse::Expected)?;
                 self.requirements.push(Requirement {
                     actual,
                     expected,
@@ -263,15 +281,16 @@ impl<'expr> Constraints<'expr> {
         checker: &mut Checker<'_, '_>,
         arguments: &'expr [Expr],
         branches: &'expr [Lambda],
+        usage: ExprUse,
     ) -> Option<TermId> {
         let terms = arguments
             .iter()
-            .map(|argument| self.expression(checker, argument, false))
+            .map(|argument| self.expression(checker, argument, ExprUse::Value))
             .collect::<Option<Vec<_>>>()?;
         if let Some(inputs) = self.branch_inputs(&terms) {
-            return self.collect_branch_results(checker, &inputs, branches);
+            return self.collect_branch_results(checker, &inputs, branches, usage);
         }
-        Some(self.defer(terms, Operation::Branch(branches)))
+        Some(self.defer(terms, Operation::Branch(branches, usage)))
     }
 
     fn branch_inputs(&self, terms: &[TermId]) -> Option<Vec<Type>> {
@@ -283,6 +302,7 @@ impl<'expr> Constraints<'expr> {
         checker: &mut Checker<'_, '_>,
         inputs: &[Type],
         branches: &'expr [Lambda],
+        usage: ExprUse,
     ) -> Option<TermId> {
         let patterns = branches
             .iter()
@@ -304,7 +324,7 @@ impl<'expr> Constraints<'expr> {
                 self.local_values
                     .insert(checker.local_id(&parameter.item.name), term);
             }
-            results.push(self.expression(checker, &branch.body, false)?);
+            results.push(self.expression(checker, &branch.body, usage)?);
         }
         match results.as_slice() {
             [result] => Some(*result),
@@ -319,8 +339,10 @@ impl<'expr> Constraints<'expr> {
                 unreachable!("an operation awaiting input types has a pending result");
             };
             let result = match pending.operation {
-                Operation::Branch(branches) => match self.branch_inputs(terms) {
-                    Some(inputs) => Some(self.collect_branch_results(checker, &inputs, branches)?),
+                Operation::Branch(branches, usage) => match self.branch_inputs(terms) {
+                    Some(inputs) => {
+                        Some(self.collect_branch_results(checker, &inputs, branches, usage)?)
+                    }
                     None => None,
                 },
                 Operation::Member(name, called) => {
@@ -378,7 +400,7 @@ impl<'expr> Constraints<'expr> {
     ) -> Option<TermId> {
         let actual = arguments
             .iter()
-            .map(|argument| self.expression(checker, argument, false))
+            .map(|argument| self.expression(checker, argument, ExprUse::Expected))
             .collect::<Option<Vec<_>>>()?;
         let callee = self.representative(callee);
         if self.awaiting_type(callee) {
@@ -414,36 +436,16 @@ impl<'expr> Constraints<'expr> {
         Some(result)
     }
 
-    fn array_expression(
-        &mut self,
-        checker: &mut Checker<'_, '_>,
-        mut expr: &'expr Expr,
-    ) -> Option<TermId> {
-        while let Expr::Body(body) = expr
-            && body.bindings.as_ref().is_none_or(Vec::is_empty)
-        {
-            expr = &body.result;
-        }
-        let Expr::Array(items) = expr else {
-            return self.expression(checker, expr, false);
-        };
-        self.array(checker, items, true)
-    }
-
     fn array(
         &mut self,
         checker: &mut Checker<'_, '_>,
         items: &'expr [Expr],
-        contextual: bool,
+        usage: ExprUse,
     ) -> Option<TermId> {
         let element = self.term(Term::Variable);
         self.array_elements.push(element);
         for item in items {
-            let actual = if contextual {
-                self.array_expression(checker, item)?
-            } else {
-                self.expression(checker, item, false)?
-            };
+            let actual = self.expression(checker, item, usage)?;
             self.requirements.push(Requirement {
                 actual,
                 expected: element,
@@ -459,7 +461,7 @@ impl<'expr> Constraints<'expr> {
         }
         let definition = self.local_definitions.get_mut(&id)?.take()?;
         let start = self.terms.len();
-        let ty = self.expression(checker, definition, false)?;
+        let ty = self.expression(checker, definition, ExprUse::Value)?;
         if self.terms[start..]
             .iter()
             .any(|term| matches!(term, Term::Variable | Term::Pending(_)))
@@ -1167,7 +1169,8 @@ fn solve_to_completion(
             SolveStep::Solved(solution) => {
                 let useful = !solution.applications.is_empty()
                     || !solution.expected.is_empty()
-                    || !constraints.lambda_parameters.is_empty();
+                    || !constraints.lambda_parameters.is_empty()
+                    || !constraints.array_elements.is_empty();
                 return Ok(useful.then_some(solution));
             }
             SolveStep::Pending { changed: true } => {}
@@ -1356,6 +1359,31 @@ mod tests {
         let checked = check_bindings(&module).unwrap();
         assert_eq!(checked.bindings[4].ty(), checked.bindings[1].ty());
         assert_eq!(checked.bindings[5].ty(), checked.bindings[0].ty());
+    }
+
+    #[test]
+    fn an_empty_array_can_wait_for_another_argument_in_the_same_definition() {
+        let module = parse_from_str(
+            "type A: {}
+             a: A
+             expected: *A
+             identity<T>: [T] T
+             choose<T>: [*T, T] *T
+             apply<I, O>: [[I] O, I] O
+             value = apply(identity<_>, choose(*(), a))",
+        )
+        .unwrap();
+        let checked = check_bindings(&module).unwrap();
+        assert_eq!(checked.bindings[5].ty(), checked.bindings[1].ty());
+    }
+
+    #[test]
+    fn a_sibling_alone_does_not_fix_an_empty_nested_array() {
+        let module = parse_from_str("type A: {} a: A value = *(*(), *(a))").unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferArrayElement { .. })
+        ));
     }
 
     #[test]
