@@ -74,7 +74,7 @@ pub(crate) fn constructor_id(start: usize, owner: TypeId) -> ValueId {
     ValueId(start + owner.0)
 }
 
-pub(crate) fn register_declarations<'a>(
+pub(crate) fn collect_declarations<'a>(
     root: &'a syntax::Module,
 ) -> (Declarations<'a>, Vec<ResolveError>) {
     let mut declarations = Vec::new();
@@ -92,7 +92,7 @@ pub(crate) fn register_declarations<'a>(
     )
 }
 
-pub(crate) fn resolve_definitions<'a, 's>(
+pub(crate) fn resolve_names<'a, 's>(
     root: &'a syntax::Module,
     declarations: &'s Declarations<'a>,
     mut errors: Vec<ResolveError>,

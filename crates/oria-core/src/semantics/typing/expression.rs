@@ -25,7 +25,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             DefinitionResult::Unresolved(applications) => {
                 let previous =
                     std::mem::replace(&mut checker.diagnostic_applications, applications);
-                let result = checker.infer_expr(expr, None, cursor);
+                let result = checker.check_expr(expr, None, cursor);
                 checker.diagnostic_applications = previous;
                 result.and(Err(CheckError::CannotInferDefinition {
                     name: name.into(),
@@ -103,12 +103,12 @@ impl<'a, 's> TypeChecker<'a, 's> {
                         self.materialize_solution(expr, None, definition_cursor, solution)
                     }
                     None if is_module_binding => self
-                        .infer_expr(expr, None, definition_cursor)
+                        .check_expr(expr, None, definition_cursor)
                         .and(Err(CheckError::CannotInferDefinition {
                             name: definition_name.into(),
                             cursor: definition_cursor,
                         })),
-                    None => self.infer_expr(expr, None, definition_cursor),
+                    None => self.check_expr(expr, None, definition_cursor),
                 };
                 self.scope = previous_scope;
                 self.checking_definition = previous_definition;
@@ -157,7 +157,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
     ) -> Result<TypedExpr, CheckError> {
         let ty = solution.ty.clone();
         let previous = self.binding_solution.replace(solution);
-        let result = self.infer_expr(
+        let result = self.check_expr(
             expr,
             expected.or_else(|| (!contains_match_type(&ty)).then_some(&ty)),
             cursor,
@@ -166,7 +166,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         result
     }
 
-    pub(super) fn infer_expr(
+    pub(super) fn check_expr(
         &mut self,
         expr: &'a syntax::Expr,
         expected: Option<&Type>,
@@ -236,7 +236,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             }
             syntax::Expr::Ascribed { expr, ty } => {
                 let ty = self.type_scope().resolve_annotation(ty)?;
-                let expr = self.infer_expr(expr, Some(&ty), cursor)?;
+                let expr = self.check_expr(expr, Some(&ty), cursor)?;
                 TypedExpr {
                     ty,
                     kind: ExprKind::Ascribed(Box::new(expr)),
@@ -313,7 +313,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 let arguments = self.check_each(
                     parameters.iter().zip(arguments),
                     |checker, (expected, argument)| {
-                        checker.infer_expr(argument, Some(expected), cursor)
+                        checker.check_expr(argument, Some(expected), cursor)
                     },
                 )?;
                 TypedExpr {
@@ -391,7 +391,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         self.check_body(body, |checker, result| {
-            checker.infer_expr(result, expected, cursor)
+            checker.check_expr(result, expected, cursor)
         })
     }
 
@@ -541,7 +541,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         let Some(lambda) = called_lambda(callee) else {
-            return self.infer_expr(callee, None, cursor);
+            return self.check_expr(callee, None, cursor);
         };
         if lambda.parameters.len() != arguments.len() {
             return Err(CheckError::ArgumentCount {
@@ -597,7 +597,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             &lambda.parameters,
             &parameters,
             &mut parameter_types,
-            |checker| checker.infer_expr(&lambda.body, expected_result, cursor),
+            |checker| checker.check_expr(&lambda.body, expected_result, cursor),
         )?;
         let result = expected_result.unwrap_or(&body.ty).clone();
         Ok(TypedExpr {
@@ -625,7 +625,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             unique_expected(expected, |ty| matches!(ty, Type::Array(_)))
         {
             let items = self.check_each(items, |checker, item| {
-                checker.infer_expr(item, Some(element), cursor)
+                checker.check_expr(item, Some(element), cursor)
             })?;
             return Ok(TypedExpr {
                 ty: Type::Array(element.clone()),
@@ -638,7 +638,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
 
         let mut alternatives = Vec::new();
         let items = self.check_each(items, |checker, item| {
-            checker.infer_expr(item, None, cursor)
+            checker.check_expr(item, None, cursor)
         })?;
         for item in &items {
             collect_alternatives(&mut alternatives, item.ty.clone());

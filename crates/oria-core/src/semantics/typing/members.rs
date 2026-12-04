@@ -293,7 +293,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         name: &syntax::NameReference,
         cursor: Option<Cursor>,
     ) -> Result<ResolvedMember, CheckError> {
-        let base = self.infer_expr(base, None, cursor)?;
+        let base = self.check_expr(base, None, cursor)?;
         let Type::Named {
             target: TypeTarget::Declaration(owner),
             arguments: owner_arguments,

@@ -32,7 +32,7 @@ pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, 
     check_library(module).map_err(|mut errors| errors.remove(0))
 }
 
-pub(super) fn type_definitions<'a, 's>(
+pub(super) fn type_check_definitions<'a, 's>(
     definitions: ResolvedDefinitions<'a, 's>,
 ) -> Result<TypedDefinitions, Vec<CheckError>> {
     let ResolvedDefinitions {

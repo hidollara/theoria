@@ -285,7 +285,7 @@ impl<'a> TypeChecker<'a, '_> {
                 if !has_parameter(pattern, fixed) {
                     continue;
                 }
-                match self.infer_expr(argument, None, cursor) {
+                match self.check_expr(argument, None, cursor) {
                     Ok(expr) => {
                         let mut matches = Vec::new();
                         collect_candidates(pattern, &expr.ty, fixed, &mut matches);
@@ -363,7 +363,7 @@ impl<'a> TypeChecker<'a, '_> {
             .collect();
         let checked_arguments = self.check_each(
             arguments.iter().zip(&parameters),
-            |checker, (argument, parameter)| checker.infer_expr(argument, Some(parameter), cursor),
+            |checker, (argument, parameter)| checker.check_expr(argument, Some(parameter), cursor),
         )?;
         let result = substitute(result, &substitutions);
         Ok(TypedExpr {

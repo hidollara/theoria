@@ -197,7 +197,7 @@ impl<'a> TypeChecker<'a, '_> {
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
         let arguments = self.check_each(arguments, |checker, argument| {
-            checker.infer_expr(argument, None, cursor)
+            checker.check_expr(argument, None, cursor)
         })?;
         let inputs: Vec<_> = arguments.iter().map(|arg| arg.ty.clone()).collect();
         let mut coverage = MatchCoverage::new(inputs);
@@ -246,7 +246,7 @@ impl<'a> TypeChecker<'a, '_> {
                 &branch.parameters,
                 &parameters,
                 &mut parameter_types,
-                |checker| checker.infer_expr(&branch.body, expected, branch_cursor),
+                |checker| checker.check_expr(&branch.body, expected, branch_cursor),
             );
             let body = match body {
                 Ok(body) => body,
