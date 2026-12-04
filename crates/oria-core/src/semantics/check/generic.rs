@@ -228,6 +228,11 @@ impl<'a> Checker<'a, '_> {
         {
             return Ok(arguments);
         }
+        let Some(unresolved) =
+            first_unresolved_type_argument(&resolved, parameters.inferred, cursor)
+        else {
+            return Ok(resolved.into_iter().flatten().collect());
+        };
         let mut candidates: Vec<_> = (0..count).map(|_| Candidates::default()).collect();
         if let Some(expected) = expected {
             let mut matches = Vec::new();
@@ -237,15 +242,15 @@ impl<'a> Checker<'a, '_> {
             }
         }
         loop {
-            let unresolved = self.select_type_arguments(
+            let remaining = self.select_type_arguments(
                 &mut resolved,
                 &candidates,
                 parameters.inferred,
                 false,
                 cursor,
             );
-            let Some(error) = unresolved else {
-                return Ok(resolved.into_iter().flatten().collect());
+            let Some(error) = remaining else {
+                return Err(unresolved);
             };
             if !add_residual_candidates(
                 expected.map(|expected| (actual, expected, Coverage::UpperBound)),
@@ -309,7 +314,9 @@ impl<'a> Checker<'a, '_> {
         {
             explicit = arguments.into_iter().map(Some).collect();
         }
-        let arguments_for_parameters = if explicit.iter().any(Option::is_none) {
+        if let Some(unresolved) =
+            first_unresolved_type_argument(&explicit, type_parameters.inferred, cursor)
+        {
             let mut candidates: Vec<_> = type_parameters
                 .inferred
                 .iter()
@@ -357,14 +364,16 @@ impl<'a> Checker<'a, '_> {
             );
             let mut resolved = explicit;
             loop {
-                let unresolved = self.select_type_arguments(
+                let remaining = self.select_type_arguments(
                     &mut resolved,
                     &candidates,
                     type_parameters.inferred,
                     result_is_parameter,
                     cursor,
                 );
-                let Some(error) = unresolved else { break };
+                let Some(error) = remaining else {
+                    return Err(unresolved);
+                };
                 if !add_residual_candidates(
                     parameters
                         .iter()
@@ -383,10 +392,8 @@ impl<'a> Checker<'a, '_> {
                     return Err(error);
                 }
             }
-            resolved.into_iter().flatten().collect()
-        } else {
-            explicit.into_iter().flatten().collect()
-        };
+        }
+        let arguments_for_parameters: Vec<_> = explicit.into_iter().flatten().collect();
         let substitutions: Vec<_> = type_parameters
             .fixed
             .iter()
@@ -398,16 +405,8 @@ impl<'a> Checker<'a, '_> {
             .map(|ty| substitute(ty, &substitutions))
             .collect();
         let checked_arguments = self.check_each(
-            arguments.iter().zip(&parameters).zip(actual_arguments),
-            |checker, ((argument, parameter), actual)| {
-                if let Some(actual) = actual
-                    && is_assignable(&actual.ty, parameter)
-                {
-                    Ok(actual)
-                } else {
-                    checker.infer_expr(argument, Some(parameter), cursor)
-                }
-            },
+            arguments.iter().zip(&parameters),
+            |checker, (argument, parameter)| checker.infer_expr(argument, Some(parameter), cursor),
         )?;
         let result = substitute(result, &substitutions);
         Ok(TypedExpr {
@@ -519,6 +518,21 @@ impl<'a> Checker<'a, '_> {
             cursor,
         })
     }
+}
+
+fn first_unresolved_type_argument(
+    arguments: &[Option<Type>],
+    parameters: &[syntax::TypeParameter],
+    cursor: Option<Cursor>,
+) -> Option<CheckError> {
+    let (_, parameter) = arguments
+        .iter()
+        .zip(parameters)
+        .find(|(ty, _)| ty.is_none())?;
+    Some(CheckError::CannotInferTypeArgument {
+        parameter: parameter.name.as_str().into(),
+        cursor,
+    })
 }
 
 fn add_residual_candidates<'a>(

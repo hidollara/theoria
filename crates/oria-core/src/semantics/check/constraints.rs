@@ -59,7 +59,7 @@ enum Operation<'expr> {
         reference: &'expr NameReference,
         called: bool,
     },
-    Projection(DefinitionTerm),
+    Projection(Projection),
     Branch(&'expr [Lambda], ExprUse),
     Project {
         coverage: Option<Box<MatchCoverage>>,
@@ -125,8 +125,9 @@ struct Bounds {
 struct Constraints<'expr> {
     terms: Vec<Term>,
     defer_definitions: bool,
-    projections: HashMap<DefinitionTerm, TermId>,
-    projection_sources: HashMap<TermId, DefinitionTerm>,
+    projections: HashMap<Projection, TermId>,
+    projection_sources: HashMap<TermId, Projection>,
+    projection_arguments: Vec<Vec<TermId>>,
     frozen_terms: usize,
     equalities: Vec<(TermId, TermId)>,
     requirements: Vec<Requirement>,
@@ -168,6 +169,12 @@ pub(super) struct ConstraintWork<'a> {
 struct DefinitionTerm {
     binding: ValueId,
     term: TermId,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct Projection {
+    source: DefinitionTerm,
+    arguments: Option<usize>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -213,8 +220,17 @@ impl<'a> ConstraintWork<'a> {
                     _ => break None,
                 }
             };
-            let shape = if let Some(source) = source {
-                SignatureTerm::Alias(source)
+            let shape = if let Some(projection) = source {
+                // An instantiated projection uses its caller's type-argument slots.
+                // Its foreign signature is only meaningful here once substituted.
+                if projection.arguments.is_some() {
+                    let Some(ty) = self.constraints.concrete_type(term) else {
+                        continue;
+                    };
+                    SignatureTerm::Known(ty)
+                } else {
+                    SignatureTerm::Alias(projection.source)
+                }
             } else if representative != term {
                 pending.push(representative);
                 SignatureTerm::Alias(DefinitionTerm {
@@ -397,8 +413,14 @@ impl<'expr> Constraints<'expr> {
                 expression: None,
             });
         }
-        Ok(solve_to_completion(checker, self, root)?
-            .and_then(|mut solution| solution.applications.remove(&key)))
+        Ok(match self.finish(checker, root)? {
+            SolveStep::Solved(mut solution) => solution.applications.remove(&key),
+            SolveStep::Pending { .. } => self
+                .applications
+                .get(&key)
+                .and_then(|arguments| arguments.iter().map(|&id| self.concrete_type(id)).collect()),
+            SolveStep::Conflict | SolveStep::Unsupported => None,
+        })
     }
 
     fn expression(
@@ -749,35 +771,46 @@ impl<'expr> Constraints<'expr> {
                 )
                 .map(Some);
         }
-        if binding.parameters.is_empty()
-            && reference.type_arguments.is_none()
-            && let Some(signature) = &checker.signatures[id.0]
-        {
+        if let Some(signature) = &checker.signatures[id.0] {
+            let arguments =
+                self.reference_arguments(checker, reference, binding.parameters.len(), called)?;
+            let arguments = if arguments.is_empty() {
+                None
+            } else {
+                let arguments = self.type_argument_terms(&arguments)?;
+                self.applications
+                    .insert(ptr::from_ref(&reference.name), arguments.clone());
+                let id = self.projection_arguments.len();
+                self.projection_arguments.push(arguments);
+                Some(id)
+            };
             let source = DefinitionTerm {
                 binding: id,
                 term: signature.root,
             };
-            return Some(Some(self.projection(source)));
+            return Some(Some(self.projection(Projection { source, arguments })));
         }
         Some(None)
     }
 
-    fn projection(&mut self, source: DefinitionTerm) -> TermId {
-        if let Some(&term) = self.projections.get(&source) {
+    fn projection(&mut self, projection: Projection) -> TermId {
+        if let Some(&term) = self.projections.get(&projection) {
             return term;
         }
-        let term = self.defer(vec![], Operation::Projection(source));
-        self.projections.insert(source, term);
-        self.projection_sources.insert(term, source);
+        let term = self.defer(vec![], Operation::Projection(projection));
+        self.projections.insert(projection, term);
+        self.projection_sources.insert(term, projection);
         term
     }
 
     fn resolve_projection(
         &mut self,
         checker: &mut Checker<'expr, '_>,
-        mut source: DefinitionTerm,
+        projection: Projection,
         result: TermId,
     ) -> Option<Option<TermId>> {
+        let mut source = projection.source;
+        let mut arguments = projection.arguments;
         let mut aliases = HashSet::new();
         let shape = loop {
             if let State::Failed(failure) = checker.bindings[source.binding.0].state {
@@ -796,20 +829,29 @@ impl<'expr> Constraints<'expr> {
             if !aliases.insert(source) {
                 return Some(None);
             }
+            if source.binding != target.binding {
+                arguments = None;
+            }
             source = *target;
         };
 
         // A recursive type can reach its own projection through one or more definitions.
         // Its unresolved edge stays pending, so the library can report it at a fixed point.
         let mut child = |term| {
-            let term = self.projection(DefinitionTerm {
-                binding: source.binding,
-                term,
+            let term = self.projection(Projection {
+                source: DefinitionTerm {
+                    binding: source.binding,
+                    term,
+                },
+                arguments,
             });
             (!self.contains(term, result)).then_some(term)
         };
         let shape = match shape {
-            SignatureTerm::Known(ty) => return self.type_term(ty, None).map(Some),
+            SignatureTerm::Known(ty) => {
+                let arguments = arguments.map(|id| self.projection_arguments[id].clone());
+                return self.type_term(ty, arguments.as_deref()).map(Some);
+            }
             SignatureTerm::Alias(_) => unreachable!("aliases were resolved above"),
             SignatureTerm::Array(element) => child(*element).map(Term::Array),
             SignatureTerm::Function(parameters, returns) => {
@@ -821,6 +863,12 @@ impl<'expr> Constraints<'expr> {
                 parameters
                     .zip(child(*returns))
                     .map(|(parameters, returns)| Term::Function(parameters, returns))
+            }
+            SignatureTerm::Named(TypeTarget::Parameter(parameter), _)
+                if let Some(arguments) = arguments =>
+            {
+                let parameter = self.projection_arguments[arguments][*parameter];
+                return Some((!self.contains(parameter, result)).then_some(parameter));
             }
             SignatureTerm::Named(target, arguments) => arguments
                 .iter()
@@ -1067,6 +1115,7 @@ impl<'expr> Constraints<'expr> {
             defer_definitions: self.defer_definitions,
             projections: self.projections.clone(),
             projection_sources: self.projection_sources.clone(),
+            projection_arguments: self.projection_arguments.clone(),
             frozen_terms: start.terms,
             equalities: self.equalities.split_off(start.equalities),
             requirements: self.requirements.split_off(start.requirements),
@@ -1242,14 +1291,26 @@ impl<'expr> Constraints<'expr> {
         count: usize,
         called: bool,
     ) -> Option<TermId> {
+        let explicit = self.reference_arguments(checker, reference, count, called)?;
+        self.instantiate(ptr::from_ref(&reference.name), signature, fixed, &explicit)
+    }
+
+    fn reference_arguments(
+        &self,
+        checker: &Checker<'expr, '_>,
+        reference: &NameReference,
+        count: usize,
+        called: bool,
+    ) -> Option<Vec<Option<Type>>> {
         if count > 0 && reference.type_arguments.is_none() && !called {
             return None;
         }
-        let explicit = checker
-            .explicit_type_arguments(reference, count, reference.name.cursor)
-            .ok()?
-            .unwrap_or_else(|| vec![None; count]);
-        self.instantiate(ptr::from_ref(&reference.name), signature, fixed, &explicit)
+        Some(
+            checker
+                .explicit_type_arguments(reference, count, reference.name.cursor)
+                .ok()?
+                .unwrap_or_else(|| vec![None; count]),
+        )
     }
 
     fn application(
@@ -1274,19 +1335,23 @@ impl<'expr> Constraints<'expr> {
         explicit: &[Option<Type>],
     ) -> Option<TermId> {
         let fixed = substitutions.len();
-        for arg in explicit {
-            let term = match arg {
-                Some(ty) => self.type_term(ty, None)?,
-                None => self.term(Term::Variable),
-            };
-            substitutions.push(term);
-        }
+        substitutions.extend(self.type_argument_terms(explicit)?);
         let arguments = substitutions[fixed..].to_vec();
         let ty = self.type_term(signature, Some(&substitutions))?;
         if !arguments.is_empty() {
             self.applications.insert(key, arguments);
         }
         Some(ty)
+    }
+
+    fn type_argument_terms(&mut self, arguments: &[Option<Type>]) -> Option<Vec<TermId>> {
+        arguments
+            .iter()
+            .map(|argument| match argument {
+                Some(ty) => self.type_term(ty, None),
+                None => Some(self.term(Term::Variable)),
+            })
+            .collect()
     }
 
     fn type_term(&mut self, ty: &Type, arguments: Option<&[TermId]>) -> Option<TermId> {
@@ -1457,6 +1522,19 @@ impl<'expr> Constraints<'expr> {
             },
             result => result,
         })
+    }
+
+    fn finish(
+        &mut self,
+        checker: &mut Checker<'expr, '_>,
+        root: TermId,
+    ) -> Result<SolveStep, CheckError> {
+        loop {
+            match self.step(checker, root)? {
+                SolveStep::Pending { changed: true } => {}
+                step => return Ok(step),
+            }
+        }
     }
 
     fn solve_pending(&mut self, root: TermId) -> SolveStep {
@@ -1910,15 +1988,10 @@ fn solve_to_completion<'expr>(
     mut constraints: Constraints<'expr>,
     root: TermId,
 ) -> Result<Option<BindingSolution>, CheckError> {
-    loop {
-        match constraints.step(checker, root)? {
-            SolveStep::Solved(solution) => return Ok(Some(solution)),
-            SolveStep::Pending { changed: true } => {}
-            SolveStep::Pending { changed: false }
-            | SolveStep::Conflict
-            | SolveStep::Unsupported => return Ok(None),
-        }
-    }
+    Ok(match constraints.finish(checker, root)? {
+        SolveStep::Solved(solution) => Some(solution),
+        _ => None,
+    })
 }
 
 fn add_bounds(existing: &mut Vec<Type>, new: Vec<Type>) -> bool {

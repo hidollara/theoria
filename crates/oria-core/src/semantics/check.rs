@@ -2656,6 +2656,21 @@ mod diagnostic_tests {
     }
 
     #[test]
+    fn recursive_generic_signatures_are_substituted_at_each_reference() {
+        let module = parse_from_str(
+            "type A: {} type B: {} a: A b: B
+             f<T> = [x] (g<T>(x)(x): T)
+             g<T> = [x: T] [y] f<T>(y)
+             first = f(a)
+             second = f(b)",
+        )
+        .unwrap();
+        let checked = check_bindings_all(&module).unwrap();
+        assert_eq!(checked.bindings[4].ty(), checked.bindings[0].ty());
+        assert_eq!(checked.bindings[5].ty(), checked.bindings[1].ty());
+    }
+
+    #[test]
     fn a_definition_that_would_require_an_infinite_type_stays_unresolved() {
         let module = parse_from_str("type Item: {} f = [x: Item] f").unwrap();
         let errors = check_bindings_all(&module).unwrap_err();
