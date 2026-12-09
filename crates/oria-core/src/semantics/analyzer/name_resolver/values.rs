@@ -313,12 +313,14 @@ fn resolve_tag<'a>(
             name.cursor,
         ));
     };
-    let Some(parameters) = scope.tagged_constructors.get(&owner) else {
+    let Some(constructor) = scope.tagged_constructors.get(&owner) else {
         return Err(invalid(
             format!("{:?} has no @tag attribute", name.as_str()),
             name.cursor,
         ));
     };
+    let constructor = constructor.as_ref().map_err(Clone::clone)?;
+    let parameters = constructor.parameters;
     if tag
         .children
         .as_ref()
@@ -332,10 +334,7 @@ fn resolve_tag<'a>(
     let mut arguments = vec![None; parameters.len()];
     for argument in &tag.arguments {
         let label = argument.name.as_str();
-        let Some(index) = parameters
-            .iter()
-            .position(|parameter| parameter.item.name.as_str() == label)
-        else {
+        let Some(index) = constructor.labels.iter().position(|&name| name == label) else {
             return Err(invalid(
                 format!("unknown tag argument {label:?}"),
                 argument.name.cursor,
@@ -348,10 +347,11 @@ fn resolve_tag<'a>(
             ));
         }
     }
-    for (argument, parameter) in arguments.iter().zip(*parameters) {
+    for ((argument, parameter), label) in arguments.iter().zip(parameters).zip(&constructor.labels)
+    {
         if argument.is_none() && default_attributes(parameter).next().is_none() {
             return Err(invalid(
-                format!("missing tag argument {:?}", parameter.item.name.as_str()),
+                format!("missing tag argument {label:?}"),
                 name.cursor,
             ));
         }

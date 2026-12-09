@@ -3,6 +3,53 @@ use crate::semantics::{TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
 use std::collections::HashMap;
 
+pub(super) struct TaggedConstructor<'a> {
+    pub(super) parameters: &'a [syntax::Attributed<syntax::Parameter>],
+    pub(super) labels: Vec<&'a str>,
+}
+
+impl<'a> TaggedConstructor<'a> {
+    fn new(parameters: &'a [syntax::Attributed<syntax::Parameter>]) -> Result<Self, ResolveError> {
+        let mut seen = HashMap::new();
+        let mut labels = Vec::with_capacity(parameters.len());
+        for parameter in parameters {
+            let mut attributes = parameter
+                .attributes
+                .iter()
+                .filter(|attr| attr.name.as_str() == "attr");
+            let label = if let Some(attr) = attributes.next() {
+                if let Some(duplicate) = attributes.next() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "duplicate @attr attribute".into(),
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                let Some(syntax::AttributeArg::Identifier(label)) = &attr.argument else {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@attr requires a tag argument name written as @attr(name)".into(),
+                        cursor: attr.name.cursor,
+                    });
+                };
+                label
+            } else {
+                &parameter.item.name
+            };
+            let parameter_name = parameter.item.name.as_str();
+            if seen
+                .insert(label.as_str(), parameter_name)
+                .is_some_and(|previous| previous != parameter_name)
+            {
+                return Err(ResolveError::InvalidTag {
+                    message: format!("duplicate tag parameter name {:?}", label.as_str()),
+                    cursor: label.cursor,
+                });
+            }
+            labels.push(label.as_str());
+        }
+        Ok(Self { parameters, labels })
+    }
+}
+
 #[derive(Default)]
 pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) types: HashMap<&'a str, TypeId>,
@@ -10,7 +57,7 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) type_errors: HashMap<&'a str, ResolveError>,
     pub(super) value_errors: HashMap<&'a str, ResolveError>,
     pub(super) module_errors: HashMap<&'a str, ResolveError>,
-    pub(super) tagged_constructors: HashMap<TypeId, &'a [syntax::Attributed<syntax::Parameter>]>,
+    pub(super) tagged_constructors: HashMap<TypeId, Result<TaggedConstructor<'a>, ResolveError>>,
 }
 
 impl<'a> ModuleScope<'a> {
@@ -108,29 +155,36 @@ impl<'a> ModuleScope<'a> {
             return;
         }
         let owner = self.types[name.as_str()];
-        for attr in item
+        let mut attributes = item
             .attributes
             .iter()
-            .filter(|attr| attr.name.as_str() == "tag")
-        {
-            let message = if attr.argument.is_some() {
-                "@tag does not take an argument"
-            } else if let Some(constructor) = constructor {
-                if let std::collections::hash_map::Entry::Vacant(entry) =
-                    self.tagged_constructors.entry(owner)
-                {
-                    entry.insert(constructor);
-                    continue;
-                }
-                "duplicate @tag attribute"
-            } else {
-                "@tag requires a constructor with named parameters or no parameters"
-            };
-            errors.push(ResolveError::InvalidTag {
-                message: message.into(),
+            .filter(|attr| attr.name.as_str() == "tag");
+        let Some(attr) = attributes.next() else {
+            return;
+        };
+        let result = if attr.argument.is_some() {
+            Err(ResolveError::InvalidTag {
+                message: "@tag does not take an argument".into(),
                 cursor: attr.name.cursor,
-            });
+            })
+        } else if let Some(duplicate) = attributes.next() {
+            Err(ResolveError::InvalidTag {
+                message: "duplicate @tag attribute".into(),
+                cursor: duplicate.name.cursor,
+            })
+        } else if let Some(parameters) = constructor {
+            TaggedConstructor::new(parameters)
+        } else {
+            Err(ResolveError::InvalidTag {
+                message: "@tag requires a constructor with named parameters or no parameters"
+                    .into(),
+                cursor: attr.name.cursor,
+            })
+        };
+        if let Err(error) = &result {
+            errors.push(error.clone());
         }
+        self.tagged_constructors.insert(owner, result);
     }
 
     pub(super) fn collect_type_names(

@@ -703,6 +703,77 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_argument_alias_preserves_the_constructor_parameter_name() {
+        let module = parse_from_str(
+            "type Width: {} w: Width
+             @tag type Panel = [@attr(width) size: Width, @default(= size) height: Width] { value = size }
+             panel = <Panel width=(w)/>
+             result = panel.value",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        assert_eq!(
+            definition.bindings[0].expr.kind,
+            ExprKind::Reference(definition.parameters[0].0)
+        );
+        assert_eq!(library.bindings[2].ty(), library.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_tag_uses_the_public_argument_name_in_diagnostics() {
+        for (tag, expected) in [
+            ("<Panel/>", "missing tag argument \"width\""),
+            ("<Panel size=(w)/>", "unknown tag argument \"size\""),
+            (
+                "<Panel width=(w) width=(w)/>",
+                "duplicate tag argument \"width\"",
+            ),
+        ] {
+            let source = format!(
+                "type Width: {{}} w: Width @tag type Panel = [@attr(width) size: Width] {{}} panel = {tag}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, .. })) if message == expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_tag_argument_aliases_are_reported_once() {
+        for (parameters, expected) in [
+            (
+                "@attr(\"width\") size: Width",
+                "@attr requires a tag argument name written as @attr(name)",
+            ),
+            (
+                "@attr(width) @attr(height) size: Width",
+                "duplicate @attr attribute",
+            ),
+            (
+                "@attr(width) size: Width, width: Width",
+                "duplicate tag parameter name \"width\"",
+            ),
+            (
+                "@attr(width) size: Width, @attr(width) other: Width",
+                "duplicate tag parameter name \"width\"",
+            ),
+        ] {
+            let source = format!(
+                "type Width: {{}} @tag type Panel = [{parameters}] {{}} first = <Panel/> second = <Panel/>"
+            );
+            let module = parse_from_str(&source).unwrap();
+            let errors = analyze(&module).unwrap_err();
+            assert!(
+                matches!(errors.as_slice(), [CheckError::Resolve(ResolveError::InvalidTag { message, cursor: Some(_) })] if message == expected),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn omitted_tag_arguments_use_defaults_in_constructor_order() {
         let module = parse_from_str(
             "type Width: {}

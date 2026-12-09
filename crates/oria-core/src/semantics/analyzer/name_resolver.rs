@@ -300,6 +300,10 @@ fn record_resolve_failure(errors: &mut Vec<ResolveError>, error: ResolveError) -
         &error,
         ResolveError::DuplicateType { .. }
             | ResolveError::DuplicateValue { .. }
+            | ResolveError::InvalidTag {
+                cursor: Some(_),
+                ..
+            }
             | ResolveError::Unsupported { .. }
     ) && let Some(id) = errors.iter().position(|reported| reported == &error)
     {
