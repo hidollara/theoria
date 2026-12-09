@@ -476,7 +476,7 @@ mod tests {
              result = require(paint())",
         )
         .unwrap();
-        let errors = super::super::check_library(&module).unwrap_err();
+        let errors = super::super::analyze(&module).unwrap_err();
         assert!(
             matches!(errors.as_slice(), [CheckError::CannotInferCycle { .. }]),
             "{errors:?}"

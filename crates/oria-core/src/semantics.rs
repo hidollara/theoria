@@ -18,8 +18,8 @@ pub use self::values::{
     ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values, resolve_values,
 };
 
-/// Check a library from its root module and report independent errors.
-pub fn check_library(root: &crate::syntax::Module) -> Result<CheckedLibrary, Vec<CheckError>> {
+/// Analyze a library from its root module and report independent errors.
+pub fn analyze(root: &crate::syntax::Module) -> Result<CheckedLibrary, Vec<CheckError>> {
     let module = resolve::resolve_module(root);
-    type_check::type_check_definitions(module)
+    type_check::check(module)
 }
