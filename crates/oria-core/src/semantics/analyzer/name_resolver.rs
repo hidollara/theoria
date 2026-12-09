@@ -32,7 +32,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         &mut members,
         &mut errors,
     );
-    let mut value_targets = HashMap::new();
+    let mut value_targets = ValueTargets::default();
     for member in members.iter_mut().flatten() {
         let ResolvedType::Definition(body) = member else {
             continue;
@@ -42,9 +42,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
             body.bindings,
             &scope,
             &mut next_id,
-            |name, target| {
-                value_targets.insert(ptr::from_ref(name), target);
-            },
+            &mut value_targets,
         ) {
             *member = ResolvedType::Failed(record_resolve_failure(&mut errors, error));
         }
@@ -55,16 +53,19 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         let ResolvedBindingBody::Definition(expr) = binding.body else {
             continue;
         };
-        if let Err(error) = resolve_definition(expr, &scope, &mut next_id, |name, target| {
-            value_targets.insert(ptr::from_ref(name), target);
-            if let ValueTarget::Binding(id) = target
-                && id.0 < binding_count
-                && !dependencies.contains(&id)
-            {
-                dependencies.push(id);
+        match resolve_definition(expr, &scope, &mut next_id, &mut value_targets) {
+            Ok(references) => {
+                for reference in references {
+                    let id = reference.target;
+                    if id.0 < binding_count && !dependencies.contains(&id) {
+                        dependencies.push(id);
+                    }
+                }
             }
-        }) {
-            binding.body = ResolvedBindingBody::Failed(record_resolve_failure(&mut errors, error));
+            Err(error) => {
+                binding.body =
+                    ResolvedBindingBody::Failed(record_resolve_failure(&mut errors, error))
+            }
         }
     }
     ResolvedModule {
@@ -72,7 +73,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         scope,
         bindings,
         members,
-        targets: ValueTargets(value_targets),
+        targets: value_targets,
         dependencies,
         constructor_ids_start: next_id,
         errors,
@@ -119,11 +120,26 @@ pub(crate) struct ResolvedModule<'a> {
     pub(crate) errors: Vec<ResolveError>,
 }
 
-pub(crate) struct ValueTargets<'a>(HashMap<*const syntax::Identifier, ValueTarget<'a>>);
+#[derive(Default)]
+pub(crate) struct ValueTargets<'a> {
+    names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
+    tags: HashMap<*const syntax::Tag, ResolvedTag<'a>>,
+}
+
+pub(super) struct ResolvedTag<'a> {
+    pub(super) owner: TypeId,
+    pub(super) name: &'a syntax::Identifier,
+    pub(super) type_parameters: &'a [syntax::TypeParameter],
+    pub(super) arguments: Vec<&'a syntax::Expr>,
+}
 
 impl<'a> ValueTargets<'a> {
     pub(crate) fn get(&self, name: &syntax::Identifier) -> Option<ValueTarget<'a>> {
-        self.0.get(&ptr::from_ref(name)).copied()
+        self.names.get(&ptr::from_ref(name)).copied()
+    }
+
+    pub(super) fn tag(&self, tag: &syntax::Tag) -> Option<&ResolvedTag<'a>> {
+        self.tags.get(&ptr::from_ref(tag))
     }
 
     pub(crate) fn local_id(&self, name: &syntax::Identifier) -> ValueId {

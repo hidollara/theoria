@@ -71,16 +71,17 @@ impl TypeScope<'_, '_, '_> {
     }
     pub(crate) fn explicit_type_arguments(
         &self,
-        reference: &syntax::NameReference,
+        name: &syntax::Identifier,
+        arguments: Option<&[syntax::TypeArgument]>,
         count: usize,
         cursor: Option<Cursor>,
     ) -> Result<Option<Vec<Option<Type>>>, ResolveError> {
-        let Some(explicit) = &reference.type_arguments else {
+        let Some(explicit) = arguments else {
             return Ok(None);
         };
         if explicit.len() != count {
             return Err(ResolveError::TypeArgumentCount {
-                name: reference.name.as_str().into(),
+                name: name.as_str().into(),
                 expected: count,
                 actual: explicit.len(),
                 cursor,

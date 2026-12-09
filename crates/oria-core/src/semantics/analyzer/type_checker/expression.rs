@@ -3,8 +3,8 @@ use super::constraints::BindingSolution;
 use super::definitions::DefinitionResult;
 use super::generic::CallTypeParameters;
 use super::{
-    BindingEntry, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker, TypedExpr,
-    collect_alternatives, is_assignable, same_type,
+    BindingEntry, CallSite, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker,
+    TypedExpr, collect_alternatives, is_assignable, same_type,
 };
 use crate::semantics::{Type, ValueId};
 use crate::{Cursor, syntax};
@@ -277,8 +277,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
                                     fixed: &[],
                                     inferred: parameters,
                                 },
-                                name,
-                                arguments,
+                                name.into(),
+                                arguments.iter(),
                                 expected,
                                 cursor,
                             )?)
@@ -319,11 +319,26 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     },
                 }
             }
-            syntax::Expr::Tag(_) => {
-                return Err(CheckError::Unsupported {
-                    construct: "tag expressions",
+            syntax::Expr::Tag(tag) => {
+                let tag = self.value_targets.tag(tag).expect("the tag was resolved");
+                let name = tag.name;
+                let parameters = tag.type_parameters;
+                let arguments = tag.arguments.clone();
+                let constructor = self.constructor(tag.owner, parameters, cursor)?;
+                self.infer_instantiated_call(
+                    constructor,
+                    CallTypeParameters {
+                        fixed: &[],
+                        inferred: parameters,
+                    },
+                    CallSite {
+                        name,
+                        type_arguments: None,
+                    },
+                    arguments.into_iter(),
+                    expected,
                     cursor,
-                });
+                )?
             }
             syntax::Expr::Literal(_) => {
                 return Err(CheckError::Unsupported {

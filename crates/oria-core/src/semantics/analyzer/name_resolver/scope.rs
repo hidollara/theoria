@@ -10,6 +10,7 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) type_errors: HashMap<&'a str, ResolveError>,
     pub(super) value_errors: HashMap<&'a str, ResolveError>,
     pub(super) module_errors: HashMap<&'a str, ResolveError>,
+    pub(super) tagged_constructors: HashMap<TypeId, &'a [syntax::Attributed<syntax::Parameter>]>,
 }
 
 impl<'a> ModuleScope<'a> {
@@ -31,6 +32,7 @@ impl<'a> ModuleScope<'a> {
         errors: &mut Vec<ResolveError>,
     ) {
         for item in &module.items {
+            self.register_tag(item, errors);
             let (name, target) = match &item.item {
                 syntax::ModuleItem::Binding { name, .. } => {
                     let target = ValueTarget::Binding(ValueId(*next_id));
@@ -79,6 +81,55 @@ impl<'a> ModuleScope<'a> {
                 *next_id += 1;
             }
             entry.insert(target);
+        }
+    }
+
+    fn register_tag(
+        &mut self,
+        item: &'a syntax::Attributed<syntax::ModuleItem>,
+        errors: &mut Vec<ResolveError>,
+    ) {
+        let (name, constructor) = match &item.item {
+            syntax::ModuleItem::TypeDefinition {
+                name, constructor, ..
+            } => (name, Some(constructor.as_slice())),
+            syntax::ModuleItem::TypeDeclaration {
+                name, constructor, ..
+            } => (
+                name,
+                constructor
+                    .as_ref()
+                    .filter(|types| types.is_empty())
+                    .map(|_| &[][..]),
+            ),
+            _ => return,
+        };
+        if self.type_errors.contains_key(name.as_str()) {
+            return;
+        }
+        let owner = self.types[name.as_str()];
+        for attr in item
+            .attributes
+            .iter()
+            .filter(|attr| attr.name.as_str() == "tag")
+        {
+            let message = if attr.argument.is_some() {
+                "@tag does not take an argument"
+            } else if let Some(constructor) = constructor {
+                if let std::collections::hash_map::Entry::Vacant(entry) =
+                    self.tagged_constructors.entry(owner)
+                {
+                    entry.insert(constructor);
+                    continue;
+                }
+                "duplicate @tag attribute"
+            } else {
+                "@tag requires a constructor with named parameters or no parameters"
+            };
+            errors.push(ResolveError::InvalidTag {
+                message: message.into(),
+                cursor: attr.name.cursor,
+            });
         }
     }
 

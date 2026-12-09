@@ -133,6 +133,21 @@ struct BindingEntry<'a> {
     state: State<'a>,
 }
 
+#[derive(Clone, Copy)]
+struct CallSite<'a> {
+    name: &'a syntax::Identifier,
+    type_arguments: Option<&'a [syntax::TypeArgument]>,
+}
+
+impl<'a> From<&'a syntax::NameReference> for CallSite<'a> {
+    fn from(reference: &'a syntax::NameReference) -> Self {
+        Self {
+            name: &reference.name,
+            type_arguments: reference.type_arguments.as_deref(),
+        }
+    }
+}
+
 impl BindingEntry<'_> {
     fn check_bounds(&self, cursor: Option<Cursor>) -> Result<(), CheckError> {
         if self
@@ -535,16 +550,118 @@ mod tests {
     }
 
     #[test]
-    fn tags_are_reported_before_resolving_their_arguments() {
+    fn a_missing_tag_target_is_reported_before_its_arguments() {
         let source = "panel = <Panel width=(missing)/>";
         let module = parse_from_str(source).unwrap();
         assert_eq!(
             check_bindings(&module),
-            Err(CheckError::Unsupported {
-                construct: "tag expressions",
+            Err(CheckError::Resolve(ResolveError::UnknownValue {
+                name: "Panel".into(),
                 cursor: Some(Cursor::default().advanced("panel = <".chars())),
-            }),
+            })),
         );
+    }
+
+    #[test]
+    fn a_tag_checks_named_arguments_as_a_generic_constructor_call() {
+        let module = parse_from_str(
+            "type Width: {} type Height: {}
+             @tag type Panel<T> = [width: T, height: Height] {}
+             width: Width height: Height
+             panel = <Panel height=(height) width=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let named = |id| Type::Named {
+            target: TypeTarget::Declaration(TypeId(id)),
+            arguments: vec![],
+        };
+        let width = named(0);
+        let height = named(1);
+        let panel = Type::Named {
+            target: TypeTarget::Declaration(TypeId(2)),
+            arguments: vec![width.clone()],
+        };
+        let reference = |id, ty| TypedExpr {
+            ty,
+            kind: ExprKind::Reference(ValueId(id)),
+        };
+        assert_eq!(
+            library.bindings[2].body,
+            BindingBody::Definition(TypedExpr {
+                ty: panel.clone(),
+                kind: ExprKind::Call {
+                    callee: Box::new(TypedExpr {
+                        ty: Type::Function {
+                            parameters: vec![width.clone(), height.clone()],
+                            result: Box::new(panel),
+                        },
+                        kind: ExprKind::Constructor(TypeId(2)),
+                    }),
+                    type_arguments: vec![width.clone()],
+                    arguments: vec![reference(0, width), reference(1, height)],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn an_expected_type_specializes_a_tag_without_arguments() {
+        let module = parse_from_str(
+            "type Width: {} @tag type Panel<T>: [] {} panel = (<Panel/>): Panel<Width>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(
+            library.bindings[0].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(1)),
+                arguments: vec![Type::Named {
+                    target: TypeTarget::Declaration(TypeId(0)),
+                    arguments: vec![],
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn tag_shape_and_attribute_errors_are_reported() {
+        for (source, message) in [
+            (
+                "type Panel = [] {} panel = <Panel/>",
+                "\"Panel\" has no @tag attribute",
+            ),
+            (
+                "@tag(label) type Panel = [] {}",
+                "@tag does not take an argument",
+            ),
+            ("@tag @tag type Panel = [] {}", "duplicate @tag attribute"),
+            (
+                "@tag type Panel: {}",
+                "@tag requires a constructor with named parameters or no parameters",
+            ),
+            (
+                "type A: {} @tag type Panel = [width: A] {} panel = <Panel/>",
+                "missing tag argument \"width\"",
+            ),
+            (
+                "@tag type Panel = [] {} panel = <Panel width=(missing)/>",
+                "unknown tag argument \"width\"",
+            ),
+            (
+                "type A: {} @tag type Panel = [width: A] {} panel = <Panel width=(a) width=(a)/>",
+                "duplicate tag argument \"width\"",
+            ),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(
+                matches!(
+                    check_bindings(&module),
+                    Err(CheckError::Resolve(ResolveError::InvalidTag { message: actual, cursor: Some(_) })) if actual == message
+                ),
+                "{source}"
+            );
+        }
     }
 
     #[test]

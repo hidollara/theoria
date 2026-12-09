@@ -278,8 +278,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 fixed: &member.owner_arguments,
                 inferred: &member.type_parameters,
             },
-            name,
-            arguments,
+            name.into(),
+            arguments.iter(),
             expected,
             cursor,
         )

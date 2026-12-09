@@ -2,8 +2,8 @@ use super::super::name_resolver::ValueTarget;
 use super::constraints::union_remainder;
 use super::expression::expression_cursor;
 use super::{
-    CheckError, ExprKind, TypeChecker, TypedExpr, collect_alternatives, inference::intersect,
-    is_assignable, same_type, union_type,
+    CallSite, CheckError, ExprKind, TypeChecker, TypedExpr, collect_alternatives,
+    inference::intersect, is_assignable, same_type, union_type,
 };
 use crate::{
     Cursor,
@@ -90,8 +90,8 @@ impl<'a> TypeChecker<'a, '_> {
                 fixed: &enclosing_arguments(enclosing),
                 inferred: parameters,
             },
-            reference,
-            arguments,
+            reference.into(),
+            arguments.iter(),
             expected,
             cursor,
         )
@@ -177,14 +177,16 @@ impl<'a> TypeChecker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<Vec<Type>, CheckError> {
-        if let Some(arguments) = self.solved_type_arguments(reference) {
+        if let Some(arguments) = self.solved_type_arguments(&reference.name) {
             return Ok(arguments.to_vec());
         }
         let count = parameters.inferred.len();
-        let mut resolved = match self
-            .type_scope()
-            .explicit_type_arguments(reference, count, cursor)?
-        {
+        let mut resolved = match self.type_scope().explicit_type_arguments(
+            &reference.name,
+            reference.type_arguments.as_deref(),
+            count,
+            cursor,
+        )? {
             Some(explicit) => explicit,
             None if count == 0 => return Ok(vec![]),
             None => {
@@ -231,8 +233,8 @@ impl<'a> TypeChecker<'a, '_> {
         }
     }
 
-    fn solved_type_arguments(&self, reference: &syntax::NameReference) -> Option<&[Type]> {
-        let site = ptr::from_ref(&reference.name);
+    fn solved_type_arguments(&self, name: &syntax::Identifier) -> Option<&[Type]> {
+        let site = ptr::from_ref(name);
         self.binding_solution
             .as_ref()
             .and_then(|solution| solution.applications.get(&site))
@@ -244,8 +246,8 @@ impl<'a> TypeChecker<'a, '_> {
         &mut self,
         callee: TypedExpr,
         type_parameters: CallTypeParameters<'_>,
-        reference: &syntax::NameReference,
-        arguments: &'a [syntax::Expr],
+        site: CallSite<'_>,
+        arguments: impl ExactSizeIterator<Item = &'a syntax::Expr> + Clone,
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
@@ -265,11 +267,16 @@ impl<'a> TypeChecker<'a, '_> {
 
         let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
         let fixed = type_parameters.fixed.len();
-        let explicit = if let Some(solved) = self.solved_type_arguments(reference) {
+        let explicit = if let Some(solved) = self.solved_type_arguments(site.name) {
             solved.iter().cloned().map(Some).collect()
         } else {
             self.type_scope()
-                .explicit_type_arguments(reference, type_parameters.inferred.len(), cursor)?
+                .explicit_type_arguments(
+                    site.name,
+                    site.type_arguments,
+                    type_parameters.inferred.len(),
+                    cursor,
+                )?
                 .unwrap_or_else(|| vec![None; type_parameters.inferred.len()])
         };
         if let Some(unresolved) =
@@ -281,7 +288,7 @@ impl<'a> TypeChecker<'a, '_> {
                 .map(|_| Candidates::default())
                 .collect();
             for ((argument, pattern), actual) in
-                arguments.iter().zip(parameters).zip(&mut actual_arguments)
+                arguments.clone().zip(parameters).zip(&mut actual_arguments)
             {
                 if !has_parameter(pattern, fixed) {
                     continue;
@@ -363,7 +370,7 @@ impl<'a> TypeChecker<'a, '_> {
             .map(|ty| substitute(ty, &substitutions))
             .collect();
         let checked_arguments = self.check_each(
-            arguments.iter().zip(&parameters),
+            arguments.zip(&parameters),
             |checker, (argument, parameter)| checker.check_expr(argument, Some(parameter), cursor),
         )?;
         let result = substitute(result, &substitutions);

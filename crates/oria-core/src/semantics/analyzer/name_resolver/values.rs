@@ -1,9 +1,10 @@
-use super::{ModuleScope, ValueTarget};
+use super::{ModuleScope, ResolvedTag, ValueTarget, ValueTargets};
 use crate::semantics::{
     ResolveError, ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values,
 };
 use crate::syntax;
 use std::collections::{HashMap, hash_map::Entry};
+use std::ptr;
 
 /// Resolve unqualified value names in one module's binding definitions.
 /// Lambda parameters and local bindings each introduce names in their own scope.
@@ -11,7 +12,7 @@ pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
         scopes: vec![HashMap::new()],
-        on_name: &mut |_, _| {},
+        targets: &mut ValueTargets::default(),
         module: None,
         first_id: 0,
     };
@@ -39,18 +40,19 @@ pub(super) fn resolve_definition<'a>(
     expr: &'a syntax::Expr,
     scope: &ModuleScope<'a>,
     next_id: &mut usize,
-    mut on_name: impl FnMut(&syntax::Identifier, ValueTarget<'a>),
-) -> Result<(), ResolveError> {
+    targets: &mut ValueTargets<'a>,
+) -> Result<Vec<ValueReference>, ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
         scopes: vec![],
-        on_name: &mut on_name,
+        targets,
         module: Some(scope),
         first_id: *next_id,
     };
-    let result = resolver.resolve(expr, &mut Vec::new());
+    let mut references = Vec::new();
+    let result = resolver.resolve(expr, &mut references);
     *next_id += resolver.declarations.len();
-    result
+    result.map(|()| references)
 }
 
 pub(super) fn resolve_type_body<'a>(
@@ -58,12 +60,12 @@ pub(super) fn resolve_type_body<'a>(
     bindings: &'a [syntax::Attributed<syntax::BindingDefinition>],
     scope: &ModuleScope<'a>,
     next_id: &mut usize,
-    mut on_name: impl FnMut(&syntax::Identifier, ValueTarget<'a>),
+    targets: &mut ValueTargets<'a>,
 ) -> Result<(), ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
         scopes: vec![HashMap::new()],
-        on_name: &mut on_name,
+        targets,
         module: Some(scope),
         first_id: *next_id,
     };
@@ -80,7 +82,7 @@ pub(super) fn resolve_type_body<'a>(
 struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
     scopes: Vec<HashMap<&'a str, ValueId>>,
-    on_name: &'callback mut dyn FnMut(&syntax::Identifier, ValueTarget<'a>),
+    targets: &'callback mut ValueTargets<'a>,
     module: Option<&'callback ModuleScope<'a>>,
     first_id: usize,
 }
@@ -103,7 +105,9 @@ impl<'a> Resolver<'a, '_> {
             name: name.as_str().into(),
             cursor: name.cursor,
         });
-        (self.on_name)(name, ValueTarget::Binding(id));
+        self.targets
+            .names
+            .insert(ptr::from_ref(name), ValueTarget::Binding(id));
         Ok(id)
     }
 
@@ -127,7 +131,7 @@ impl<'a> Resolver<'a, '_> {
                 cursor: name.cursor,
             });
         }
-        (self.on_name)(name, target);
+        self.targets.names.insert(ptr::from_ref(name), target);
     }
 
     fn resolve(
@@ -172,7 +176,15 @@ impl<'a> Resolver<'a, '_> {
                     self.resolve(item, references)?;
                 }
             }
-            syntax::Expr::Tag(_) => {}
+            syntax::Expr::Tag(tag) => {
+                if let Some(scope) = self.module {
+                    let resolved = resolve_tag(scope, tag)?;
+                    for argument in &resolved.arguments {
+                        self.resolve(argument, references)?;
+                    }
+                    self.targets.tags.insert(ptr::from_ref(tag), resolved);
+                }
+            }
             syntax::Expr::Body(body) => {
                 if let Some(bindings) = &body.bindings {
                     self.scopes.push(HashMap::new());
@@ -227,6 +239,88 @@ impl<'a> Resolver<'a, '_> {
         self.scopes.pop();
         Ok(())
     }
+}
+
+fn resolve_tag<'a>(
+    scope: &ModuleScope<'a>,
+    tag: &'a syntax::Tag,
+) -> Result<ResolvedTag<'a>, ResolveError> {
+    let (name, qualifiers) = tag.name.as_slice().split_last().expect("a tag has a name");
+    if let Some(qualifier) = qualifiers.first() {
+        return Err(scope
+            .module_errors
+            .get(qualifier.as_str())
+            .cloned()
+            .unwrap_or(ResolveError::ModuleReference {
+                cursor: qualifier.cursor,
+            }));
+    }
+    if let Some(error) = scope.value_errors.get(name.as_str()) {
+        return Err(error.clone());
+    }
+    let invalid = |message, cursor| ResolveError::InvalidTag { message, cursor };
+    let Some(&target) = scope.values.get(name.as_str()) else {
+        return Err(unknown_value(name));
+    };
+    let ValueTarget::Constructor(owner, type_parameters) = target else {
+        return Err(invalid(
+            format!("{:?} is not a tag constructor", name.as_str()),
+            name.cursor,
+        ));
+    };
+    let Some(parameters) = scope.tagged_constructors.get(&owner) else {
+        return Err(invalid(
+            format!("{:?} has no @tag attribute", name.as_str()),
+            name.cursor,
+        ));
+    };
+    if tag
+        .children
+        .as_ref()
+        .is_some_and(|children| !children.is_empty())
+    {
+        return Err(ResolveError::Unsupported {
+            construct: "tag children",
+            cursor: name.cursor,
+        });
+    }
+    let mut arguments = vec![None; parameters.len()];
+    for argument in &tag.arguments {
+        let label = argument.name.as_str();
+        let Some(index) = parameters
+            .iter()
+            .position(|parameter| parameter.item.name.as_str() == label)
+        else {
+            return Err(invalid(
+                format!("unknown tag argument {label:?}"),
+                argument.name.cursor,
+            ));
+        };
+        if arguments[index].replace(&argument.value).is_some() {
+            return Err(invalid(
+                format!("duplicate tag argument {label:?}"),
+                argument.name.cursor,
+            ));
+        }
+    }
+    let arguments = arguments
+        .into_iter()
+        .zip(*parameters)
+        .map(|(arg, parameter)| {
+            arg.ok_or_else(|| {
+                invalid(
+                    format!("missing tag argument {:?}", parameter.item.name.as_str()),
+                    name.cursor,
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    Ok(ResolvedTag {
+        owner,
+        name,
+        type_parameters,
+        arguments,
+    })
 }
 
 fn unknown_value(name: &syntax::Identifier) -> ResolveError {
