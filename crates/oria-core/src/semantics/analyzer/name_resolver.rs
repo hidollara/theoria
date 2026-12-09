@@ -138,7 +138,13 @@ pub(super) struct ResolvedTag<'a> {
     pub(super) name: &'a syntax::Identifier,
     pub(super) type_parameters: &'a [syntax::TypeParameter],
     pub(super) parameters: &'a [syntax::Attributed<syntax::Parameter>],
-    pub(super) arguments: Vec<(usize, &'a syntax::Expr)>,
+    pub(super) arguments: Vec<(usize, CallArgument<'a>)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CallArgument<'a> {
+    Expr(&'a syntax::Expr),
+    Array(&'a [syntax::Expr]),
 }
 
 impl<'a> ValueTargets<'a> {

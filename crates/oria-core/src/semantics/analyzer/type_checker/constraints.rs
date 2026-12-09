@@ -7,8 +7,8 @@ use super::definitions::unresolved_cycle;
 use super::generic::has_parameter;
 use super::members::constructed_type;
 use super::{
-    CallArguments, CallSite, CheckError, MemberState, State, Type, TypeTarget, ValueId,
-    collect_alternatives, is_assignable, union_type,
+    CallArgument, CallArguments, CallSite, CheckError, MemberState, State, Type, TypeTarget,
+    ValueId, collect_alternatives, is_assignable, union_type,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -81,7 +81,7 @@ enum Operation<'expr> {
         enclosing: usize,
     },
     Member(&'expr NameReference, bool),
-    Call(CallArguments<Vec<(usize, &'expr Expr)>>),
+    Call(CallArguments<Vec<(usize, CallArgument<'expr>)>>),
 }
 
 #[derive(Clone)]
@@ -994,12 +994,15 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         context: &mut ConstraintContext<'expr, '_, '_>,
         callee: TermId,
-        arguments: CallArguments<impl Iterator<Item = (usize, &'expr Expr)> + Clone>,
+        arguments: CallArguments<impl Iterator<Item = (usize, CallArgument<'expr>)> + Clone>,
     ) -> Option<TermId> {
         let actual = arguments
             .supplied
             .clone()
-            .map(|(_, argument)| self.expression(context, argument, ExprUse::Expected))
+            .map(|(_, argument)| match argument {
+                CallArgument::Expr(expr) => self.expression(context, expr, ExprUse::Expected),
+                CallArgument::Array(items) => self.array(context, items, ExprUse::Expected),
+            })
             .collect::<Option<Vec<_>>>()?;
         let callee = self.representative(callee);
         if self.awaiting_type(callee) {
@@ -1019,17 +1022,20 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         callee: TermId,
         actual: &[TermId],
-        arguments: CallArguments<impl Iterator<Item = (usize, &'expr Expr)>>,
+        arguments: CallArguments<impl Iterator<Item = (usize, CallArgument<'expr>)>>,
     ) -> Option<TermId> {
         if let Term::Function(parameters, result) = &self.terms[callee] {
             if parameters.len() != arguments.arity {
                 return None;
             }
             self.requirements.extend(arguments.supplied.zip(actual).map(
-                |((index, expr), &actual)| Requirement {
+                |((index, argument), &actual)| Requirement {
                     actual,
                     expected: parameters[index],
-                    expression: Some(ptr::from_ref(expr)),
+                    expression: match argument {
+                        CallArgument::Expr(expr) => Some(ptr::from_ref(expr)),
+                        CallArgument::Array(_) => None,
+                    },
                 },
             ));
             return Some(*result);

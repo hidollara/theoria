@@ -5,14 +5,77 @@ use std::collections::HashMap;
 
 pub(super) struct TaggedConstructor<'a> {
     pub(super) parameters: &'a [syntax::Attributed<syntax::Parameter>],
-    pub(super) labels: Vec<&'a str>,
+    pub(super) labels: Vec<Option<&'a str>>,
+    pub(super) children: Option<(usize, ChildShape)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ChildShape {
+    Single,
+    Array,
+}
+
+impl ChildShape {
+    fn declared(mut ty: &syntax::Type) -> Self {
+        while let syntax::Type::Group(inner) = ty {
+            ty = inner;
+        }
+        match ty {
+            syntax::Type::Array(_) => Self::Array,
+            _ => Self::Single,
+        }
+    }
 }
 
 impl<'a> TaggedConstructor<'a> {
     fn new(parameters: &'a [syntax::Attributed<syntax::Parameter>]) -> Result<Self, ResolveError> {
         let mut seen = HashMap::new();
         let mut labels = Vec::with_capacity(parameters.len());
-        for parameter in parameters {
+        let mut children = None;
+        for (index, parameter) in parameters.iter().enumerate() {
+            let mut children_attributes = parameter
+                .attributes
+                .iter()
+                .filter(|attr| attr.name.as_str() == "children");
+            if let Some(attr) = children_attributes.next() {
+                if attr.argument.is_some() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@children does not take an argument".into(),
+                        cursor: attr.name.cursor,
+                    });
+                }
+                if let Some(duplicate) = children_attributes.next() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "duplicate @children attribute".into(),
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                if children.is_some() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "a tag can have only one child parameter".into(),
+                        cursor: attr.name.cursor,
+                    });
+                }
+                if let Some(rename) = parameter
+                    .attributes
+                    .iter()
+                    .find(|attr| attr.name.as_str() == "attr")
+                {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@attr cannot name a @children parameter".into(),
+                        cursor: rename.name.cursor,
+                    });
+                }
+                let Some(ty) = &parameter.item.ty else {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@children requires a type annotation".into(),
+                        cursor: attr.name.cursor,
+                    });
+                };
+                children = Some((index, ChildShape::declared(ty)));
+                labels.push(None);
+                continue;
+            }
             let mut attributes = parameter
                 .attributes
                 .iter()
@@ -44,9 +107,13 @@ impl<'a> TaggedConstructor<'a> {
                     cursor: label.cursor,
                 });
             }
-            labels.push(label.as_str());
+            labels.push(Some(label.as_str()));
         }
-        Ok(Self { parameters, labels })
+        Ok(Self {
+            parameters,
+            labels,
+            children,
+        })
     }
 }
 

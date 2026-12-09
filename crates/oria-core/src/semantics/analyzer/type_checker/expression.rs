@@ -3,8 +3,8 @@ use super::constraints::BindingSolution;
 use super::definitions::DefinitionResult;
 use super::generic::{CallTypeParameters, InstantiatedCall};
 use super::{
-    BindingEntry, CallArguments, CallSite, CheckError, Definition, ExprKind, LocalBinding, State,
-    TypeChecker, TypedExpr, collect_alternatives, is_assignable, same_type,
+    BindingEntry, CallArgument, CallArguments, CallSite, CheckError, Definition, ExprKind,
+    LocalBinding, State, TypeChecker, TypedExpr, collect_alternatives, is_assignable, same_type,
 };
 use crate::semantics::{Type, ValueId};
 use crate::{Cursor, syntax};
@@ -723,6 +723,22 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 body: Box::new(body),
             },
         })
+    }
+
+    pub(super) fn check_call_argument(
+        &mut self,
+        argument: CallArgument<'a>,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        match argument {
+            CallArgument::Expr(expr) => self.check_expr(expr, expected, cursor),
+            CallArgument::Array(items) => {
+                let array = self.infer_array(items, expected, cursor)?;
+                self.check_expected(&array.ty, expected, cursor)?;
+                Ok(array)
+            }
+        }
     }
 
     fn infer_array(

@@ -1,4 +1,5 @@
-use super::{ModuleScope, ResolvedDefault, ResolvedTag, ValueTarget, ValueTargets};
+use super::scope::ChildShape;
+use super::{CallArgument, ModuleScope, ResolvedDefault, ResolvedTag, ValueTarget, ValueTargets};
 use crate::semantics::{
     ResolveError, ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values,
 };
@@ -216,7 +217,14 @@ impl<'a> Resolver<'a, '_> {
                 if let Some(scope) = self.module {
                     let resolved = resolve_tag(scope, tag)?;
                     for &(_, argument) in &resolved.arguments {
-                        self.resolve(argument, references)?;
+                        match argument {
+                            CallArgument::Expr(expr) => self.resolve(expr, references)?,
+                            CallArgument::Array(items) => {
+                                for item in items {
+                                    self.resolve(item, references)?;
+                                }
+                            }
+                        }
                     }
                     self.targets.tags.insert(ptr::from_ref(tag), resolved);
                 }
@@ -321,26 +329,48 @@ fn resolve_tag<'a>(
     };
     let constructor = constructor.as_ref().map_err(Clone::clone)?;
     let parameters = constructor.parameters;
-    if tag
-        .children
-        .as_ref()
-        .is_some_and(|children| !children.is_empty())
-    {
-        return Err(ResolveError::Unsupported {
-            construct: "tag children",
-            cursor: name.cursor,
-        });
-    }
     let mut arguments = vec![None; parameters.len()];
+    let children = tag.children.as_deref().unwrap_or_default();
+    if let Some((index, shape)) = constructor.children {
+        arguments[index] = match (shape, children) {
+            (ChildShape::Array, _) => Some(CallArgument::Array(children)),
+            (ChildShape::Single, [child]) => Some(CallArgument::Expr(child)),
+            (ChildShape::Single, []) if default_attributes(&parameters[index]).next().is_some() => {
+                None
+            }
+            (ChildShape::Single, _) => {
+                return Err(invalid(
+                    format!(
+                        "tag {:?} expects one child, found {}",
+                        name.as_str(),
+                        children.len()
+                    ),
+                    name.cursor,
+                ));
+            }
+        };
+    } else if !children.is_empty() {
+        return Err(invalid(
+            format!("tag {:?} does not accept children", name.as_str()),
+            name.cursor,
+        ));
+    }
     for argument in &tag.arguments {
         let label = argument.name.as_str();
-        let Some(index) = constructor.labels.iter().position(|&name| name == label) else {
+        let Some(index) = constructor
+            .labels
+            .iter()
+            .position(|&name| name == Some(label))
+        else {
             return Err(invalid(
                 format!("unknown tag argument {label:?}"),
                 argument.name.cursor,
             ));
         };
-        if arguments[index].replace(&argument.value).is_some() {
+        if arguments[index]
+            .replace(CallArgument::Expr(&argument.value))
+            .is_some()
+        {
             return Err(invalid(
                 format!("duplicate tag argument {label:?}"),
                 argument.name.cursor,
@@ -349,7 +379,10 @@ fn resolve_tag<'a>(
     }
     for ((argument, parameter), label) in arguments.iter().zip(parameters).zip(&constructor.labels)
     {
-        if argument.is_none() && default_attributes(parameter).next().is_none() {
+        if let Some(label) = label
+            && argument.is_none()
+            && default_attributes(parameter).next().is_none()
+        {
             return Err(invalid(
                 format!("missing tag argument {label:?}"),
                 name.cursor,

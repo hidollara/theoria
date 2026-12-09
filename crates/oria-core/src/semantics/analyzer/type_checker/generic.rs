@@ -2,8 +2,8 @@ use super::super::name_resolver::ValueTarget;
 use super::constraints::union_remainder;
 use super::expression::expression_cursor;
 use super::{
-    CallArguments, CallSite, CheckError, ExprKind, TypeChecker, TypedExpr, collect_alternatives,
-    inference::intersect, is_assignable, same_type, union_type,
+    CallArgument, CallArguments, CallSite, CheckError, ExprKind, TypeChecker, TypedExpr,
+    collect_alternatives, inference::intersect, is_assignable, same_type, union_type,
 };
 use crate::{
     Cursor,
@@ -287,7 +287,7 @@ impl<'a> TypeChecker<'a, '_> {
         callee: TypedExpr,
         type_parameters: CallTypeParameters<'_>,
         site: CallSite<'_>,
-        arguments: CallArguments<impl Iterator<Item = (usize, &'a syntax::Expr)> + Clone>,
+        arguments: CallArguments<impl Iterator<Item = (usize, CallArgument<'a>)> + Clone>,
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<InstantiatedCall, CheckError> {
@@ -332,7 +332,7 @@ impl<'a> TypeChecker<'a, '_> {
                 if !has_parameter(pattern, fixed) {
                     continue;
                 }
-                match self.check_expr(argument, None, cursor) {
+                match self.check_call_argument(argument, None, cursor) {
                     Ok(expr) => {
                         let mut matches = Vec::new();
                         collect_candidates(pattern, &expr.ty, fixed, &mut matches);
@@ -341,7 +341,13 @@ impl<'a> TypeChecker<'a, '_> {
                                 candidates[index].provisional.push(ty.clone());
                             }
                         } else {
-                            let cursor = expression_cursor(argument).or(cursor);
+                            let cursor = match argument {
+                                CallArgument::Expr(expr) => expression_cursor(expr),
+                                CallArgument::Array(items) => {
+                                    items.first().and_then(expression_cursor)
+                                }
+                            }
+                            .or(cursor);
                             for (index, ty) in matches {
                                 candidates[index].inputs.push((ty.clone(), cursor));
                             }
@@ -409,7 +415,7 @@ impl<'a> TypeChecker<'a, '_> {
             .collect();
         let checked_arguments =
             self.check_each(arguments.supplied, |checker, (index, argument)| {
-                checker.check_expr(argument, Some(&parameters[index]), cursor)
+                checker.check_call_argument(argument, Some(&parameters[index]), cursor)
             })?;
         let result = substitute(result, &substitutions);
         let callee = Box::new(TypedExpr {

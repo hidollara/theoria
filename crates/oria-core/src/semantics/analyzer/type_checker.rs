@@ -11,8 +11,8 @@ use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 use self::members::{MemberState, TypeCandidates};
 use super::name_resolver::{
-    ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope,
-    ValueTargets,
+    CallArgument, ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType,
+    TypeScope, ValueTargets,
 };
 use crate::semantics::library::{
     Binding, BindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration, TypedExpr,
@@ -206,11 +206,16 @@ struct CallArguments<I> {
     supplied: I,
 }
 
-impl<'a> CallArguments<std::iter::Enumerate<std::slice::Iter<'a, syntax::Expr>>> {
-    fn positional(arguments: &'a [syntax::Expr]) -> Self {
-        Self {
+impl CallArguments<()> {
+    fn positional(
+        arguments: &[syntax::Expr],
+    ) -> CallArguments<impl Iterator<Item = (usize, CallArgument<'_>)> + Clone> {
+        CallArguments {
             arity: arguments.len(),
-            supplied: arguments.iter().enumerate(),
+            supplied: arguments
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| (index, CallArgument::Expr(expr))),
         }
     }
 }
@@ -718,6 +723,260 @@ mod tests {
             ExprKind::Reference(definition.parameters[0].0)
         );
         assert_eq!(library.bindings[2].ty(), library.bindings[0].ty());
+    }
+
+    #[test]
+    fn tag_children_are_an_array_and_infer_the_constructor_type_arguments() {
+        let module = parse_from_str(
+            "@tag type Leaf = [] {} leaf: Leaf
+             @tag type Row<T> = [@children items: *T] {}
+             row = <Row><Leaf/>(leaf)</Row>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let leaf = library.bindings[0].ty();
+        let BindingBody::Definition(row) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call {
+            type_arguments,
+            arguments,
+            ..
+        } = &row.kind
+        else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(type_arguments, std::slice::from_ref(leaf));
+        assert_eq!(arguments[0].ty, Type::Array(Box::new(leaf.clone())));
+        let ExprKind::Array(items) = &arguments[0].kind else {
+            panic!("expected a child array");
+        };
+        assert!(
+            matches!(&items[0].kind, ExprKind::Call { callee, .. } if callee.kind == ExprKind::Constructor(TypeId(0)))
+        );
+        assert_eq!(items[1].kind, ExprKind::Reference(ValueId(0)));
+    }
+
+    #[test]
+    fn both_empty_tag_forms_supply_an_empty_array() {
+        let module = parse_from_str(
+            "type Leaf: {}
+             @tag type Row<T> = [@children items: *T] {}
+             paired = (<Row></Row>): Row<Leaf>
+             short = (<Row/>): Row<Leaf>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        for binding in &library.bindings {
+            let BindingBody::Definition(expr) = &binding.body else {
+                panic!("expected a binding definition");
+            };
+            let ExprKind::Ascribed(row) = &expr.kind else {
+                panic!("expected a type ascription");
+            };
+            let ExprKind::Call { arguments, .. } = &row.kind else {
+                panic!("expected a constructor call");
+            };
+            assert_eq!(arguments[0].kind, ExprKind::Array(vec![]));
+            assert_eq!(
+                arguments[0].ty,
+                Type::Array(Box::new(Type::Named {
+                    target: TypeTarget::Declaration(TypeId(0)),
+                    arguments: vec![]
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_child_is_passed_directly() {
+        let module = parse_from_str(
+            "type Leaf: {} type Other: {} leaf: Leaf
+             @tag type Panel = [@children item: (Leaf | Other)] {}
+             panel = <Panel>(leaf)</Panel>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call { arguments, .. } = &panel.kind else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: library.bindings[0].ty().clone(),
+                kind: ExprKind::Reference(ValueId(0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_omitted_single_child_can_use_a_default() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag type Panel = [@children @default(= leaf) item: Leaf] {}
+             panel = <Panel/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        assert!(
+            matches!(&panel.kind, ExprKind::Body { result, bindings } if bindings.len() == 1 && matches!(result.kind, ExprKind::Call { .. }))
+        );
+    }
+
+    #[test]
+    fn a_single_child_parameter_reports_an_incorrect_child_count() {
+        for (tag, count) in [("<Panel/>", 0), ("<Panel>(leaf)(leaf)</Panel>", 2)] {
+            let source = format!(
+                "type Leaf: {{}} leaf: Leaf @tag type Panel = [@children item: Leaf] {{}} panel = {tag}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            let expected = format!("tag \"Panel\" expects one child, found {count}");
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, .. })) if message == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn the_child_annotation_determines_the_argument_shape() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag type Panel<T> = [@children item: T] {}
+             @tag type Row<T> = [@children items: (*T)] {}
+             panel = <Panel>(leaf)</Panel>
+             row = <Row>(leaf)</Row>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let leaf = library.bindings[0].ty();
+        assert_eq!(
+            library.bindings[1].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(1)),
+                arguments: vec![leaf.clone()]
+            }
+        );
+        assert_eq!(
+            library.bindings[2].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(2)),
+                arguments: vec![leaf.clone()]
+            }
+        );
+    }
+
+    #[test]
+    fn substituting_an_array_for_a_type_parameter_keeps_a_single_child() {
+        let module = parse_from_str(
+            "type Leaf: {} leaves: *Leaf
+             @tag type Panel<T> = [@children items: T] {}
+             panel = <Panel>(leaves)</Panel>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call { arguments, .. } = &panel.kind else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: library.bindings[0].ty().clone(),
+                kind: ExprKind::Reference(ValueId(0))
+            }]
+        );
+    }
+
+    #[test]
+    fn a_child_with_the_wrong_type_reports_a_type_mismatch() {
+        let module = parse_from_str(
+            "type Leaf: {} type Other: {} other: Other
+             @tag type Row = [@children items: *Leaf] {}
+             row = <Row>(other)</Row>",
+        )
+        .unwrap();
+        assert!(
+            matches!(check_bindings(&module), Err(CheckError::TypeMismatch { expected, actual, .. }) if expected == "Leaf" && actual == "Other")
+        );
+    }
+
+    #[test]
+    fn a_default_can_reference_the_child_array() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag type Row<T> = [@default(= items) saved: *T, @children items: *T] { mirror = saved }
+             row = <Row>(leaf)</Row>
+             mirror = row.mirror",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(
+            library.bindings[2].ty(),
+            &Type::Array(Box::new(library.bindings[0].ty().clone()))
+        );
+    }
+
+    #[test]
+    fn children_have_one_tag_parameter_and_no_named_argument() {
+        for (parameters, tag, expected) in [
+            (
+                "",
+                "<Row>(leaf)</Row>",
+                "tag \"Row\" does not accept children",
+            ),
+            (
+                "@children items: *Leaf",
+                "<Row items=(leaf)/>",
+                "unknown tag argument \"items\"",
+            ),
+            (
+                "@children first: *Leaf, @children second: *Leaf",
+                "<Row/>",
+                "a tag can have only one child parameter",
+            ),
+            (
+                "@children first: Leaf, @children second: *Leaf",
+                "<Row/>",
+                "a tag can have only one child parameter",
+            ),
+            (
+                "@children @children items: *Leaf",
+                "<Row/>",
+                "duplicate @children attribute",
+            ),
+            (
+                "@children items",
+                "<Row/>",
+                "@children requires a type annotation",
+            ),
+            (
+                "@children(items) items: *Leaf",
+                "<Row/>",
+                "@children does not take an argument",
+            ),
+            (
+                "@attr(items) @children items: *Leaf",
+                "<Row/>",
+                "@attr cannot name a @children parameter",
+            ),
+        ] {
+            let source = format!(
+                "type Leaf: {{}} leaf: Leaf @tag type Row = [{parameters}] {{}} row = {tag}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, .. })) if message == expected),
+                "{source}"
+            );
+        }
     }
 
     #[test]
