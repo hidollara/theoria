@@ -7,8 +7,8 @@ use super::definitions::unresolved_cycle;
 use super::generic::has_parameter;
 use super::members::constructed_type;
 use super::{
-    CallSite, CheckError, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives,
-    is_assignable, union_type,
+    CallArguments, CallSite, CheckError, MemberState, State, Type, TypeTarget, ValueId,
+    collect_alternatives, is_assignable, union_type,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -81,7 +81,7 @@ enum Operation<'expr> {
         enclosing: usize,
     },
     Member(&'expr NameReference, bool),
-    Call(Vec<&'expr Expr>),
+    Call(CallArguments<Vec<(usize, &'expr Expr)>>),
 }
 
 #[derive(Clone)]
@@ -380,6 +380,20 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
             constraints.local_values.insert(id, term);
             constraints.scope_parameters.push(term);
         }
+        for id in parameters {
+            if let Some(default) = self.value_targets.parameter_default(id) {
+                let expected = constraints.local_values[&id];
+                let Some(actual) = constraints.expression(self, default.expr, ExprUse::Expected)
+                else {
+                    return constraints.dependency_error.take().map_or(Ok(None), Err);
+                };
+                constraints.requirements.push(Requirement {
+                    actual,
+                    expected,
+                    expression: Some(ptr::from_ref(default.expr)),
+                });
+            }
+        }
         let collected = constraints.collect_bindings(self, body.bindings);
         if let Some(error) = constraints.dependency_error {
             return Err(error);
@@ -452,7 +466,7 @@ impl<'expr> Constraints<'expr> {
             }
             Expr::Call { callee, arguments } => {
                 let callee = self.expression(context, callee, ExprUse::Callee)?;
-                self.call(context, callee, arguments.iter())
+                self.call(context, callee, CallArguments::positional(arguments))
             }
             Expr::Tag(tag) => {
                 let tag = context
@@ -470,7 +484,14 @@ impl<'expr> Constraints<'expr> {
                     site,
                     true,
                 )?;
-                self.call(context, callee, tag.arguments.iter().copied())
+                self.call(
+                    context,
+                    callee,
+                    CallArguments {
+                        arity: tag.parameters.len(),
+                        supplied: tag.arguments.iter().copied(),
+                    },
+                )
             }
             Expr::Match {
                 arguments,
@@ -718,7 +739,14 @@ impl<'expr> Constraints<'expr> {
                         None
                     } else {
                         let actual = actual.to_vec();
-                        Some(self.apply_call(callee, &actual, arguments.iter().copied())?)
+                        Some(self.apply_call(
+                            callee,
+                            &actual,
+                            CallArguments {
+                                arity: arguments.arity,
+                                supplied: arguments.supplied.iter().copied(),
+                            },
+                        )?)
                     }
                 }
             };
@@ -966,16 +994,23 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         context: &mut ConstraintContext<'expr, '_, '_>,
         callee: TermId,
-        arguments: impl Iterator<Item = &'expr Expr> + Clone,
+        arguments: CallArguments<impl Iterator<Item = (usize, &'expr Expr)> + Clone>,
     ) -> Option<TermId> {
         let actual = arguments
+            .supplied
             .clone()
-            .map(|argument| self.expression(context, argument, ExprUse::Expected))
+            .map(|(_, argument)| self.expression(context, argument, ExprUse::Expected))
             .collect::<Option<Vec<_>>>()?;
         let callee = self.representative(callee);
         if self.awaiting_type(callee) {
             let dependencies = std::iter::once(callee).chain(actual).collect();
-            return Some(self.defer(dependencies, Operation::Call(arguments.collect())));
+            return Some(self.defer(
+                dependencies,
+                Operation::Call(CallArguments {
+                    arity: arguments.arity,
+                    supplied: arguments.supplied.collect(),
+                }),
+            ));
         }
         self.apply_call(callee, &actual, arguments)
     }
@@ -984,24 +1019,29 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         callee: TermId,
         actual: &[TermId],
-        arguments: impl Iterator<Item = &'expr Expr>,
+        arguments: CallArguments<impl Iterator<Item = (usize, &'expr Expr)>>,
     ) -> Option<TermId> {
         if let Term::Function(parameters, result) = &self.terms[callee] {
-            if parameters.len() != actual.len() {
+            if parameters.len() != arguments.arity {
                 return None;
             }
-            self.requirements
-                .extend(arguments.zip(actual).zip(parameters).map(
-                    |((expr, &actual), &expected)| Requirement {
-                        actual,
-                        expected,
-                        expression: Some(ptr::from_ref(expr)),
-                    },
-                ));
+            self.requirements.extend(arguments.supplied.zip(actual).map(
+                |((index, expr), &actual)| Requirement {
+                    actual,
+                    expected: parameters[index],
+                    expression: Some(ptr::from_ref(expr)),
+                },
+            ));
             return Some(*result);
         }
         let result = self.term(Term::Variable);
-        let callable = self.term(Term::Function(actual.to_vec(), result));
+        let mut parameters = Vec::with_capacity(arguments.arity);
+        for ((index, _), &actual) in arguments.supplied.zip(actual) {
+            parameters.resize_with(index, || self.term(Term::Variable));
+            parameters.push(actual);
+        }
+        parameters.resize_with(arguments.arity, || self.term(Term::Variable));
+        let callable = self.term(Term::Function(parameters, result));
         self.equalities.push((callee, callable));
         Some(result)
     }

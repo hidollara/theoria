@@ -2,7 +2,7 @@ use super::super::name_resolver::ValueTarget;
 use super::constraints::union_remainder;
 use super::expression::expression_cursor;
 use super::{
-    CallSite, CheckError, ExprKind, TypeChecker, TypedExpr, collect_alternatives,
+    CallArguments, CallSite, CheckError, ExprKind, TypeChecker, TypedExpr, collect_alternatives,
     inference::intersect, is_assignable, same_type, union_type,
 };
 use crate::{
@@ -65,6 +65,26 @@ pub(super) struct CallTypeParameters<'a> {
     pub(super) inferred: &'a [syntax::TypeParameter],
 }
 
+pub(super) struct InstantiatedCall {
+    pub(super) callee: Box<TypedExpr>,
+    pub(super) type_arguments: Vec<Type>,
+    pub(super) arguments: Vec<TypedExpr>,
+    pub(super) result: Type,
+}
+
+impl InstantiatedCall {
+    pub(super) fn into_expr(self) -> TypedExpr {
+        TypedExpr {
+            ty: self.result,
+            kind: ExprKind::Call {
+                callee: self.callee,
+                type_arguments: self.type_arguments,
+                arguments: self.arguments,
+            },
+        }
+    }
+}
+
 fn enclosing_arguments(count: usize) -> Vec<Type> {
     (0..count)
         .map(|index| Type::Named {
@@ -91,7 +111,7 @@ impl<'a> TypeChecker<'a, '_> {
                 inferred: parameters,
             },
             reference.into(),
-            arguments.iter(),
+            arguments,
             expected,
             cursor,
         )
@@ -247,25 +267,44 @@ impl<'a> TypeChecker<'a, '_> {
         callee: TypedExpr,
         type_parameters: CallTypeParameters<'_>,
         site: CallSite<'_>,
-        arguments: impl ExactSizeIterator<Item = &'a syntax::Expr> + Clone,
+        arguments: &'a [syntax::Expr],
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
+        self.instantiate_call(
+            callee,
+            type_parameters,
+            site,
+            CallArguments::positional(arguments),
+            expected,
+            cursor,
+        )
+        .map(InstantiatedCall::into_expr)
+    }
+
+    pub(super) fn instantiate_call(
+        &mut self,
+        callee: TypedExpr,
+        type_parameters: CallTypeParameters<'_>,
+        site: CallSite<'_>,
+        arguments: CallArguments<impl Iterator<Item = (usize, &'a syntax::Expr)> + Clone>,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<InstantiatedCall, CheckError> {
         let Type::Function { parameters, result } = &callee.ty else {
             return Err(CheckError::NotCallable {
                 actual: self.describe(&callee.ty),
                 cursor,
             });
         };
-        if parameters.len() != arguments.len() {
+        if parameters.len() != arguments.arity {
             return Err(CheckError::ArgumentCount {
                 expected: parameters.len(),
-                actual: arguments.len(),
+                actual: arguments.arity,
                 cursor,
             });
         }
 
-        let mut actual_arguments: Vec<_> = (0..arguments.len()).map(|_| None).collect();
         let fixed = type_parameters.fixed.len();
         let explicit = if let Some(solved) = self.solved_type_arguments(site.name) {
             solved.iter().cloned().map(Some).collect()
@@ -287,9 +326,9 @@ impl<'a> TypeChecker<'a, '_> {
                 .iter()
                 .map(|_| Candidates::default())
                 .collect();
-            for ((argument, pattern), actual) in
-                arguments.clone().zip(parameters).zip(&mut actual_arguments)
-            {
+            let mut actual_arguments = Vec::new();
+            for (index, argument) in arguments.supplied.clone() {
+                let pattern = &parameters[index];
                 if !has_parameter(pattern, fixed) {
                     continue;
                 }
@@ -306,7 +345,7 @@ impl<'a> TypeChecker<'a, '_> {
                             for (index, ty) in matches {
                                 candidates[index].inputs.push((ty.clone(), cursor));
                             }
-                            *actual = Some(expr);
+                            actual_arguments.push((index, expr));
                         }
                     }
                     Err(error) if error.needs_expected_type() => {}
@@ -340,11 +379,10 @@ impl<'a> TypeChecker<'a, '_> {
                     return Err(unresolved);
                 };
                 if !add_residual_candidates(
-                    parameters
+                    actual_arguments
                         .iter()
-                        .zip(&actual_arguments)
-                        .filter_map(|(pattern, actual)| {
-                            Some((pattern, &actual.as_ref()?.ty, Coverage::Required))
+                        .map(|(index, actual)| {
+                            (&parameters[*index], &actual.ty, Coverage::Required)
                         })
                         .chain(
                             expected
@@ -369,24 +407,23 @@ impl<'a> TypeChecker<'a, '_> {
             .iter()
             .map(|ty| substitute(ty, &substitutions))
             .collect();
-        let checked_arguments = self.check_each(
-            arguments.zip(&parameters),
-            |checker, (argument, parameter)| checker.check_expr(argument, Some(parameter), cursor),
-        )?;
+        let checked_arguments =
+            self.check_each(arguments.supplied, |checker, (index, argument)| {
+                checker.check_expr(argument, Some(&parameters[index]), cursor)
+            })?;
         let result = substitute(result, &substitutions);
-        Ok(TypedExpr {
-            ty: result.clone(),
-            kind: ExprKind::Call {
-                callee: Box::new(TypedExpr {
-                    ty: Type::Function {
-                        parameters,
-                        result: Box::new(result),
-                    },
-                    kind: callee.kind,
-                }),
-                type_arguments: arguments_for_parameters,
-                arguments: checked_arguments,
+        let callee = Box::new(TypedExpr {
+            ty: Type::Function {
+                parameters,
+                result: Box::new(result.clone()),
             },
+            kind: callee.kind,
+        });
+        Ok(InstantiatedCall {
+            callee,
+            type_arguments: arguments_for_parameters,
+            arguments: checked_arguments,
+            result,
         })
     }
 

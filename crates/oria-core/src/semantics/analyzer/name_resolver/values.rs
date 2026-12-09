@@ -1,9 +1,9 @@
-use super::{ModuleScope, ResolvedTag, ValueTarget, ValueTargets};
+use super::{ModuleScope, ResolvedDefault, ResolvedTag, ValueTarget, ValueTargets};
 use crate::semantics::{
     ResolveError, ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values,
 };
 use crate::syntax;
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::{HashMap, HashSet, hash_map::Entry};
 use std::ptr;
 
 /// Resolve unqualified value names in one module's binding definitions.
@@ -70,8 +70,44 @@ pub(super) fn resolve_type_body<'a>(
         first_id: *next_id,
     };
     let result = (|| {
-        for parameter in parameters {
-            resolver.declare(&parameter.item.name)?;
+        let ids = parameters
+            .iter()
+            .map(|parameter| resolver.declare(&parameter.item.name))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (parameter, &id) in parameters.iter().zip(&ids) {
+            let mut attributes = default_attributes(parameter);
+            if let Some(attribute) = attributes.next() {
+                if let Some(duplicate) = attributes.next() {
+                    return Err(ResolveError::InvalidDefault {
+                        message: "duplicate @default attribute",
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                let Some(syntax::AttributeArg::Expr(default)) = &attribute.argument else {
+                    return Err(ResolveError::InvalidDefault {
+                        message: "@default requires an expression written as @default(= expression)",
+                        cursor: attribute.name.cursor,
+                    });
+                };
+                let mut references = Vec::new();
+                resolver.resolve(default, &mut references)?;
+                let referenced: HashSet<_> = references
+                    .into_iter()
+                    .map(|reference| reference.target)
+                    .collect();
+                let dependencies = ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, id)| referenced.contains(id).then_some(index))
+                    .collect();
+                resolver.targets.defaults.insert(
+                    id,
+                    ResolvedDefault {
+                        expr: default,
+                        dependencies,
+                    },
+                );
+            }
         }
         resolver.resolve_local_bindings(bindings, &mut Vec::new())
     })();
@@ -179,7 +215,7 @@ impl<'a> Resolver<'a, '_> {
             syntax::Expr::Tag(tag) => {
                 if let Some(scope) = self.module {
                     let resolved = resolve_tag(scope, tag)?;
-                    for argument in &resolved.arguments {
+                    for &(_, argument) in &resolved.arguments {
                         self.resolve(argument, references)?;
                     }
                     self.targets.tags.insert(ptr::from_ref(tag), resolved);
@@ -239,6 +275,15 @@ impl<'a> Resolver<'a, '_> {
         self.scopes.pop();
         Ok(())
     }
+}
+
+fn default_attributes(
+    parameter: &syntax::Attributed<syntax::Parameter>,
+) -> impl Iterator<Item = &syntax::Attribute> {
+    parameter
+        .attributes
+        .iter()
+        .filter(|attribute| attribute.name.as_str() == "default")
 }
 
 fn resolve_tag<'a>(
@@ -303,23 +348,24 @@ fn resolve_tag<'a>(
             ));
         }
     }
-    let arguments = arguments
-        .into_iter()
-        .zip(*parameters)
-        .map(|(arg, parameter)| {
-            arg.ok_or_else(|| {
-                invalid(
-                    format!("missing tag argument {:?}", parameter.item.name.as_str()),
-                    name.cursor,
-                )
-            })
-        })
-        .collect::<Result<_, _>>()?;
+    for (argument, parameter) in arguments.iter().zip(*parameters) {
+        if argument.is_none() && default_attributes(parameter).next().is_none() {
+            return Err(invalid(
+                format!("missing tag argument {:?}", parameter.item.name.as_str()),
+                name.cursor,
+            ));
+        }
+    }
     Ok(ResolvedTag {
         owner,
         name,
         type_parameters,
-        arguments,
+        parameters,
+        arguments: arguments
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, argument)| argument.map(|argument| (index, argument)))
+            .collect(),
     })
 }
 

@@ -42,6 +42,16 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     } = module;
     let binding_count = bindings.len();
     let type_count = declarations.len();
+    // Reserve identities before checking any expressions so defaults may call each other.
+    let mut default_parameters: Vec<_> = value_targets.parameters_with_defaults().collect();
+    default_parameters.sort_unstable_by_key(|id| id.0);
+    let generated_start = constructor_ids_start + type_count;
+    let next_value_id = generated_start + default_parameters.len();
+    let default_functions = default_parameters
+        .into_iter()
+        .enumerate()
+        .map(|(index, parameter)| (parameter, ValueId(generated_start + index)))
+        .collect();
     let mut checker = TypeChecker {
         declarations: &declarations,
         members: members
@@ -56,6 +66,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
                         native_constructor: constructor,
                         members,
                         definition: None,
+                        defaults: Vec::new(),
                     }),
                     ResolvedType::Failed(error) => MemberState::Failed(error),
                 })
@@ -64,6 +75,8 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         type_candidates: (0..type_count).map(|_| TypeCandidates::default()).collect(),
         type_signatures: HashMap::new(),
         constructor_ids_start,
+        next_value_id,
+        default_functions,
         scope: &scope,
         type_parameters: Vec::new(),
         bindings: bindings
@@ -115,7 +128,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             },
         })
         .collect();
-    let members = checker
+    let mut members: Vec<_> = checker
         .members
         .into_iter()
         .map(|member| match member {
@@ -123,7 +136,54 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(Library::new(declarations, members, bindings))
+    let mut generated_bindings = Vec::new();
+    for (owner, members) in declarations.iter().zip(members.iter_mut()) {
+        let Some(CheckedMembers {
+            definition: Some(definition),
+            defaults,
+            ..
+        }) = members
+        else {
+            continue;
+        };
+        for (index, default) in std::mem::take(defaults) {
+            let (id, result) = &definition.parameters[index];
+            let dependencies = &checker
+                .value_targets
+                .parameter_default(*id)
+                .expect("a checked default was resolved")
+                .dependencies;
+            generated_bindings.push((
+                checker.default_functions[id],
+                Binding {
+                    name: format!("<default {} argument {}>", owner.name, index + 1).into(),
+                    body: BindingBody::Definition(TypedExpr {
+                        ty: Type::Function {
+                            parameters: dependencies
+                                .iter()
+                                .map(|&position| definition.parameters[position].1.clone())
+                                .collect(),
+                            result: Box::new(result.clone()),
+                        },
+                        kind: ExprKind::Lambda {
+                            parameters: dependencies
+                                .iter()
+                                .map(|&position| definition.parameters[position].0)
+                                .collect(),
+                            body: Box::new(default),
+                        },
+                    }),
+                },
+            ));
+        }
+    }
+    generated_bindings.sort_unstable_by_key(|(id, _)| id.0);
+    Ok(Library::new(
+        declarations,
+        members,
+        bindings,
+        generated_bindings,
+    ))
 }
 
 struct BindingEntry<'a> {
@@ -137,6 +197,22 @@ struct BindingEntry<'a> {
 struct CallSite<'a> {
     name: &'a syntax::Identifier,
     type_arguments: Option<&'a [syntax::TypeArgument]>,
+}
+
+#[derive(Clone)]
+struct CallArguments<I> {
+    arity: usize,
+    /// Expressions with their parameter indices, in ascending order.
+    supplied: I,
+}
+
+impl<'a> CallArguments<std::iter::Enumerate<std::slice::Iter<'a, syntax::Expr>>> {
+    fn positional(arguments: &'a [syntax::Expr]) -> Self {
+        Self {
+            arity: arguments.len(),
+            supplied: arguments.iter().enumerate(),
+        }
+    }
 }
 
 impl<'a> From<&'a syntax::NameReference> for CallSite<'a> {
@@ -184,6 +260,8 @@ struct TypeChecker<'a, 's> {
     type_candidates: Vec<TypeCandidates>,
     type_signatures: HashMap<ValueId, (TypeId, Rc<Signature>)>,
     constructor_ids_start: usize,
+    next_value_id: usize,
+    default_functions: HashMap<ValueId, ValueId>,
     scope: &'s ModuleScope<'a>,
 
     type_parameters: Vec<&'a syntax::TypeParameter>,
@@ -622,6 +700,286 @@ mod tests {
                 }],
             }
         );
+    }
+
+    #[test]
+    fn omitted_tag_arguments_use_defaults_in_constructor_order() {
+        let module = parse_from_str(
+            "type Width: {}
+             @tag type Panel<T> = [first: T, @default(= first) second: T, @default(= second) third: T] {}
+             width: Width
+             omitted = <Panel first=(width)/>
+             overridden = <Panel third=(width) first=(width) second=(width) />",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        let BindingBody::Definition(omitted) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Body { result, bindings } = &omitted.kind else {
+            panic!("expected temporary bindings for constructor arguments");
+        };
+        let width = library.bindings[0].ty();
+        let reference = |id| TypedExpr {
+            kind: ExprKind::Reference(id),
+            ty: width.clone(),
+        };
+        assert_eq!(bindings[0].expr, reference(ValueId(0)));
+        for index in 1..bindings.len() {
+            let ExprKind::Call {
+                callee,
+                type_arguments,
+                arguments,
+            } = &bindings[index].expr.kind
+            else {
+                panic!("expected a call to the default");
+            };
+            let ExprKind::Reference(helper) = callee.kind else {
+                panic!("expected a reference to a generated binding");
+            };
+            assert_eq!(type_arguments, std::slice::from_ref(width));
+            assert_eq!(arguments, &[reference(bindings[index - 1].id)]);
+            let BindingBody::Definition(lambda) = &library.binding(helper).unwrap().body else {
+                panic!("expected a default binding");
+            };
+            let ExprKind::Lambda { parameters, body } = &lambda.kind else {
+                panic!("expected a default function");
+            };
+            let preceding = definition.parameters[index - 1].0;
+            assert_eq!(parameters, &[preceding]);
+            assert_eq!(body.kind, ExprKind::Reference(preceding));
+        }
+        let ExprKind::Call {
+            callee,
+            type_arguments,
+            arguments,
+        } = &result.kind
+        else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(callee.kind, ExprKind::Constructor(TypeId(1)));
+        assert_eq!(type_arguments, std::slice::from_ref(width));
+        assert_eq!(
+            *arguments,
+            bindings
+                .iter()
+                .map(|binding| reference(binding.id))
+                .collect::<Vec<_>>()
+        );
+        let BindingBody::Definition(overridden) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        assert!(
+            matches!(&overridden.kind, ExprKind::Call { arguments, .. } if arguments.len() == 3)
+        );
+        assert_eq!(overridden.ty, omitted.ty);
+    }
+
+    #[test]
+    fn a_recursive_default_lowers_to_a_call_to_its_own_binding() {
+        let module =
+            parse_from_str("@tag type Node = [@default(= <Node/>) next: Node] {} value = <Node/>")
+                .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let helper = |expr: &TypedExpr| {
+            let ExprKind::Body { bindings, .. } = &expr.kind else {
+                panic!("expected a lowered tag call");
+            };
+            let ExprKind::Call { callee, .. } = &bindings[0].expr.kind else {
+                panic!("expected a default call");
+            };
+            let ExprKind::Reference(helper) = callee.kind else {
+                panic!("expected a reference to the default");
+            };
+            helper
+        };
+        let BindingBody::Definition(value) = &library.bindings[0].body else {
+            panic!("expected a binding definition");
+        };
+        let default = helper(value);
+        let BindingBody::Definition(lambda) = &library.binding(default).unwrap().body else {
+            panic!("expected a default binding");
+        };
+        let ExprKind::Lambda { body, .. } = &lambda.kind else {
+            panic!("expected a default function");
+        };
+        assert_eq!(helper(body), default);
+    }
+
+    #[test]
+    fn a_default_can_infer_its_type_from_a_later_parameter() {
+        let module = parse_from_str(
+            "type Width: {} width: Width
+             @tag type Panel = [@default(= second) first, second: Width] {}
+             panel = <Panel second=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        let width = library.bindings[0].ty();
+        assert_eq!(&definition.parameters[0].1, width);
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Body { bindings, .. } = &panel.kind else {
+            panic!("expected temporary bindings");
+        };
+        let ExprKind::Call { arguments, .. } = &bindings[0].expr.kind else {
+            panic!("expected a call to the default");
+        };
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Reference(bindings[1].id)
+            }]
+        );
+    }
+
+    #[test]
+    fn circular_defaults_with_known_types_are_ordinary_binding_references() {
+        let module = parse_from_str(
+            "type Width: {} width: Width
+             @tag type Panel = [@default(= second) first: Width, @default(= first) second: Width] {}
+             cyclic = <Panel/>
+             supplied = <Panel second=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let body = |index: usize| {
+            let BindingBody::Definition(expr) = &library.bindings[index].body else {
+                panic!("expected a binding definition");
+            };
+            let ExprKind::Body { bindings, .. } = &expr.kind else {
+                panic!("expected ordinary local bindings");
+            };
+            bindings
+        };
+        let cyclic = body(1);
+        for (binding, referenced) in cyclic.iter().zip(cyclic.iter().rev()) {
+            let ExprKind::Call { arguments, .. } = &binding.expr.kind else {
+                panic!("expected a default call");
+            };
+            assert_eq!(arguments[0].kind, ExprKind::Reference(referenced.id));
+        }
+        assert_eq!(body(2)[1].expr.kind, ExprKind::Reference(ValueId(0)));
+    }
+
+    #[test]
+    fn circular_defaults_without_known_types_fail_to_infer_a_parameter() {
+        let module = parse_from_str("@tag type Panel = [@default(= second) first, @default(= first) second] {} panel = <Panel/>").unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferParameter { .. })
+        ));
+    }
+
+    #[test]
+    fn a_supplied_argument_after_a_default_constrains_its_own_parameter() {
+        let module = parse_from_str(
+            "type Height: {} type Width: {}
+             height: Height width: Width
+             @tag type Panel<T> = [@default(= height) h: Height, w: T] {}
+             panel = <Panel w=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Body { result, bindings } = &panel.kind else {
+            panic!("expected temporary bindings for constructor arguments");
+        };
+        let ExprKind::Call {
+            type_arguments,
+            arguments,
+            ..
+        } = &result.kind
+        else {
+            panic!("expected a constructor call");
+        };
+        let width = library.bindings[1].ty();
+        assert_eq!(type_arguments, std::slice::from_ref(width));
+        assert_eq!(
+            arguments[1],
+            TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Reference(bindings[1].id)
+            }
+        );
+        assert_eq!(
+            bindings[1].expr,
+            TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Reference(ValueId(1))
+            }
+        );
+    }
+
+    #[test]
+    fn a_default_is_checked_even_when_the_tag_supplies_the_argument() {
+        let module = parse_from_str(
+            "type Width: {} type Height: {}
+             width: Width height: Height
+             @tag type Panel = [@default(= height) size: Width] {}
+             supplied = <Panel size=(width)/>",
+        )
+        .unwrap();
+        assert!(
+            matches!(check_bindings(&module), Err(CheckError::TypeMismatch { expected, actual, .. }) if expected == "Width" && actual == "Height")
+        );
+    }
+
+    #[test]
+    fn positional_constructor_calls_still_require_all_arguments() {
+        let module = parse_from_str(
+            "type Width: {} width: Width @tag type Panel = [@default(= width) size: Width] {} panel = Panel()",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::ArgumentCount {
+                expected: 1,
+                actual: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_default_supplies_the_type_of_an_unannotated_constructor_parameter() {
+        let module = parse_from_str(
+            "type Width: {} width: Width
+             @tag type Panel = [@default(= width) size] {}
+             panel = <Panel/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        assert_eq!(&definition.parameters[0].1, library.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_default_attribute_requires_one_expression() {
+        for (attributes, expected) in [
+            (
+                "@default(width)",
+                "@default requires an expression written as @default(= expression)",
+            ),
+            (
+                "@default(= width) @default(= width)",
+                "duplicate @default attribute",
+            ),
+        ] {
+            let source = format!(
+                "type Width: {{}} width: Width @tag type Panel = [{attributes} size: Width] {{}}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidDefault { message, cursor: Some(_) })) if message == expected)
+            );
+        }
     }
 
     #[test]

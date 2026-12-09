@@ -180,6 +180,10 @@ impl From<ResolveError> for CheckError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    InvalidDefault {
+        message: &'static str,
+        cursor: Option<Cursor>,
+    },
     InvalidTag {
         message: String,
         cursor: Option<Cursor>,
@@ -225,6 +229,7 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidDefault { message, .. } => f.write_str(message),
             Self::InvalidTag { message, .. } => f.write_str(message),
             Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),
             Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),

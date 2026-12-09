@@ -1,10 +1,10 @@
 use super::super::name_resolver::ValueTarget;
 use super::constraints::BindingSolution;
 use super::definitions::DefinitionResult;
-use super::generic::CallTypeParameters;
+use super::generic::{CallTypeParameters, InstantiatedCall};
 use super::{
-    BindingEntry, CallSite, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker,
-    TypedExpr, collect_alternatives, is_assignable, same_type,
+    BindingEntry, CallArguments, CallSite, CheckError, Definition, ExprKind, LocalBinding, State,
+    TypeChecker, TypedExpr, collect_alternatives, is_assignable, same_type,
 };
 use crate::semantics::{Type, ValueId};
 use crate::{Cursor, syntax};
@@ -278,7 +278,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                                     inferred: parameters,
                                 },
                                 name.into(),
-                                arguments.iter(),
+                                arguments,
                                 expected,
                                 cursor,
                             )?)
@@ -319,27 +319,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     },
                 }
             }
-            syntax::Expr::Tag(tag) => {
-                let tag = self.value_targets.tag(tag).expect("the tag was resolved");
-                let name = tag.name;
-                let parameters = tag.type_parameters;
-                let arguments = tag.arguments.clone();
-                let constructor = self.constructor(tag.owner, parameters, cursor)?;
-                self.infer_instantiated_call(
-                    constructor,
-                    CallTypeParameters {
-                        fixed: &[],
-                        inferred: parameters,
-                    },
-                    CallSite {
-                        name,
-                        type_arguments: None,
-                    },
-                    arguments.into_iter(),
-                    expected,
-                    cursor,
-                )?
-            }
+            syntax::Expr::Tag(tag) => self.infer_tag(tag, expected, cursor)?,
             syntax::Expr::Literal(_) => {
                 return Err(CheckError::Unsupported {
                     construct: "string literals",
@@ -349,6 +329,128 @@ impl<'a, 's> TypeChecker<'a, 's> {
         };
         self.check_expected(&actual.ty, expected, cursor)?;
         Ok(actual)
+    }
+
+    fn infer_tag(
+        &mut self,
+        tag: &syntax::Tag,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let tag = self.value_targets.tag(tag).expect("the tag was resolved");
+        let site = CallSite {
+            name: tag.name,
+            type_arguments: None,
+        };
+        let type_parameters = tag.type_parameters;
+        let parameters = tag.parameters;
+        let arity = parameters.len();
+        let supplied = tag.arguments.clone();
+        let constructor = self.constructor(tag.owner, type_parameters, cursor)?;
+        let call = self.instantiate_call(
+            constructor,
+            CallTypeParameters {
+                fixed: &[],
+                inferred: type_parameters,
+            },
+            site,
+            CallArguments {
+                arity,
+                supplied: supplied.iter().copied(),
+            },
+            expected,
+            cursor,
+        )?;
+        if supplied.len() == arity {
+            return Ok(call.into_expr());
+        }
+        let InstantiatedCall {
+            callee,
+            type_arguments,
+            arguments,
+            result,
+        } = call;
+        let Type::Function {
+            parameters: parameter_types,
+            ..
+        } = &callee.ty
+        else {
+            unreachable!("a tag constructor has a function type");
+        };
+        let mut values: Vec<_> = (0..arity).map(|_| None).collect();
+        for ((index, _), argument) in supplied.into_iter().zip(arguments) {
+            values[index] = Some(argument);
+        }
+        // Defaults may reference any argument binding, including a later one.
+        let locals: Vec<_> = values
+            .iter()
+            .zip(parameter_types)
+            .map(|(value, parameter_type)| {
+                let id = ValueId(self.next_value_id);
+                self.next_value_id += 1;
+                (
+                    id,
+                    value
+                        .as_ref()
+                        .map_or_else(|| parameter_type.clone(), |expr| expr.ty.clone()),
+                )
+            })
+            .collect();
+        let mut bindings = Vec::with_capacity(arity);
+        for (index, (parameter, value)) in parameters.iter().zip(values).enumerate() {
+            let expr = if let Some(value) = value {
+                value
+            } else {
+                let parameter_id = self.local_id(&parameter.item.name);
+                let helper = self.default_functions[&parameter_id];
+                let dependencies = &self
+                    .value_targets
+                    .parameter_default(parameter_id)
+                    .expect("an omitted argument has a default")
+                    .dependencies;
+                let ty = parameter_types[index].clone();
+                TypedExpr {
+                    ty: ty.clone(),
+                    kind: ExprKind::Call {
+                        callee: Box::new(TypedExpr {
+                            ty: Type::Function {
+                                parameters: dependencies
+                                    .iter()
+                                    .map(|&position| parameter_types[position].clone())
+                                    .collect(),
+                                result: Box::new(ty),
+                            },
+                            kind: ExprKind::Reference(helper),
+                        }),
+                        type_arguments: type_arguments.clone(),
+                        arguments: dependencies
+                            .iter()
+                            .map(|&position| local_reference(&locals[position]))
+                            .collect(),
+                    },
+                }
+            };
+            bindings.push(LocalBinding {
+                id: locals[index].0,
+                expr,
+            });
+        }
+        let arguments = locals.iter().map(local_reference).collect();
+        Ok(TypedExpr {
+            ty: result.clone(),
+            kind: ExprKind::Body {
+                result: Box::new(
+                    InstantiatedCall {
+                        callee,
+                        type_arguments,
+                        arguments,
+                        result,
+                    }
+                    .into_expr(),
+                ),
+                bindings,
+            },
+        })
     }
 
     fn check_expected(
@@ -660,6 +762,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
             ty: Type::Array(Box::new(element)),
             kind: ExprKind::Array(items),
         })
+    }
+}
+
+fn local_reference((id, ty): &(ValueId, Type)) -> TypedExpr {
+    TypedExpr {
+        ty: ty.clone(),
+        kind: ExprKind::Reference(*id),
     }
 }
 

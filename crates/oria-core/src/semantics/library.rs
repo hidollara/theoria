@@ -6,6 +6,7 @@ pub struct Library {
     declarations: Vec<TypeDeclaration>,
     members: Vec<Option<CheckedMembers>>,
     pub bindings: Vec<Binding>,
+    generated_bindings: Vec<(ValueId, Binding)>,
     pub warnings: Vec<CheckWarning>,
 }
 
@@ -14,9 +15,13 @@ impl Library {
         declarations: Vec<TypeDeclaration>,
         members: Vec<Option<CheckedMembers>>,
         bindings: Vec<Binding>,
+        generated_bindings: Vec<(ValueId, Binding)>,
     ) -> Self {
         let mut warnings = Vec::new();
-        for binding in &bindings {
+        for binding in bindings
+            .iter()
+            .chain(generated_bindings.iter().map(|(_, binding)| binding))
+        {
             if let BindingBody::Definition(expr) = &binding.body {
                 expr.collect_warnings(&mut warnings);
             }
@@ -32,12 +37,19 @@ impl Library {
             declarations,
             members,
             bindings,
+            generated_bindings,
             warnings,
         }
     }
 
     pub fn binding(&self, id: ValueId) -> Option<&Binding> {
-        self.bindings.get(id.0)
+        self.bindings.get(id.0).or_else(|| {
+            let index = self
+                .generated_bindings
+                .binary_search_by_key(&id.0, |(id, _)| id.0)
+                .ok()?;
+            Some(&self.generated_bindings[index].1)
+        })
     }
 
     pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
@@ -190,6 +202,7 @@ pub(super) struct CheckedMembers {
     pub(super) native_constructor: Option<Vec<Type>>,
     pub(super) members: Vec<MemberDeclaration>,
     pub(super) definition: Option<TypeDefinition>,
+    pub(super) defaults: Vec<(usize, TypedExpr)>,
 }
 
 impl CheckedMembers {

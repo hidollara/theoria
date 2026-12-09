@@ -195,11 +195,26 @@ impl<'a, 's> TypeChecker<'a, 's> {
             Some(types) => types.iter().cloned().map(Some).collect(),
             None => self.type_scope().constructor_annotations(body)?,
         };
-        let (_, bindings) = self.check_parameter_scope(
+        let (defaults, bindings) = self.check_parameter_scope(
             body.constructor,
             &parameters,
             &mut parameter_types,
-            |checker| checker.with_local_bindings(body.bindings, |_| Ok(())),
+            |checker| {
+                let defaults = checker.check_each(
+                    parameters.iter().copied().enumerate(),
+                    |checker, (index, id)| {
+                        let Some(default) = checker.value_targets.parameter_default(id) else {
+                            return Ok(None);
+                        };
+                        let expected = checker.local_types.get(&id).cloned();
+                        checker
+                            .check_expr(default.expr, expected.as_ref(), None)
+                            .map(|expr| Some((index, expr)))
+                    },
+                )?;
+                let ((), bindings) = checker.with_local_bindings(body.bindings, |_| Ok(()))?;
+                Ok((defaults.into_iter().flatten().collect(), bindings))
+            },
         )?;
         let members = body
             .bindings
@@ -226,6 +241,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 parameters,
                 bindings,
             }),
+            defaults,
         })
     }
 
@@ -279,7 +295,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 inferred: &member.type_parameters,
             },
             name.into(),
-            arguments.iter(),
+            arguments,
             expected,
             cursor,
         )

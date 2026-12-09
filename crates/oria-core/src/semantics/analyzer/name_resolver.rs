@@ -124,13 +124,21 @@ pub(crate) struct ResolvedModule<'a> {
 pub(crate) struct ValueTargets<'a> {
     names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
     tags: HashMap<*const syntax::Tag, ResolvedTag<'a>>,
+    defaults: HashMap<ValueId, ResolvedDefault<'a>>,
+}
+
+pub(super) struct ResolvedDefault<'a> {
+    pub(super) expr: &'a syntax::Expr,
+    /// The referenced constructor parameter positions, in declaration order.
+    pub(super) dependencies: Vec<usize>,
 }
 
 pub(super) struct ResolvedTag<'a> {
     pub(super) owner: TypeId,
     pub(super) name: &'a syntax::Identifier,
     pub(super) type_parameters: &'a [syntax::TypeParameter],
-    pub(super) arguments: Vec<&'a syntax::Expr>,
+    pub(super) parameters: &'a [syntax::Attributed<syntax::Parameter>],
+    pub(super) arguments: Vec<(usize, &'a syntax::Expr)>,
 }
 
 impl<'a> ValueTargets<'a> {
@@ -140,6 +148,14 @@ impl<'a> ValueTargets<'a> {
 
     pub(super) fn tag(&self, tag: &syntax::Tag) -> Option<&ResolvedTag<'a>> {
         self.tags.get(&ptr::from_ref(tag))
+    }
+
+    pub(super) fn parameter_default(&self, parameter: ValueId) -> Option<&ResolvedDefault<'a>> {
+        self.defaults.get(&parameter)
+    }
+
+    pub(super) fn parameters_with_defaults(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.defaults.keys().copied()
     }
 
     pub(crate) fn local_id(&self, name: &syntax::Identifier) -> ValueId {
