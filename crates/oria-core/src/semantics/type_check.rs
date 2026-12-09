@@ -18,9 +18,9 @@ use super::resolve::{
     ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope,
     ValueTargets,
 };
-use super::{CheckError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
+use super::{CheckError, CheckedLibrary, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
 #[cfg(test)]
-use super::{CheckedLibrary, ResolveError, check_library};
+use super::{ResolveError, check_library};
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, rc::Rc};
 
@@ -31,7 +31,7 @@ pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, 
 
 pub(super) fn type_check_definitions(
     module: ResolvedModule<'_>,
-) -> Result<CheckedDefinitions, Vec<CheckError>> {
+) -> Result<CheckedLibrary, Vec<CheckError>> {
     let ResolvedModule {
         declarations,
         scope,
@@ -125,17 +125,7 @@ pub(super) fn type_check_definitions(
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(CheckedDefinitions {
-        declarations,
-        members,
-        bindings,
-    })
-}
-
-pub(super) struct CheckedDefinitions {
-    pub(super) declarations: Vec<TypeDeclaration>,
-    pub(super) bindings: Vec<CheckedBinding>,
-    pub(super) members: Vec<Option<CheckedMembers>>,
+    Ok(CheckedLibrary::new(declarations, members, bindings))
 }
 
 struct Binding<'a> {

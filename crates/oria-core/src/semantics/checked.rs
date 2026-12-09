@@ -1,5 +1,61 @@
-use super::{CheckWarning, Type, TypeId, ValueId};
+use super::{CheckWarning, Type, TypeDeclaration, TypeId, ValueId};
 use crate::{Cursor, syntax};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedLibrary {
+    declarations: Vec<TypeDeclaration>,
+    members: Vec<Option<CheckedMembers>>,
+    pub bindings: Vec<CheckedBinding>,
+    pub warnings: Vec<CheckWarning>,
+}
+
+impl CheckedLibrary {
+    pub(super) fn new(
+        declarations: Vec<TypeDeclaration>,
+        members: Vec<Option<CheckedMembers>>,
+        bindings: Vec<CheckedBinding>,
+    ) -> Self {
+        let mut warnings = Vec::new();
+        for binding in &bindings {
+            if let CheckedBindingBody::Definition(expr) = &binding.body {
+                expr.collect_warnings(&mut warnings);
+            }
+        }
+        for members in members.iter().flatten() {
+            if let Some(definition) = &members.definition {
+                for binding in &definition.bindings {
+                    binding.expr.collect_warnings(&mut warnings);
+                }
+            }
+        }
+        Self {
+            declarations,
+            members,
+            bindings,
+            warnings,
+        }
+    }
+
+    pub fn binding(&self, id: ValueId) -> Option<&CheckedBinding> {
+        self.bindings.get(id.0)
+    }
+
+    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
+        self.declarations.get(id.0)
+    }
+
+    pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
+        self.members
+            .get(id.owner.0)?
+            .as_ref()?
+            .members
+            .get(id.index)
+    }
+
+    pub fn type_definition(&self, id: TypeId) -> Option<&CheckedTypeDefinition> {
+        self.members.get(id.0)?.as_ref()?.definition.as_ref()
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct CheckedBinding {
@@ -29,7 +85,7 @@ pub struct TypedExpr {
 }
 
 impl TypedExpr {
-    pub(super) fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
+    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
         let children = match &self.kind {
             ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
             ExprKind::Member { base: inner, .. }
