@@ -29,7 +29,8 @@ pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, 
     analyze(module).map_err(|mut errors| errors.remove(0))
 }
 
-pub(super) fn check(module: ResolvedModule<'_>) -> Result<CheckedLibrary, Vec<CheckError>> {
+/// Infer omitted types, check type constraints, and build the typed library.
+pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<CheckedLibrary, Vec<CheckError>> {
     let ResolvedModule {
         declarations,
         scope,

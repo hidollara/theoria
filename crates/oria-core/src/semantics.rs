@@ -21,5 +21,5 @@ pub use self::values::{
 /// Analyze a library from its root module and report independent errors.
 pub fn analyze(root: &crate::syntax::Module) -> Result<CheckedLibrary, Vec<CheckError>> {
     let module = resolve::resolve_module(root);
-    type_check::check(module)
+    type_check::elaborate(module)
 }
