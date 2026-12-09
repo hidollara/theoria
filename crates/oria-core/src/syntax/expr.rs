@@ -1,6 +1,6 @@
 use super::attribute::Attributed;
 use super::name::{Identifier, QualifiedName};
-use super::types::{Type, TypeParameter};
+use super::types::{Type, TypeArgument, TypeParameter};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Expr {
@@ -31,7 +31,7 @@ pub enum Expr {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NameReference {
     pub name: Identifier,
-    pub type_arguments: Option<Vec<Type>>,
+    pub type_arguments: Option<Vec<TypeArgument>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

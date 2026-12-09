@@ -30,6 +30,7 @@ symbol_rules! {
     PIPE = Pipe,
     AMPERSAND = Ampersand,
     QUESTION = Question,
+    EXCLAMATION = Exclamation,
     ASTERISK = Asterisk,
     SLASH = Slash,
 }

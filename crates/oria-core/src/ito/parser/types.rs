@@ -1,11 +1,12 @@
 use super::attribute::attributed;
 use super::identifier::{IDENTIFIER, QUALIFIED_NAME};
 use super::rule::{
-    AMPERSAND, ASTERISK, CLOSE_ANGLE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, OPEN_ANGLE,
-    OPEN_BRACKET, OPEN_PAREN, PIPE, Rule, choice, list, map, optional, repeated, sequence,
+    AMPERSAND, ASTERISK, CLOSE_ANGLE, CLOSE_BRACKET, CLOSE_PAREN, COLON, COMMA, EXCLAMATION,
+    OPEN_ANGLE, OPEN_BRACKET, OPEN_PAREN, PIPE, Rule, choice, expecting, keyword, list, map,
+    optional, repeated, sequence,
 };
 use super::util::{delimited, separated};
-use crate::syntax::{ContractRef, NamedType, Type, TypeParameter};
+use crate::syntax::{ContractRef, NamedType, Type, TypeArgument, TypeParameter};
 
 pub(super) static TYPE: &dyn Rule<Output = Type> = &map(
     sequence![
@@ -53,8 +54,19 @@ static TERM: &dyn Rule<Output = Type> = &{
     choice([&ARRAY, &GROUP, &FUNCTION, &NAMED])
 };
 
-pub(super) static TYPE_ARGUMENTS: &dyn Rule<Output = Vec<Type>> =
-    &list(OPEN_ANGLE, &TYPE, COMMA, CLOSE_ANGLE);
+pub(super) static TYPE_ARGUMENTS: &dyn Rule<Output = Vec<TypeArgument>> = &list(
+    OPEN_ANGLE,
+    expecting(
+        choice([
+            &map(EXCLAMATION, |_| TypeArgument::Bottom),
+            &map(keyword("_"), TypeArgument::Infer),
+            &map(&TYPE, TypeArgument::Type),
+        ]),
+        "a type argument",
+    ),
+    COMMA,
+    CLOSE_ANGLE,
+);
 
 pub(super) static CONTRACT_REF: &dyn Rule<Output = ContractRef> = &map(
     sequence![&QUALIFIED_NAME, optional(&TYPE_ARGUMENTS)],

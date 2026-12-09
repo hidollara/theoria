@@ -1,0 +1,252 @@
+use super::{CheckWarning, Type, TypeDeclaration, TypeId, ValueId};
+use crate::{Cursor, syntax};
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Library {
+    declarations: Vec<TypeDeclaration>,
+    members: Vec<Option<CheckedMembers>>,
+    pub bindings: Vec<Binding>,
+    pub warnings: Vec<CheckWarning>,
+}
+
+impl Library {
+    pub(super) fn new(
+        declarations: Vec<TypeDeclaration>,
+        members: Vec<Option<CheckedMembers>>,
+        bindings: Vec<Binding>,
+    ) -> Self {
+        let mut warnings = Vec::new();
+        for binding in &bindings {
+            if let BindingBody::Definition(expr) = &binding.body {
+                expr.collect_warnings(&mut warnings);
+            }
+        }
+        for members in members.iter().flatten() {
+            if let Some(definition) = &members.definition {
+                for binding in &definition.bindings {
+                    binding.expr.collect_warnings(&mut warnings);
+                }
+            }
+        }
+        Self {
+            declarations,
+            members,
+            bindings,
+            warnings,
+        }
+    }
+
+    pub fn binding(&self, id: ValueId) -> Option<&Binding> {
+        self.bindings.get(id.0)
+    }
+
+    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
+        self.declarations.get(id.0)
+    }
+
+    pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
+        self.members
+            .get(id.owner.0)?
+            .as_ref()?
+            .members
+            .get(id.index)
+    }
+
+    pub fn type_definition(&self, id: TypeId) -> Option<&TypeDefinition> {
+        self.members.get(id.0)?.as_ref()?.definition.as_ref()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Binding {
+    pub name: Box<str>,
+    pub body: BindingBody,
+}
+
+impl Binding {
+    pub fn ty(&self) -> &Type {
+        match &self.body {
+            BindingBody::Declaration(ty) => ty,
+            BindingBody::Definition(expr) => &expr.ty,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BindingBody {
+    Declaration(Type),
+    Definition(TypedExpr),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypedExpr {
+    pub ty: Type,
+    pub kind: ExprKind,
+}
+
+impl TypedExpr {
+    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
+        let children = match &self.kind {
+            ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
+            ExprKind::Member { base: inner, .. }
+            | ExprKind::Ascribed(inner)
+            | ExprKind::Specialized { target: inner, .. }
+            | ExprKind::Lambda { body: inner, .. } => {
+                inner.collect_warnings(warnings);
+                return;
+            }
+            ExprKind::Body { result, bindings } => {
+                result.collect_warnings(warnings);
+                for binding in bindings {
+                    binding.expr.collect_warnings(warnings);
+                }
+                return;
+            }
+            ExprKind::Call {
+                callee, arguments, ..
+            } => {
+                callee.collect_warnings(warnings);
+                arguments
+            }
+            ExprKind::Match {
+                arguments,
+                branches,
+                unreachable_branches,
+            } => {
+                for argument in arguments {
+                    argument.collect_warnings(warnings);
+                }
+                warnings.extend(
+                    unreachable_branches
+                        .iter()
+                        .map(|&cursor| CheckWarning::UnreachableBranch { cursor }),
+                );
+                branches
+            }
+            ExprKind::Array(items) => items,
+        };
+        for child in children {
+            child.collect_warnings(warnings);
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct LocalBinding {
+    pub id: ValueId,
+    pub expr: TypedExpr,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum ExprKind {
+    Reference(ValueId),
+    Constructor(TypeId),
+    Specialized {
+        target: Box<TypedExpr>,
+        type_arguments: Vec<Type>,
+    },
+    Member {
+        base: Box<TypedExpr>,
+        member: MemberId,
+        type_arguments: Vec<Type>,
+    },
+    Ascribed(Box<TypedExpr>),
+    Array(Vec<TypedExpr>),
+    Body {
+        result: Box<TypedExpr>,
+        bindings: Vec<LocalBinding>,
+    },
+    Lambda {
+        parameters: Vec<ValueId>,
+        body: Box<TypedExpr>,
+    },
+    Call {
+        callee: Box<TypedExpr>,
+        type_arguments: Vec<Type>,
+        arguments: Vec<TypedExpr>,
+    },
+    Match {
+        arguments: Vec<TypedExpr>,
+        branches: Vec<TypedExpr>,
+        unreachable_branches: Vec<Option<Cursor>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemberId {
+    pub(super) owner: TypeId,
+    pub(super) index: usize,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct MemberDeclaration {
+    pub name: Box<str>,
+    pub type_parameters: Vec<syntax::TypeParameter>,
+    pub ty: Type,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct CheckedMembers {
+    pub(super) native_constructor: Option<Vec<Type>>,
+    pub(super) members: Vec<MemberDeclaration>,
+    pub(super) definition: Option<TypeDefinition>,
+}
+
+impl CheckedMembers {
+    pub(super) fn constructor_parameters(&self) -> Vec<Type> {
+        match &self.definition {
+            Some(definition) => definition
+                .parameters
+                .iter()
+                .map(|(_, ty)| ty.clone())
+                .collect(),
+            None => self
+                .native_constructor
+                .clone()
+                .expect("a resolved constructor is declared"),
+        }
+    }
+
+    pub(super) fn member(&self, name: &str) -> Option<(usize, &MemberDeclaration)> {
+        self.members
+            .iter()
+            .enumerate()
+            .find(|(_, member)| member.name.as_ref() == name)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TypeDefinition {
+    pub parameters: Vec<(ValueId, Type)>,
+    pub bindings: Vec<LocalBinding>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BindingType {
+    pub name: Box<str>,
+    pub ty: Type,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BindingTypes {
+    declarations: Vec<TypeDeclaration>,
+    pub bindings: Vec<BindingType>,
+}
+
+impl BindingTypes {
+    pub(super) fn new(declarations: Vec<TypeDeclaration>, bindings: Vec<BindingType>) -> Self {
+        Self {
+            declarations,
+            bindings,
+        }
+    }
+
+    pub fn type_name(&self, id: TypeId) -> Option<&str> {
+        self.type_declaration(id)
+            .map(|declaration| declaration.name.as_ref())
+    }
+
+    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
+        self.declarations.get(id.0)
+    }
+}

@@ -18,74 +18,75 @@ enum Operation {
 }
 
 pub(super) static EXPR: &dyn Rule<Output = Expr> = &{
-    static BODY_CANDIDATE: &dyn Rule<Output = Expr> = &{ map(&BODY, Expr::Body) };
-    static ARRAY_CANDIDATE: &dyn Rule<Output = Expr> = &{
-        map(
-            sequence![ASTERISK, list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN)],
-            |(_, items)| Expr::Array(items),
-        )
-    };
-    static TAG_CANDIDATE: &dyn Rule<Output = Expr> = &{
-        map(sequence![OPEN_ANGLE, &TAG_AFTER_OPEN], |(_, tag)| {
+    static NAME: &dyn Rule<Output = Expr> = &with_operations(map(&NAME_REFERENCE, Expr::Name));
+    static QUOTED: &dyn Rule<Output = Expr> = &with_operations(&LITERAL);
+    static ARRAY: &dyn Rule<Output = Expr> = &with_operations(map(
+        sequence![ASTERISK, list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN)],
+        |(_, items)| Expr::Array(items),
+    ));
+    static TAG: &dyn Rule<Output = Expr> =
+        &with_operations(map(sequence![OPEN_ANGLE, &TAG_AFTER_OPEN], |(_, tag)| {
             Expr::Tag(tag)
-        })
-    };
-    static TYPE_MATCH_CANDIDATE: &dyn Rule<Output = Expr> = &{
-        map(
-            sequence![
-                QUESTION,
-                list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN),
-                list(OPEN_BRACKET, &LAMBDA, COMMA, CLOSE_BRACKET),
-            ],
-            |(_, arguments, branches)| Expr::Match {
-                arguments,
-                branches,
-            },
-        )
-    };
-    let term = choice([
-        &map(&NAME_REFERENCE, Expr::Name),
-        &LITERAL,
-        &BODY_CANDIDATE,
-        &map(&LAMBDA, Expr::Lambda),
-        &ARRAY_CANDIDATE,
-        &TAG_CANDIDATE,
-        &TYPE_MATCH_CANDIDATE,
-    ]);
-    static MEMBER_CANDIDATE: &dyn Rule<Output = Operation> = &{
-        map(sequence![DOT, &NAME_REFERENCE], |(_, name)| {
-            Operation::Member(name)
-        })
-    };
-    static CALL_CANDIDATE: &dyn Rule<Output = Operation> =
-        &{ map(list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN), Operation::Call) };
-    map(
+        }));
+    static TYPE_MATCH: &dyn Rule<Output = Expr> = &with_operations(map(
         sequence![
-            term,
-            repeated(choice([&MEMBER_CANDIDATE, &CALL_CANDIDATE])),
-            optional(sequence![COLON, &TYPE])
+            QUESTION,
+            list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN),
+            list(OPEN_BRACKET, &LAMBDA, COMMA, CLOSE_BRACKET),
         ],
-        |(term, operations, annotation)| {
-            let expr = operations.into_iter().fold(term, |base, op| match op {
-                Operation::Member(name) => Expr::Member {
-                    base: Box::new(base),
-                    name,
-                },
-                Operation::Call(arguments) => Expr::Call {
-                    callee: Box::new(base),
-                    arguments,
-                },
-            });
-            match annotation {
-                Some((_, ty)) => Expr::Ascribed {
-                    expr: Box::new(expr),
-                    ty,
-                },
-                None => expr,
-            }
+        |(_, arguments, branches)| Expr::Match {
+            arguments,
+            branches,
+        },
+    ));
+    let expression = choice([
+        &NAME,
+        &QUOTED,
+        &PARENTHESIZED_EXPRESSION,
+        &map(&LAMBDA, Expr::Lambda),
+        &ARRAY,
+        &TAG,
+        &TYPE_MATCH,
+    ]);
+    map(
+        sequence![expression, optional(sequence![COLON, &TYPE])],
+        |(expr, annotation)| match annotation {
+            Some((_, ty)) => Expr::Ascribed {
+                expr: Box::new(expr),
+                ty,
+            },
+            None => expr,
         },
     )
 };
+
+static OPERATIONS: &dyn Rule<Output = Vec<Operation>> = &repeated(choice([
+    &map(sequence![DOT, &NAME_REFERENCE], |(_, name)| {
+        Operation::Member(name)
+    }),
+    &map(list(OPEN_PAREN, &EXPR, COMMA, CLOSE_PAREN), Operation::Call),
+]));
+
+const fn with_operations<R: Rule<Output = Expr>>(expression: R) -> impl Rule<Output = Expr> {
+    map(sequence![expression, &OPERATIONS], |(base, operations)| {
+        apply_operations(base, operations)
+    })
+}
+
+fn apply_operations(base: Expr, operations: Vec<Operation>) -> Expr {
+    operations
+        .into_iter()
+        .fold(base, |base, operation| match operation {
+            Operation::Member(name) => Expr::Member {
+                base: Box::new(base),
+                name,
+            },
+            Operation::Call(arguments) => Expr::Call {
+                callee: Box::new(base),
+                arguments,
+            },
+        })
+}
 
 static NAME_REFERENCE: &dyn Rule<Output = NameReference> = &map(
     sequence![&IDENTIFIER, optional(&TYPE_ARGUMENTS)],
@@ -97,18 +98,48 @@ static NAME_REFERENCE: &dyn Rule<Output = NameReference> = &map(
 
 static LITERAL: &dyn Rule<Output = Expr> = &map(&STRING, Expr::Literal);
 
-static BODY: &dyn Rule<Output = Body> = &{
-    let result = delimited(OPEN_PAREN, &EXPR, CLOSE_PAREN);
-    let bindings = optional(delimited(
-        OPEN_BRACE,
-        repeated(&BINDING_DEFINITION),
-        CLOSE_BRACE,
-    ));
-    map(sequence![result, bindings], |(result, bindings)| Body {
+static PARENTHESIZED: &dyn Rule<Output = Expr> = &delimited(OPEN_PAREN, &EXPR, CLOSE_PAREN);
+
+static BINDINGS: &dyn Rule<Output = Vec<Attributed<BindingDefinition>>> =
+    &delimited(OPEN_BRACE, repeated(&BINDING_DEFINITION), CLOSE_BRACE);
+
+static PARENTHESIZED_EXPRESSION: &dyn Rule<Output = Expr> = &{
+    enum Continuation {
+        Bindings(Vec<Attributed<BindingDefinition>>),
+        Operations(Vec<Operation>),
+    }
+
+    map(
+        sequence![
+            &PARENTHESIZED,
+            choice([
+                &map(&BINDINGS, Continuation::Bindings),
+                &map(&OPERATIONS, Continuation::Operations),
+            ]),
+        ],
+        |(result, continuation)| match continuation {
+            Continuation::Bindings(bindings) => Expr::Body(Body {
+                result: Box::new(result),
+                bindings: Some(bindings),
+            }),
+            Continuation::Operations(operations) => apply_operations(
+                Expr::Body(Body {
+                    result: Box::new(result),
+                    bindings: None,
+                }),
+                operations,
+            ),
+        },
+    )
+};
+
+static BODY: &dyn Rule<Output = Body> = &map(
+    sequence![&PARENTHESIZED, optional(&BINDINGS)],
+    |(result, bindings)| Body {
         result: Box::new(result),
         bindings,
-    })
-};
+    },
+);
 
 static LAMBDA: &dyn Rule<Output = Lambda> = &{
     let parameters = list(OPEN_BRACKET, &PARAMETER, COMMA, CLOSE_BRACKET);

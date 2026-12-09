@@ -1,7 +1,7 @@
 use crate::ito::Cursor;
 use std::{error::Error, fmt, str::FromStr};
 
-/// An identifier with the spelling `[A-Za-z_][A-Za-z0-9_]*`.
+/// An identifier with the spelling `[A-Za-z_][A-Za-z0-9_]*`, excluding a lone `_`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Identifier {
     text: Box<str>,
@@ -12,6 +12,12 @@ pub struct Identifier {
 impl Identifier {
     pub fn new(text: impl Into<Box<str>>) -> Result<Self, InvalidIdentifier> {
         let text = text.into();
+        if text.as_ref() == "_" {
+            return Err(InvalidIdentifier {
+                text,
+                expected: "an identifier other than '_'",
+            });
+        }
         let mut bytes = text.bytes();
         let valid_start = bytes
             .next()

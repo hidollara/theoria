@@ -12,4 +12,4 @@ pub use self::expr::{
 };
 pub use self::module::{BindingBody, Module, ModuleItem, TypeMember};
 pub use self::name::{Identifier, InvalidIdentifier, QualifiedName};
-pub use self::types::{ContractRef, NamedType, Type, TypeParameter};
+pub use self::types::{ContractRef, NamedType, Type, TypeArgument, TypeParameter};
