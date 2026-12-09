@@ -1,16 +1,15 @@
-use super::ResolveError;
-use crate::semantics::types::{TypeDeclaration, TypeId};
-use crate::semantics::values::{ValueId, ValueTarget};
+use super::{ResolveError, ValueTarget};
+use crate::semantics::{TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
 use std::collections::HashMap;
 
 #[derive(Default)]
-pub(in crate::semantics) struct ModuleScope<'a> {
-    pub(in crate::semantics) types: HashMap<&'a str, TypeId>,
-    pub(in crate::semantics) values: HashMap<&'a str, ValueTarget<'a>>,
-    pub(in crate::semantics) type_errors: HashMap<&'a str, ResolveError>,
-    pub(in crate::semantics) value_errors: HashMap<&'a str, ResolveError>,
-    pub(in crate::semantics) module_errors: HashMap<&'a str, ResolveError>,
+pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
+    pub(super) types: HashMap<&'a str, TypeId>,
+    pub(super) values: HashMap<&'a str, ValueTarget<'a>>,
+    pub(super) type_errors: HashMap<&'a str, ResolveError>,
+    pub(super) value_errors: HashMap<&'a str, ResolveError>,
+    pub(super) module_errors: HashMap<&'a str, ResolveError>,
 }
 
 impl<'a> ModuleScope<'a> {

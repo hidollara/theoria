@@ -1,0 +1,11 @@
+mod name_resolver;
+mod type_checker;
+
+pub use self::name_resolver::{resolve_binding_types, resolve_values};
+use super::{CheckError, Library};
+
+/// Analyze a library from its root module and report independent errors.
+pub fn analyze(root: &crate::syntax::Module) -> Result<Library, Vec<CheckError>> {
+    let module = name_resolver::resolve_module(root);
+    type_checker::elaborate(module)
+}

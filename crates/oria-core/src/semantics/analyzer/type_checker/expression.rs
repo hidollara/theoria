@@ -1,11 +1,12 @@
-use super::super::{Type, ValueId, values::ValueTarget};
+use super::super::name_resolver::ValueTarget;
 use super::constraints::BindingSolution;
 use super::definitions::DefinitionResult;
 use super::generic::CallTypeParameters;
 use super::{
-    Binding, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker, TypedExpr,
+    BindingEntry, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker, TypedExpr,
     collect_alternatives, is_assignable, same_type,
 };
+use crate::semantics::{Type, ValueId};
 use crate::{Cursor, syntax};
 use std::ptr;
 
@@ -429,7 +430,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             }
             self.local_bindings.insert(
                 id,
-                Binding {
+                BindingEntry {
                     name: &binding.name,
                     parameters: binding.parameters.as_deref().unwrap_or_default(),
                     enclosing_type_parameters: self.type_parameters.clone(),

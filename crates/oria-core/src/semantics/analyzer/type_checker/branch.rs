@@ -236,7 +236,7 @@ mod tests {
     use super::*;
     use crate::{
         parse_from_str,
-        semantics::{CheckWarning, CheckedBindingBody, TypeId, TypeTarget, ValueId},
+        semantics::{BindingBody, CheckWarning, TypeId, TypeTarget, ValueId},
     };
 
     fn named(index: usize) -> Type {
@@ -276,7 +276,7 @@ mod tests {
         )
         .unwrap();
         let checked = check_bindings(&module).unwrap();
-        let CheckedBindingBody::Definition(TypedExpr {
+        let BindingBody::Definition(TypedExpr {
             kind: ExprKind::Lambda { body, .. },
             ..
         }) = &checked.bindings[5].body
@@ -352,7 +352,7 @@ mod tests {
         )
         .unwrap();
         let checked = check_bindings(&module).unwrap();
-        let CheckedBindingBody::Definition(result) = &checked.bindings[2].body else {
+        let BindingBody::Definition(result) = &checked.bindings[2].body else {
             panic!("expected a definition");
         };
         let panel = named(0);

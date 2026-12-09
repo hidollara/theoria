@@ -1,4 +1,3 @@
-use super::ResolveError;
 use crate::Cursor;
 use std::{error::Error, fmt};
 
@@ -178,3 +177,75 @@ impl From<ResolveError> for CheckError {
         Self::Resolve(error)
     }
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveError {
+    DuplicateValue {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnknownValue {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    DuplicateType {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    DuplicateMember {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnknownType {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    TypeArgumentCount {
+        name: Box<str>,
+        expected: usize,
+        actual: usize,
+        cursor: Option<Cursor>,
+    },
+    UnresolvedTypeArgument {
+        cursor: Cursor,
+    },
+    ModuleReference {
+        cursor: Option<Cursor>,
+    },
+    Unsupported {
+        construct: &'static str,
+        cursor: Option<Cursor>,
+    },
+}
+
+impl fmt::Display for ResolveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),
+            Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),
+            Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
+            Self::DuplicateMember { name, .. } => write!(f, "member {name:?} is already declared"),
+            Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
+            Self::UnresolvedTypeArgument { .. } => {
+                f.write_str("cannot infer a type argument in a type annotation")
+            }
+            Self::ModuleReference { .. } => f.write_str("module references are not supported yet"),
+            Self::Unsupported { construct, .. } => {
+                write!(f, "{construct} are not supported yet")
+            }
+            Self::TypeArgumentCount {
+                name,
+                expected,
+                actual,
+                ..
+            } => {
+                write!(
+                    f,
+                    "type {name:?} expects {expected} type arguments, got {actual}"
+                )
+            }
+        }
+    }
+}
+
+impl Error for ResolveError {}

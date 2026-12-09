@@ -2,22 +2,22 @@ use super::{CheckWarning, Type, TypeDeclaration, TypeId, ValueId};
 use crate::{Cursor, syntax};
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CheckedLibrary {
+pub struct Library {
     declarations: Vec<TypeDeclaration>,
     members: Vec<Option<CheckedMembers>>,
-    pub bindings: Vec<CheckedBinding>,
+    pub bindings: Vec<Binding>,
     pub warnings: Vec<CheckWarning>,
 }
 
-impl CheckedLibrary {
+impl Library {
     pub(super) fn new(
         declarations: Vec<TypeDeclaration>,
         members: Vec<Option<CheckedMembers>>,
-        bindings: Vec<CheckedBinding>,
+        bindings: Vec<Binding>,
     ) -> Self {
         let mut warnings = Vec::new();
         for binding in &bindings {
-            if let CheckedBindingBody::Definition(expr) = &binding.body {
+            if let BindingBody::Definition(expr) = &binding.body {
                 expr.collect_warnings(&mut warnings);
             }
         }
@@ -36,7 +36,7 @@ impl CheckedLibrary {
         }
     }
 
-    pub fn binding(&self, id: ValueId) -> Option<&CheckedBinding> {
+    pub fn binding(&self, id: ValueId) -> Option<&Binding> {
         self.bindings.get(id.0)
     }
 
@@ -52,28 +52,28 @@ impl CheckedLibrary {
             .get(id.index)
     }
 
-    pub fn type_definition(&self, id: TypeId) -> Option<&CheckedTypeDefinition> {
+    pub fn type_definition(&self, id: TypeId) -> Option<&TypeDefinition> {
         self.members.get(id.0)?.as_ref()?.definition.as_ref()
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CheckedBinding {
+pub struct Binding {
     pub name: Box<str>,
-    pub body: CheckedBindingBody,
+    pub body: BindingBody,
 }
 
-impl CheckedBinding {
+impl Binding {
     pub fn ty(&self) -> &Type {
         match &self.body {
-            CheckedBindingBody::Declaration(ty) => ty,
-            CheckedBindingBody::Definition(expr) => &expr.ty,
+            BindingBody::Declaration(ty) => ty,
+            BindingBody::Definition(expr) => &expr.ty,
         }
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub enum CheckedBindingBody {
+pub enum BindingBody {
     Declaration(Type),
     Definition(TypedExpr),
 }
@@ -189,7 +189,7 @@ pub struct MemberDeclaration {
 pub(super) struct CheckedMembers {
     pub(super) native_constructor: Option<Vec<Type>>,
     pub(super) members: Vec<MemberDeclaration>,
-    pub(super) definition: Option<CheckedTypeDefinition>,
+    pub(super) definition: Option<TypeDefinition>,
 }
 
 impl CheckedMembers {
@@ -216,7 +216,37 @@ impl CheckedMembers {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub struct CheckedTypeDefinition {
+pub struct TypeDefinition {
     pub parameters: Vec<(ValueId, Type)>,
     pub bindings: Vec<LocalBinding>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BindingType {
+    pub name: Box<str>,
+    pub ty: Type,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct BindingTypes {
+    declarations: Vec<TypeDeclaration>,
+    pub bindings: Vec<BindingType>,
+}
+
+impl BindingTypes {
+    pub(super) fn new(declarations: Vec<TypeDeclaration>, bindings: Vec<BindingType>) -> Self {
+        Self {
+            declarations,
+            bindings,
+        }
+    }
+
+    pub fn type_name(&self, id: TypeId) -> Option<&str> {
+        self.type_declaration(id)
+            .map(|declaration| declaration.name.as_ref())
+    }
+
+    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
+        self.declarations.get(id.0)
+    }
 }

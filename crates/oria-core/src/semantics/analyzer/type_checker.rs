@@ -10,27 +10,26 @@ mod members;
 use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 use self::members::{MemberState, TypeCandidates};
-use super::checked::{
-    CheckedBinding, CheckedBindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration,
-    TypedExpr,
-};
-use super::resolve::{
+use super::name_resolver::{
     ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope,
     ValueTargets,
 };
-use super::{CheckError, CheckedLibrary, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
+use crate::semantics::definitions::{
+    Binding, BindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration, TypedExpr,
+};
+use crate::semantics::{CheckError, Library, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
 #[cfg(test)]
-use super::{ResolveError, analyze};
+use crate::semantics::{ResolveError, analyze};
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, rc::Rc};
 
 #[cfg(test)]
-pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, CheckError> {
+pub(super) fn check_bindings(module: &syntax::Module) -> Result<Library, CheckError> {
     analyze(module).map_err(|mut errors| errors.remove(0))
 }
 
 /// Infer omitted types, check type constraints, and build the typed library.
-pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<CheckedLibrary, Vec<CheckError>> {
+pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<CheckError>> {
     let ResolvedModule {
         declarations,
         scope,
@@ -74,7 +73,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<CheckedLibrary, Ve
                      name,
                      parameters,
                      body,
-                 }| Binding {
+                 }| BindingEntry {
                     name,
                     parameters,
                     enclosing_type_parameters: Vec::new(),
@@ -107,11 +106,11 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<CheckedLibrary, Ve
     let bindings = checker
         .bindings
         .into_iter()
-        .map(|binding| CheckedBinding {
+        .map(|binding| Binding {
             name: binding.name.as_str().into(),
             body: match binding.state {
-                State::Declared(ty) => CheckedBindingBody::Declaration(ty),
-                State::Checked(expr) => CheckedBindingBody::Definition(expr),
+                State::Declared(ty) => BindingBody::Declaration(ty),
+                State::Checked(expr) => BindingBody::Definition(expr),
                 _ => unreachable!("each definition has been checked"),
             },
         })
@@ -124,17 +123,17 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<CheckedLibrary, Ve
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(CheckedLibrary::new(declarations, members, bindings))
+    Ok(Library::new(declarations, members, bindings))
 }
 
-struct Binding<'a> {
+struct BindingEntry<'a> {
     name: &'a syntax::Identifier,
     parameters: &'a [syntax::TypeParameter],
     enclosing_type_parameters: Vec<&'a syntax::TypeParameter>,
     state: State<'a>,
 }
 
-impl Binding<'_> {
+impl BindingEntry<'_> {
     fn check_bounds(&self, cursor: Option<Cursor>) -> Result<(), CheckError> {
         if self
             .parameters
@@ -173,8 +172,8 @@ struct TypeChecker<'a, 's> {
     scope: &'s ModuleScope<'a>,
 
     type_parameters: Vec<&'a syntax::TypeParameter>,
-    bindings: Vec<Binding<'a>>,
-    local_bindings: HashMap<ValueId, Binding<'a>>,
+    bindings: Vec<BindingEntry<'a>>,
+    local_bindings: HashMap<ValueId, BindingEntry<'a>>,
     local_solutions: HashMap<ValueId, BindingSolution>,
     signatures: Vec<Option<Signature>>,
     incomplete_dependencies: Vec<Vec<(ValueId, Option<Cursor>)>>,
@@ -264,13 +263,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
         self.value_targets.local_id(name)
     }
 
-    fn binding(&self, id: ValueId) -> Option<&Binding<'a>> {
+    fn binding(&self, id: ValueId) -> Option<&BindingEntry<'a>> {
         self.bindings
             .get(id.0)
             .or_else(|| self.local_bindings.get(&id))
     }
 
-    fn binding_mut(&mut self, id: ValueId) -> &mut Binding<'a> {
+    fn binding_mut(&mut self, id: ValueId) -> &mut BindingEntry<'a> {
         self.bindings
             .get_mut(id.0)
             .or_else(|| self.local_bindings.get_mut(&id))
@@ -430,7 +429,7 @@ mod tests {
         };
         assert_eq!(
             checked.bindings[2].body,
-            CheckedBindingBody::Definition(TypedExpr {
+            BindingBody::Definition(TypedExpr {
                 ty: width.clone(),
                 kind: ExprKind::Call {
                     callee: Box::new(TypedExpr {
@@ -498,7 +497,7 @@ mod tests {
     fn a_unique_array_alternative_supplies_a_literal_type() {
         let module = parse_from_str("type A: {} type B: {} value = *(): (*A | (B | *A))").unwrap();
         let checked = check_bindings(&module).unwrap();
-        let CheckedBindingBody::Definition(TypedExpr {
+        let BindingBody::Definition(TypedExpr {
             kind: ExprKind::Ascribed(array),
             ..
         }) = &checked.bindings[0].body
@@ -569,7 +568,7 @@ mod tests {
         };
         assert_eq!(
             check_bindings(&module).unwrap().bindings[1].body,
-            CheckedBindingBody::Definition(TypedExpr {
+            BindingBody::Definition(TypedExpr {
                 ty: width.clone(),
                 kind: ExprKind::Body {
                     result: Box::new(reference(2)),
@@ -646,9 +645,9 @@ mod tests {
         };
         assert_eq!(
             checked.bindings,
-            vec![CheckedBinding {
+            vec![Binding {
                 name: "id".into(),
-                body: CheckedBindingBody::Definition(TypedExpr {
+                body: BindingBody::Definition(TypedExpr {
                     ty: Type::Function {
                         parameters: vec![width.clone()],
                         result: Box::new(width.clone()),
@@ -742,7 +741,7 @@ mod tests {
         let result = Type::Array(Box::new(Type::Union(vec![ty(1), ty(0), ty(2)])));
         assert_eq!(
             checked.bindings[2].body,
-            CheckedBindingBody::Definition(TypedExpr {
+            BindingBody::Definition(TypedExpr {
                 ty: Type::Function {
                     parameters: vec![ty(1)],
                     result: Box::new(result.clone()),

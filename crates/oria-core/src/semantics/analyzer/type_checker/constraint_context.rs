@@ -1,9 +1,9 @@
-use super::super::checked::MemberDeclaration;
-use super::super::resolve::{ModuleScope, TypeScope, ValueTargets, constructor_id};
-use super::super::{Type, TypeDeclaration, TypeId, ValueId};
+use super::super::name_resolver::{ModuleScope, TypeScope, ValueTargets, constructor_id};
 use super::constraints::Signature;
 use super::members::{MemberState, TypeCandidates, constructed_type};
-use super::{Binding, CheckError, Definition, TypeChecker};
+use super::{BindingEntry, CheckError, Definition, TypeChecker};
+use crate::semantics::MemberDeclaration;
+use crate::semantics::{Type, TypeDeclaration, TypeId, ValueId};
 use crate::{Cursor, syntax};
 use std::{collections::HashMap, rc::Rc};
 
@@ -15,7 +15,7 @@ pub(super) struct ConstraintContext<'a, 's, 'c> {
     constructor_ids_start: usize,
     scope: &'s ModuleScope<'a>,
     pub(super) type_parameters: Vec<&'a syntax::TypeParameter>,
-    pub(super) bindings: &'c [Binding<'a>],
+    pub(super) bindings: &'c [BindingEntry<'a>],
     pub(super) signatures: &'c [Option<Signature>],
     pub(super) value_targets: &'c ValueTargets<'a>,
     errors: &'c [CheckError],

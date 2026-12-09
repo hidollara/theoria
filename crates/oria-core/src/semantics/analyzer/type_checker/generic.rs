@@ -1,3 +1,4 @@
+use super::super::name_resolver::ValueTarget;
 use super::constraints::union_remainder;
 use super::expression::expression_cursor;
 use super::{
@@ -6,7 +7,7 @@ use super::{
 };
 use crate::{
     Cursor,
-    semantics::{ResolveError, Type, TypeTarget, ValueId, values::ValueTarget},
+    semantics::{ResolveError, Type, TypeTarget, ValueId},
     syntax,
 };
 use std::ptr;
@@ -726,8 +727,7 @@ mod tests {
         )
         .unwrap();
         let checked = check_bindings(&module).unwrap();
-        let crate::semantics::CheckedBindingBody::Definition(value) = &checked.bindings[2].body
-        else {
+        let crate::semantics::BindingBody::Definition(value) = &checked.bindings[2].body else {
             panic!("expected a binding definition");
         };
         let ExprKind::Ascribed(call) = &value.kind else {
@@ -837,8 +837,7 @@ mod tests {
         )
         .unwrap();
         let checked = check_bindings(&module).unwrap();
-        let crate::semantics::CheckedBindingBody::Definition(call) = &checked.bindings[3].body
-        else {
+        let crate::semantics::BindingBody::Definition(call) = &checked.bindings[3].body else {
             panic!("expected a call definition");
         };
         let ExprKind::Call {
@@ -849,8 +848,7 @@ mod tests {
             panic!("expected a call");
         };
         let inferred_from_ascription = |index: usize| {
-            let crate::semantics::CheckedBindingBody::Definition(expr) =
-                &checked.bindings[index].body
+            let crate::semantics::BindingBody::Definition(expr) = &checked.bindings[index].body
             else {
                 panic!("expected a definition");
             };
@@ -1106,9 +1104,9 @@ mod tests {
         let heights = Type::Array(Box::new(height.clone()));
         assert_eq!(
             checked.binding(ValueId(2)).unwrap(),
-            &crate::semantics::CheckedBinding {
+            &crate::semantics::Binding {
                 name: "value".into(),
-                body: crate::semantics::CheckedBindingBody::Definition(TypedExpr {
+                body: crate::semantics::BindingBody::Definition(TypedExpr {
                     ty: height.clone(),
                     kind: ExprKind::Ascribed(Box::new(TypedExpr {
                         ty: height.clone(),

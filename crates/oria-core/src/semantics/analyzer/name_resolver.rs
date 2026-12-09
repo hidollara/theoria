@@ -1,19 +1,19 @@
 mod annotations;
 mod scope;
+mod values;
 
 pub(super) use self::annotations::TypeScope;
-pub use self::annotations::{BindingType, BindingTypes, resolve_binding_types};
+pub use self::annotations::resolve_binding_types;
 pub(super) use self::scope::ModuleScope;
+pub use self::values::resolve_values;
 
 use self::annotations::{resolve_type, resolve_type_with};
-use crate::semantics::checked::MemberDeclaration;
-use crate::semantics::types::{Type, TypeDeclaration, TypeId};
-use crate::semantics::values::{ValueId, ValueTarget, resolve_definition, resolve_type_body};
-use crate::{Cursor, syntax};
+use self::values::{resolve_definition, resolve_type_body};
+use crate::semantics::{MemberDeclaration, ResolveError, Type, TypeDeclaration, TypeId, ValueId};
+use crate::syntax;
 use std::{
     collections::{HashMap, HashSet},
-    error::Error,
-    fmt, ptr,
+    ptr,
 };
 
 pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
@@ -316,74 +316,8 @@ fn resolve_member_declarations(
         .collect()
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum ResolveError {
-    DuplicateValue {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    UnknownValue {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    DuplicateType {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    DuplicateMember {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    UnknownType {
-        name: Box<str>,
-        cursor: Option<Cursor>,
-    },
-    TypeArgumentCount {
-        name: Box<str>,
-        expected: usize,
-        actual: usize,
-        cursor: Option<Cursor>,
-    },
-    UnresolvedTypeArgument {
-        cursor: Cursor,
-    },
-    ModuleReference {
-        cursor: Option<Cursor>,
-    },
-    Unsupported {
-        construct: &'static str,
-        cursor: Option<Cursor>,
-    },
+#[derive(Clone, Copy)]
+pub(super) enum ValueTarget<'a> {
+    Binding(ValueId),
+    Constructor(TypeId, &'a [syntax::TypeParameter]),
 }
-
-impl fmt::Display for ResolveError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),
-            Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),
-            Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
-            Self::DuplicateMember { name, .. } => write!(f, "member {name:?} is already declared"),
-            Self::UnknownType { name, .. } => write!(f, "unknown type {name:?}"),
-            Self::UnresolvedTypeArgument { .. } => {
-                f.write_str("cannot infer a type argument in a type annotation")
-            }
-            Self::ModuleReference { .. } => f.write_str("module references are not supported yet"),
-            Self::Unsupported { construct, .. } => {
-                write!(f, "{construct} are not supported yet")
-            }
-            Self::TypeArgumentCount {
-                name,
-                expected,
-                actual,
-                ..
-            } => {
-                write!(
-                    f,
-                    "type {name:?} expects {expected} type arguments, got {actual}"
-                )
-            }
-        }
-    }
-}
-
-impl Error for ResolveError {}

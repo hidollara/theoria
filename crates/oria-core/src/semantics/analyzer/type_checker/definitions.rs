@@ -1,9 +1,9 @@
-use super::super::resolve::{TypeBody, constructor_id};
-use super::super::{Type, TypeId, ValueId};
+use super::super::name_resolver::{TypeBody, constructor_id};
 use super::constraints::{ApplicationTypes, BindingSolution, ConstraintWork, SolveStep};
 use super::members::{MemberState, TypeCandidates};
 use super::{CheckError, Definition, MemberDeclaration, State, TypeChecker};
 use crate::Cursor;
+use crate::semantics::{Type, TypeId, ValueId};
 use std::{collections::HashSet, rc::Rc};
 
 enum DefinitionWork<'a> {

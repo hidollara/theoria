@@ -1,29 +1,6 @@
 use super::{ModuleScope, ResolveError, TypeBody};
-use crate::semantics::types::{Type, TypeDeclaration, TypeId, TypeTarget};
+use crate::semantics::{BindingType, BindingTypes, Type, TypeDeclaration, TypeTarget};
 use crate::{Cursor, syntax};
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct BindingType {
-    pub name: Box<str>,
-    pub ty: Type,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub struct BindingTypes {
-    declarations: Vec<TypeDeclaration>,
-    pub bindings: Vec<BindingType>,
-}
-
-impl BindingTypes {
-    pub fn type_name(&self, id: TypeId) -> Option<&str> {
-        self.type_declaration(id)
-            .map(|declaration| declaration.name.as_ref())
-    }
-
-    pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
-        self.declarations.get(id.0)
-    }
-}
 
 /// Resolve type names in the bindings of a single module.
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
@@ -52,10 +29,7 @@ pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, Re
             });
         }
     }
-    Ok(BindingTypes {
-        declarations,
-        bindings,
-    })
+    Ok(BindingTypes::new(declarations, bindings))
 }
 
 pub(crate) struct TypeScope<'a, 's, 'p> {
@@ -233,7 +207,7 @@ pub(super) fn resolve_type_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::parse_from_str;
+    use crate::{parse_from_str, semantics::TypeId};
 
     #[test]
     fn bottom_is_a_type_argument_in_a_type_annotation() {

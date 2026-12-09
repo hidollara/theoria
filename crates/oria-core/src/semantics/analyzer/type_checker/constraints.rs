@@ -1,7 +1,6 @@
 mod solver;
 
-use super::super::resolve::TypeBody;
-use super::super::values::ValueTarget;
+use super::super::name_resolver::{TypeBody, ValueTarget};
 use super::branch::{BranchMatch, MatchCoverage};
 use super::constraint_context::ConstraintContext;
 use super::definitions::unresolved_cycle;

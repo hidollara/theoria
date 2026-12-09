@@ -1,11 +1,11 @@
-use super::super::checked::{CheckedMembers, CheckedTypeDefinition, MemberDeclaration, MemberId};
-use super::super::resolve::TypeBody;
+use super::super::name_resolver::TypeBody;
 use super::constraints::ApplicationTypes;
 use super::definitions::DefinitionResult;
 use super::{
     CheckError, Definition, ExprKind, TypeChecker, TypedExpr,
     generic::{CallTypeParameters, substitute},
 };
+use crate::semantics::definitions::{CheckedMembers, MemberDeclaration, MemberId, TypeDefinition};
 use crate::{
     Cursor,
     semantics::{Type, TypeId, TypeTarget},
@@ -222,7 +222,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         Ok(CheckedMembers {
             native_constructor: None,
             members,
-            definition: Some(CheckedTypeDefinition {
+            definition: Some(TypeDefinition {
                 parameters,
                 bindings,
             }),
@@ -375,7 +375,7 @@ mod tests {
     use super::*;
     use crate::{
         parse_from_str,
-        semantics::{CheckedBindingBody, ResolveError, ValueId},
+        semantics::{BindingBody, ResolveError, ValueId},
     };
 
     #[test]
@@ -476,7 +476,7 @@ mod tests {
              result = require(paint())",
         )
         .unwrap();
-        let errors = super::super::analyze(&module).unwrap_err();
+        let errors = crate::semantics::analyze(&module).unwrap_err();
         assert!(
             matches!(errors.as_slice(), [CheckError::CannotInferCycle { .. }]),
             "{errors:?}"
@@ -548,7 +548,7 @@ mod tests {
         };
         assert_eq!(
             checked.bindings[1].body,
-            CheckedBindingBody::Definition(TypedExpr {
+            BindingBody::Definition(TypedExpr {
                 ty: named(0),
                 kind: ExprKind::Member {
                     base: Box::new(TypedExpr {
@@ -652,7 +652,7 @@ mod tests {
 
     #[test]
     fn a_constructor_call_keeps_the_constructed_type_and_its_arguments() {
-        use crate::semantics::CheckedBinding;
+        use crate::semantics::Binding;
 
         let module = parse_from_str(
             "type Width: {}
@@ -667,9 +667,9 @@ mod tests {
         let panel = TypeId(1);
         assert_eq!(
             checked.bindings[2],
-            CheckedBinding {
+            Binding {
                 name: "panel".into(),
-                body: CheckedBindingBody::Definition(TypedExpr {
+                body: BindingBody::Definition(TypedExpr {
                     ty: named(1),
                     kind: ExprKind::Call {
                         callee: Box::new(TypedExpr {
