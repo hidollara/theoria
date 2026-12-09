@@ -5,7 +5,7 @@ use super::{
     CheckError, Definition, ExprKind, TypeChecker, TypedExpr,
     generic::{CallTypeParameters, substitute},
 };
-use crate::semantics::definitions::{CheckedMembers, MemberDeclaration, MemberId, TypeDefinition};
+use crate::semantics::library::{CheckedMembers, MemberDeclaration, MemberId, TypeDefinition};
 use crate::{
     Cursor,
     semantics::{Type, TypeId, TypeTarget},

@@ -14,7 +14,7 @@ use super::name_resolver::{
     ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope,
     ValueTargets,
 };
-use crate::semantics::definitions::{
+use crate::semantics::library::{
     Binding, BindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration, TypedExpr,
 };
 use crate::semantics::{CheckError, Library, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
