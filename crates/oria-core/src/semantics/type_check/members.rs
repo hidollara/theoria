@@ -1,5 +1,5 @@
+use super::super::checked::{CheckedMembers, CheckedTypeDefinition, MemberDeclaration, MemberId};
 use super::super::resolve::TypeBody;
-use super::super::typed::{CheckedMembers, CheckedTypeDefinition, MemberDeclaration, MemberId};
 use super::constraints::ApplicationTypes;
 use super::definitions::DefinitionResult;
 use super::{

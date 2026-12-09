@@ -1,5 +1,5 @@
+use super::super::checked::MemberDeclaration;
 use super::super::resolve::{ModuleScope, TypeScope, ValueTargets, constructor_id};
-use super::super::typed::MemberDeclaration;
 use super::super::{Type, TypeDeclaration, TypeId, ValueId};
 use super::constraints::Signature;
 use super::members::{MemberState, TypeCandidates, constructed_type};

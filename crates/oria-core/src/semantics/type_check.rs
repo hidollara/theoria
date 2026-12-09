@@ -10,13 +10,13 @@ mod members;
 use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 use self::members::{MemberState, TypeCandidates};
+use super::checked::{
+    CheckedBinding, CheckedBindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration,
+    TypedExpr,
+};
 use super::resolve::{
     ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope,
     ValueTargets,
-};
-use super::typed::{
-    CheckedBinding, CheckedBindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration,
-    TypedExpr,
 };
 use super::{CheckError, Type, TypeDeclaration, TypeId, TypeTarget, ValueId};
 #[cfg(test)]
@@ -31,7 +31,7 @@ pub(super) fn check_bindings(module: &syntax::Module) -> Result<CheckedLibrary, 
 
 pub(super) fn type_check_definitions(
     module: ResolvedModule<'_>,
-) -> Result<TypedDefinitions, Vec<CheckError>> {
+) -> Result<CheckedDefinitions, Vec<CheckError>> {
     let ResolvedModule {
         declarations,
         scope,
@@ -125,14 +125,14 @@ pub(super) fn type_check_definitions(
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(TypedDefinitions {
+    Ok(CheckedDefinitions {
         declarations,
         members,
         bindings,
     })
 }
 
-pub(super) struct TypedDefinitions {
+pub(super) struct CheckedDefinitions {
     pub(super) declarations: Vec<TypeDeclaration>,
     pub(super) bindings: Vec<CheckedBinding>,
     pub(super) members: Vec<Option<CheckedMembers>>,

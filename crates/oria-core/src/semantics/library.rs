@@ -1,9 +1,9 @@
-use super::resolve::resolve_module;
-use super::typed::{
+use super::checked::{
     CheckedBinding, CheckedBindingBody, CheckedMembers, CheckedTypeDefinition, MemberDeclaration,
     MemberId,
 };
-use super::typing::{TypedDefinitions, type_check_definitions};
+use super::resolve::resolve_module;
+use super::type_check::{CheckedDefinitions, type_check_definitions};
 use super::{CheckError, CheckWarning, TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
 
@@ -17,7 +17,7 @@ pub struct CheckedLibrary {
 
 /// Check a library from its root module and report independent errors.
 pub fn check_library(root: &syntax::Module) -> Result<CheckedLibrary, Vec<CheckError>> {
-    let TypedDefinitions {
+    let CheckedDefinitions {
         declarations,
         bindings,
         members,

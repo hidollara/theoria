@@ -6,7 +6,7 @@ pub use self::annotations::{BindingType, BindingTypes, resolve_binding_types};
 pub(super) use self::scope::ModuleScope;
 
 use self::annotations::{resolve_type, resolve_type_with};
-use crate::semantics::typed::MemberDeclaration;
+use crate::semantics::checked::MemberDeclaration;
 use crate::semantics::types::{Type, TypeDeclaration, TypeId};
 use crate::semantics::values::{ValueId, ValueTarget, resolve_definition, resolve_type_body};
 use crate::{Cursor, syntax};
