@@ -6,7 +6,7 @@ use super::{
     BindingEntry, CallArgument, CallArguments, CallSite, CheckError, Definition, ExprKind,
     LocalBinding, State, TypeChecker, TypedExpr, collect_alternatives, is_assignable, same_type,
 };
-use crate::semantics::{Type, ValueId};
+use crate::semantics::{Type, TypeTarget, ValueId};
 use crate::{Cursor, syntax};
 use std::ptr;
 
@@ -320,11 +320,22 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 }
             }
             syntax::Expr::Tag(tag) => self.infer_tag(tag, expected, cursor)?,
-            syntax::Expr::Literal(_) => {
-                return Err(CheckError::Unsupported {
-                    construct: "string literals",
-                    cursor,
-                });
+            syntax::Expr::Literal(text) => {
+                let ty = expected.ok_or(CheckError::CannotInferLiteralType { cursor })?;
+                if !matches!(
+                    ty,
+                    Type::Named { target: TypeTarget::Declaration(id), .. }
+                        if self.declarations[id.0].has_literal_parser
+                ) {
+                    return Err(CheckError::LiteralParserRequired {
+                        ty: self.describe(ty),
+                        cursor,
+                    });
+                }
+                TypedExpr {
+                    ty: ty.clone(),
+                    kind: ExprKind::ParseLiteral(text.clone()),
+                }
             }
         };
         self.check_expected(&actual.ty, expected, cursor)?;

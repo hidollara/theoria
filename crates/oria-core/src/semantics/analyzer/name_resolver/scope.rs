@@ -327,9 +327,29 @@ impl<'a> ModuleScope<'a> {
                         continue;
                     };
                     entry.insert(TypeId(declarations.len()));
+                    let mut parsers = item
+                        .attributes
+                        .iter()
+                        .filter(|attribute| attribute.name.as_str() == "parse");
+                    let parser = parsers.next();
+                    if let Some(attribute) = parser {
+                        if attribute.argument.is_some() {
+                            errors.push(ResolveError::InvalidParse {
+                                message: "@parse does not take an argument",
+                                cursor: attribute.name.cursor,
+                            });
+                        }
+                        if let Some(duplicate) = parsers.next() {
+                            errors.push(ResolveError::InvalidParse {
+                                message: "duplicate @parse attribute",
+                                cursor: duplicate.name.cursor,
+                            });
+                        }
+                    }
                     declarations.push(TypeDeclaration {
                         name: name.as_str().into(),
                         parameter_count: parameters.as_deref().unwrap_or_default().len(),
+                        has_literal_parser: parser.is_some(),
                     });
                     continue;
                 }

@@ -505,6 +505,7 @@ impl<'expr> Constraints<'expr> {
                 });
                 Some(expected)
             }
+            Expr::Literal(_) => Some(self.term(Term::Variable)),
             _ => None,
         }
     }

@@ -607,6 +607,146 @@ mod tests {
     }
 
     #[test]
+    fn typed_literals_use_the_same_parser_in_tags_calls_and_ascriptions() {
+        let module = parse_from_str(
+            r#"@parse type Width: {}
+               @tag label: [@attr(width) Width] Width
+               tag = <label width="12\npx"/>
+               call = label("12\npx")
+               explicit = "12\npx": Width"#,
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert!(
+            library
+                .type_declaration(TypeId(0))
+                .unwrap()
+                .has_literal_parser
+        );
+        let Type::Function { parameters, .. } = library.bindings[0].ty() else {
+            panic!("expected a function declaration");
+        };
+        let literal = TypedExpr {
+            ty: parameters[0].clone(),
+            kind: ExprKind::ParseLiteral("12\npx".into()),
+        };
+        for binding in &library.bindings[1..3] {
+            let BindingBody::Definition(TypedExpr {
+                kind: ExprKind::Call { arguments, .. },
+                ..
+            }) = &binding.body
+            else {
+                panic!("expected a function call");
+            };
+            assert_eq!(arguments, std::slice::from_ref(&literal));
+        }
+        assert_eq!(
+            library.bindings[3].body,
+            BindingBody::Definition(TypedExpr {
+                ty: literal.ty.clone(),
+                kind: ExprKind::Ascribed(Box::new(literal)),
+            })
+        );
+    }
+
+    #[test]
+    fn a_tag_literal_can_use_a_type_inferred_from_another_argument() {
+        let module = parse_from_str(
+            r#"@parse type Width: {}
+               width: Width
+               @tag type Panel<T> = [literal: T, witness: T] {}
+               panel = <Panel literal="12px" witness=(width)/>"#,
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(TypedExpr {
+            kind: ExprKind::Call { arguments, .. },
+            ..
+        }) = &library.bindings[1].body
+        else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(
+            arguments[0],
+            TypedExpr {
+                ty: library.bindings[0].ty().clone(),
+                kind: ExprKind::ParseLiteral("12px".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_tag_literal_can_use_a_type_inferred_from_the_result() {
+        let module = parse_from_str(
+            r#"@parse type Width: {}
+               @tag label<T>: [@attr(value) T] T
+               from_tag = <label value="12px"/>: Width"#,
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(TypedExpr {
+            kind: ExprKind::Ascribed(result),
+            ty,
+        }) = &library.bindings[1].body
+        else {
+            panic!("expected a typed result");
+        };
+        let ExprKind::Call {
+            type_arguments,
+            arguments,
+            ..
+        } = &result.kind
+        else {
+            panic!("expected a tag function call");
+        };
+        assert_eq!(type_arguments, std::slice::from_ref(ty));
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: ty.clone(),
+                kind: ExprKind::ParseLiteral("12px".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_literal_needs_a_type_with_a_declared_parser() {
+        let unknown = parse_from_str(r#"@parse type Width: {} bare = "12px""#).unwrap();
+        assert!(matches!(
+            check_bindings(&unknown),
+            Err(CheckError::CannotInferLiteralType { .. })
+        ));
+
+        let missing = parse_from_str(
+            r#"type Width: {} @tag type Panel = [width: Width] {}
+               panel = <Panel width="12px"/>"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&missing),
+            Err(CheckError::LiteralParserRequired { ty, .. }) if ty == "Width"
+        ));
+    }
+
+    #[test]
+    fn parse_is_a_marker_on_the_type_declaration() {
+        for (source, expected) in [
+            (
+                "@parse(width) type Width: {}",
+                "@parse does not take an argument",
+            ),
+            ("@parse @parse type Width: {}", "duplicate @parse attribute"),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::Resolve(ResolveError::InvalidParse { message, cursor: Some(_) }))
+                    if message == expected
+            ));
+        }
+    }
+
+    #[test]
     fn a_tag_checks_named_arguments_as_a_generic_constructor_call() {
         let module = parse_from_str(
             "type Width: {} type Height: {}

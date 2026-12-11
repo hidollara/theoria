@@ -56,6 +56,13 @@ pub enum CheckError {
     CannotInferArrayElement {
         cursor: Option<Cursor>,
     },
+    CannotInferLiteralType {
+        cursor: Option<Cursor>,
+    },
+    LiteralParserRequired {
+        ty: String,
+        cursor: Option<Cursor>,
+    },
     CannotInferParameter {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -86,6 +93,7 @@ impl CheckError {
         matches!(
             self,
             Self::CannotInferArrayElement { .. }
+                | Self::CannotInferLiteralType { .. }
                 | Self::CannotInferParameter { .. }
                 | Self::CannotInferTypeArgument { .. }
         )
@@ -129,6 +137,12 @@ impl fmt::Display for CheckError {
             }
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")
+            }
+            Self::CannotInferLiteralType { .. } => {
+                f.write_str("cannot infer the type of a string literal")
+            }
+            Self::LiteralParserRequired { ty, .. } => {
+                write!(f, "type {ty} has no string literal parser")
             }
             Self::CannotInferParameter { name, .. } => {
                 write!(f, "cannot infer the type of parameter {name:?}")
@@ -180,6 +194,10 @@ impl From<ResolveError> for CheckError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    InvalidParse {
+        message: &'static str,
+        cursor: Option<Cursor>,
+    },
     InvalidDefault {
         message: &'static str,
         cursor: Option<Cursor>,
@@ -229,6 +247,7 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidParse { message, .. } => f.write_str(message),
             Self::InvalidDefault { message, .. } => f.write_str(message),
             Self::InvalidTag { message, .. } => f.write_str(message),
             Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),

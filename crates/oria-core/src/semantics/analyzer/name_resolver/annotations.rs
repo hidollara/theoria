@@ -259,7 +259,8 @@ mod tests {
             module.type_declaration(TypeId(1)),
             Some(&TypeDeclaration {
                 name: "Box".into(),
-                parameter_count: 1
+                parameter_count: 1,
+                has_literal_parser: false,
             })
         );
         assert_eq!(

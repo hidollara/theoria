@@ -99,7 +99,7 @@ pub struct TypedExpr {
 impl TypedExpr {
     fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
         let children = match &self.kind {
-            ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
+            ExprKind::Reference(_) | ExprKind::Constructor(_) | ExprKind::ParseLiteral(_) => return,
             ExprKind::Member { base: inner, .. }
             | ExprKind::Ascribed(inner)
             | ExprKind::Specialized { target: inner, .. }
@@ -153,6 +153,8 @@ pub struct LocalBinding {
 pub enum ExprKind {
     Reference(ValueId),
     Constructor(TypeId),
+    /// Decoded text to pass to the parser for the expression's type.
+    ParseLiteral(Box<str>),
     Specialized {
         target: Box<TypedExpr>,
         type_arguments: Vec<Type>,
