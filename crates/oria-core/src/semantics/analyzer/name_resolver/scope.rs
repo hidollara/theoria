@@ -1,7 +1,7 @@
 use super::{ResolveError, ValueTarget};
-use crate::semantics::{TypeDeclaration, TypeId, ValueId};
+use crate::semantics::{ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(super) struct TaggedCallable<'a> {
     pub(super) parameters: Vec<TagParameter<'a>>,
@@ -168,9 +168,39 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) value_errors: HashMap<&'a str, ResolveError>,
     pub(super) module_errors: HashMap<&'a str, ResolveError>,
     pub(super) tags: HashMap<&'a str, Result<TaggedCallable<'a>, ResolveError>>,
+    pub(super) modules: HashMap<&'a str, ModuleScope<'a>>,
+    exported_types: HashSet<&'a str>,
+    exported_values: HashSet<&'a str>,
+    exported_modules: HashSet<&'a str>,
 }
 
 impl<'a> ModuleScope<'a> {
+    pub(in crate::semantics::analyzer) fn exports(&self) -> Exports {
+        Exports {
+            types: self
+                .exported_types
+                .iter()
+                .map(|&name| (name.into(), self.types[name]))
+                .collect(),
+            values: self
+                .exported_values
+                .iter()
+                .map(|&name| {
+                    let value = match self.values[name] {
+                        ValueTarget::Binding(id) => ExportedValue::Binding(id),
+                        ValueTarget::Constructor(id, _) => ExportedValue::Constructor(id),
+                    };
+                    (name.into(), value)
+                })
+                .collect(),
+            modules: self
+                .exported_modules
+                .iter()
+                .map(|&name| (name.into(), self.modules[name].exports()))
+                .collect(),
+        }
+    }
+
     pub(super) fn collect_names(
         module: &'a syntax::Module,
         declarations: &mut Vec<TypeDeclaration>,
@@ -179,7 +209,140 @@ impl<'a> ModuleScope<'a> {
     ) -> Self {
         let mut scope = Self::collect_type_names(module, declarations, errors);
         scope.register_values(module, next_id, errors);
+        for item in &module.items {
+            let name = match &item.item {
+                syntax::ModuleItem::Binding { name, .. }
+                | syntax::ModuleItem::TypeDeclaration { name, .. }
+                | syntax::ModuleItem::TypeDefinition { name, .. }
+                | syntax::ModuleItem::Module { name, .. } => name,
+                _ => continue,
+            };
+            let mut attributes = item
+                .attributes
+                .iter()
+                .filter(|attr| attr.name.as_str() == "export");
+            if let Some(attr) = attributes.next() {
+                if attr.argument.is_some() {
+                    errors.push(ResolveError::InvalidExport {
+                        message: "@export does not take an argument",
+                        cursor: attr.name.cursor,
+                    });
+                }
+                if let Some(duplicate) = attributes.next() {
+                    errors.push(ResolveError::InvalidExport {
+                        message: "duplicate @export attribute",
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                match &item.item {
+                    syntax::ModuleItem::Binding { .. } => {
+                        scope.exported_values.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::Module { .. } => {
+                        scope.exported_modules.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::TypeDefinition { .. }
+                    | syntax::ModuleItem::TypeDeclaration {
+                        constructor: Some(_),
+                        ..
+                    } => {
+                        scope.exported_types.insert(name.as_str());
+                        scope.exported_values.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::TypeDeclaration {
+                        constructor: None, ..
+                    } => {
+                        scope.exported_types.insert(name.as_str());
+                    }
+                    _ => unreachable!("only module, value and type names are collected here"),
+                }
+            }
+            if let syntax::ModuleItem::Module { body, .. } = &item.item {
+                if scope.modules.contains_key(name.as_str())
+                    || scope.values.contains_key(name.as_str())
+                    || scope.module_errors.contains_key(name.as_str())
+                {
+                    errors.push(ResolveError::DuplicateValue {
+                        name: name.as_str().into(),
+                        cursor: name.cursor,
+                    });
+                    continue;
+                }
+                let child = Self::collect_names(body, declarations, next_id, errors);
+                scope.modules.insert(name.as_str(), child);
+            }
+        }
         scope
+    }
+
+    pub(in crate::semantics::analyzer) fn definition_scopes(
+        &self,
+        types: usize,
+        values: usize,
+    ) -> (Vec<&Self>, Vec<&Self>) {
+        let mut type_scopes = vec![self; types];
+        let mut value_scopes = vec![self; values];
+        self.assign_definition_scopes(&mut type_scopes, &mut value_scopes);
+        (type_scopes, value_scopes)
+    }
+
+    fn assign_definition_scopes<'s>(
+        &'s self,
+        type_scopes: &mut [&'s Self],
+        value_scopes: &mut [&'s Self],
+    ) {
+        for id in self.types.values() {
+            type_scopes[id.0] = self;
+        }
+        for target in self.values.values() {
+            if let ValueTarget::Binding(id) = target {
+                value_scopes[id.0] = self;
+            }
+        }
+        for module in self.modules.values() {
+            module.assign_definition_scopes(type_scopes, value_scopes);
+        }
+    }
+
+    pub(super) fn module_path(&self, path: &[syntax::Identifier]) -> Result<&Self, ResolveError> {
+        let mut scope = self;
+        for (index, name) in path.iter().enumerate() {
+            if let Some(error) = scope.module_errors.get(name.as_str()) {
+                return Err(error.clone());
+            }
+            let child = scope
+                .modules
+                .get(name.as_str())
+                .ok_or(ResolveError::ModuleReference {
+                    cursor: name.cursor,
+                })?;
+            if index != 0 {
+                scope.require_module_export(name)?;
+            }
+            scope = child;
+        }
+        Ok(scope)
+    }
+
+    pub(super) fn require_module_export(
+        &self,
+        name: &syntax::Identifier,
+    ) -> Result<(), ResolveError> {
+        require_export(&self.exported_modules, name)
+    }
+
+    pub(super) fn require_value_export(
+        &self,
+        name: &syntax::Identifier,
+    ) -> Result<(), ResolveError> {
+        require_export(&self.exported_values, name)
+    }
+
+    pub(super) fn require_type_export(
+        &self,
+        name: &syntax::Identifier,
+    ) -> Result<(), ResolveError> {
+        require_export(&self.exported_types, name)
     }
 
     fn register_values(
@@ -353,8 +516,8 @@ impl<'a> ModuleScope<'a> {
                     });
                     continue;
                 }
-                syntax::ModuleItem::Module { name, .. }
-                | syntax::ModuleItem::ExternalModule { name } => {
+                syntax::ModuleItem::Module { .. } => continue,
+                syntax::ModuleItem::ExternalModule { name } => {
                     let error = ResolveError::Unsupported {
                         construct: "module declarations",
                         cursor: name.cursor,
@@ -381,6 +544,17 @@ impl<'a> ModuleScope<'a> {
             errors.push(ResolveError::Unsupported { construct, cursor });
         }
         scope
+    }
+}
+
+fn require_export(exports: &HashSet<&str>, name: &syntax::Identifier) -> Result<(), ResolveError> {
+    if exports.contains(name.as_str()) {
+        Ok(())
+    } else {
+        Err(ResolveError::PrivateName {
+            name: name.as_str().into(),
+            cursor: name.cursor,
+        })
     }
 }
 

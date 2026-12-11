@@ -42,6 +42,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     } = module;
     let binding_count = bindings.len();
     let type_count = declarations.len();
+    let (type_scopes, value_scopes) = scope.definition_scopes(type_count, binding_count);
     // Reserve identities before checking any expressions so defaults may call each other.
     let mut default_parameters: Vec<_> = value_targets.parameters_with_defaults().collect();
     default_parameters.sort_unstable_by_key(|id| id.0);
@@ -78,6 +79,8 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         default_functions,
         generated_defaults: HashMap::new(),
         scope: &scope,
+        type_scopes,
+        value_scopes,
         type_parameters: Vec::new(),
         bindings: bindings
             .into_iter()
@@ -143,6 +146,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         members,
         bindings,
         generated_bindings,
+        scope.exports(),
     ))
 }
 
@@ -229,6 +233,8 @@ struct TypeChecker<'a, 's> {
     default_functions: HashMap<ValueId, ValueId>,
     generated_defaults: HashMap<ValueId, Binding>,
     scope: &'s ModuleScope<'a>,
+    type_scopes: Vec<&'s ModuleScope<'a>>,
+    value_scopes: Vec<&'s ModuleScope<'a>>,
 
     type_parameters: Vec<&'a syntax::TypeParameter>,
     bindings: Vec<BindingEntry<'a>>,
@@ -576,9 +582,101 @@ mod tests {
     }
 
     #[test]
+    fn module_exports_expose_types_values_and_tags_across_a_boundary() {
+        let module = parse_from_str(
+            "@export module ui {
+                type Width: [] {}
+                @export @tag type Panel = [width: Width] { actual = width }
+                @export width = Width()
+                @export @tag identity<T> = [value: T] value
+                @export module shapes {
+                    @export type Circle: [] {}
+                }
+                module internal {}
+             }
+             @export panel = <ui.Panel width=(ui.identity(ui.width))/>
+             same: ui.Panel
+             actual = panel.actual
+             circle = ui.shapes.Circle()",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[0].ty(), library.bindings[1].ty());
+        assert_eq!(library.bindings[2].ty(), library.bindings[4].ty());
+        assert_eq!(
+            library.exports().value("panel"),
+            Some(crate::semantics::ExportedValue::Binding(ValueId(0)))
+        );
+        assert_eq!(library.exports().value("actual"), None);
+        let ui = library.exports().module("ui").unwrap();
+        let panel = ui.type_id("Panel").unwrap();
+        assert_eq!(
+            ui.value("Panel"),
+            Some(crate::semantics::ExportedValue::Constructor(panel))
+        );
+        assert_eq!(ui.type_id("Width"), None);
+        assert_eq!(ui.module("internal"), None);
+        assert!(ui.module("shapes").unwrap().type_id("Circle").is_some());
+    }
+
+    #[test]
+    fn a_private_name_is_accessible_only_from_its_module() {
+        for (suffix, expected) in [
+            ("copy = ui.value", "value"),
+            ("copy: ui.Leaf", "Leaf"),
+            ("copy = <ui.Leaf/>", "Leaf"),
+            ("copy = ui.nested.value", "nested"),
+        ] {
+            let source = format!(
+                "module ui {{
+                @tag type Leaf: [] {{}}
+                value = Leaf()
+                @export visible = value
+                module nested {{
+                    type Seed: [] {{}}
+                    @export value = Seed()
+                }}
+            }}
+            {suffix}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::Resolve(ResolveError::PrivateName { name, .. })) if name.as_ref() == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn exporting_a_type_without_constructor_does_not_export_a_same_named_binding() {
+        let module = parse_from_str(
+            "module ui {
+                @export type Width: {}
+                Width: Width
+             }
+             leak = ui.Width",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::Resolve(ResolveError::PrivateName { name, .. })) if name.as_ref() == "Width"
+        ));
+    }
+
+    #[test]
+    fn an_exported_name_does_not_require_its_own_module_to_export_its_name() {
+        let module = parse_from_str(
+            "module ui { @export type Width: [] {} }
+             width = ui.Width()",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.exports().module("ui"), None);
+    }
+
+    #[test]
     fn deferred_declarations_are_reported_without_checking_their_contents() {
         for (source, expected) in [
-            ("module ui { bad = missing }", "module declarations"),
             ("module ui", "module declarations"),
             ("contract drawing: Canvas", "contracts"),
             ("impl Panel: drawing = missing", "contract implementations"),
@@ -2089,7 +2187,7 @@ mod diagnostic_tests {
     #[test]
     fn referring_to_an_unsupported_module_preserves_its_original_diagnostic() {
         let module = parse_from_str(
-            "module unavailable {}
+            "module unavailable
              type A: {} a: A
              imported = unavailable.value
              declared: unavailable.A
@@ -2322,9 +2420,17 @@ mod diagnostic_tests {
 impl<'a, 's> TypeChecker<'a, 's> {
     pub(super) fn type_scope(&self) -> TypeScope<'a, 's, '_> {
         TypeScope {
-            scope: self.scope,
+            scope: self.definition_scope(),
             declarations: self.declarations,
             parameters: &self.type_parameters,
+        }
+    }
+
+    fn definition_scope(&self) -> &'s ModuleScope<'a> {
+        match self.checking_definition {
+            Some(Definition::Type(id)) => self.type_scopes[id.0],
+            Some(Definition::Binding(id)) => self.value_scopes[id.0],
+            None => self.scope,
         }
     }
 }

@@ -1,5 +1,6 @@
 use super::{CheckWarning, Type, TypeDeclaration, TypeId, ValueId};
 use crate::{Cursor, syntax};
+use std::collections::HashMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Library {
@@ -7,6 +8,7 @@ pub struct Library {
     members: Vec<Option<CheckedMembers>>,
     pub bindings: Vec<Binding>,
     generated_bindings: Vec<(ValueId, Binding)>,
+    exports: Exports,
     pub warnings: Vec<CheckWarning>,
 }
 
@@ -16,6 +18,7 @@ impl Library {
         members: Vec<Option<CheckedMembers>>,
         bindings: Vec<Binding>,
         generated_bindings: Vec<(ValueId, Binding)>,
+        exports: Exports,
     ) -> Self {
         let mut warnings = Vec::new();
         for binding in bindings
@@ -38,6 +41,7 @@ impl Library {
             members,
             bindings,
             generated_bindings,
+            exports,
             warnings,
         }
     }
@@ -56,6 +60,10 @@ impl Library {
         self.declarations.get(id.0)
     }
 
+    pub fn exports(&self) -> &Exports {
+        &self.exports
+    }
+
     pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
         self.members
             .get(id.owner.0)?
@@ -67,6 +75,33 @@ impl Library {
     pub fn type_definition(&self, id: TypeId) -> Option<&TypeDefinition> {
         self.members.get(id.0)?.as_ref()?.definition.as_ref()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Exports {
+    pub(crate) types: HashMap<Box<str>, TypeId>,
+    pub(crate) values: HashMap<Box<str>, ExportedValue>,
+    pub(crate) modules: HashMap<Box<str>, Exports>,
+}
+
+impl Exports {
+    pub fn type_id(&self, name: &str) -> Option<TypeId> {
+        self.types.get(name).copied()
+    }
+
+    pub fn value(&self, name: &str) -> Option<ExportedValue> {
+        self.values.get(name).copied()
+    }
+
+    pub fn module(&self, name: &str) -> Option<&Self> {
+        self.modules.get(name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportedValue {
+    Binding(ValueId),
+    Constructor(TypeId),
 }
 
 #[derive(Debug, PartialEq, Eq)]

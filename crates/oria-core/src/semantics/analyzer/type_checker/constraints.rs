@@ -425,6 +425,9 @@ impl<'expr> Constraints<'expr> {
             Expr::Name(reference) => {
                 self.reference(context, reference, matches!(usage, ExprUse::Callee))
             }
+            Expr::Member { name, .. } if context.value_targets.get(&name.name).is_some() => {
+                self.reference(context, name, matches!(usage, ExprUse::Callee))
+            }
             Expr::Member { base, name } => {
                 let receiver = self.expression(context, base, ExprUse::Value)?;
                 let called = matches!(usage, ExprUse::Callee);

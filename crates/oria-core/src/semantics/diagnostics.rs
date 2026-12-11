@@ -194,6 +194,14 @@ impl From<ResolveError> for CheckError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    InvalidExport {
+        message: &'static str,
+        cursor: Option<Cursor>,
+    },
+    PrivateName {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     InvalidParse {
         message: &'static str,
         cursor: Option<Cursor>,
@@ -247,6 +255,8 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidExport { message, .. } => f.write_str(message),
+            Self::PrivateName { name, .. } => write!(f, "name {name:?} is private"),
             Self::InvalidParse { message, .. } => f.write_str(message),
             Self::InvalidDefault { message, .. } => f.write_str(message),
             Self::InvalidTag { message, .. } => f.write_str(message),
@@ -258,7 +268,7 @@ impl fmt::Display for ResolveError {
             Self::UnresolvedTypeArgument { .. } => {
                 f.write_str("cannot infer a type argument in a type annotation")
             }
-            Self::ModuleReference { .. } => f.write_str("module references are not supported yet"),
+            Self::ModuleReference { .. } => f.write_str("unresolved module reference"),
             Self::Unsupported { construct, .. } => {
                 write!(f, "{construct} are not supported yet")
             }

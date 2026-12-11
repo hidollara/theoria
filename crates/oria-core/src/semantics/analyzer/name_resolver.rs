@@ -33,23 +33,31 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         &mut errors,
     );
     let mut value_targets = ValueTargets::default();
-    for member in members.iter_mut().flatten() {
+    let binding_count = bindings.len();
+    let (type_scopes, value_scopes) = scope.definition_scopes(declarations.len(), binding_count);
+    for (member, &scope) in members.iter_mut().zip(&type_scopes) {
+        let Some(member) = member else {
+            continue;
+        };
         let ResolvedType::Definition(body) = member else {
             continue;
         };
         if let Err(error) = resolve_type_body(
             body.constructor,
             body.bindings,
-            &scope,
+            scope,
             &mut next_id,
             &mut value_targets,
         ) {
             *member = ResolvedType::Failed(record_resolve_failure(&mut errors, error));
         }
     }
-    let binding_count = bindings.len();
     let mut dependencies = vec![Vec::new(); binding_count];
-    for (binding, dependencies) in bindings.iter_mut().zip(&mut dependencies) {
+    for ((binding, dependencies), &scope) in bindings
+        .iter_mut()
+        .zip(&mut dependencies)
+        .zip(&value_scopes)
+    {
         let ResolvedBindingBody::Definition(expr) = binding.body else {
             continue;
         };
@@ -58,13 +66,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
             .get(binding.name.as_str())
             .and_then(|signature| signature.as_ref().ok())
             .and_then(|signature| signature.lambda);
-        match resolve_definition(
-            expr,
-            tagged_lambda,
-            &scope,
-            &mut next_id,
-            &mut value_targets,
-        ) {
+        match resolve_definition(expr, tagged_lambda, scope, &mut next_id, &mut value_targets) {
             Ok(references) => {
                 for reference in references {
                     let id = reference.target;
@@ -288,6 +290,15 @@ fn resolve_module_items<'a>(
                 });
             }
             _ => {}
+        }
+    }
+    let mut seen = HashSet::new();
+    for item in &module.items {
+        if let syntax::ModuleItem::Module { name, body } = &item.item
+            && let Some(child) = scope.modules.get(name.as_str())
+            && seen.insert(name.as_str())
+        {
+            resolve_module_items(body, child, declarations, bindings, members, errors);
         }
     }
 }

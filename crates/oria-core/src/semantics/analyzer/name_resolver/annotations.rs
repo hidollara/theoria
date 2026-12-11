@@ -144,19 +144,20 @@ pub(super) fn resolve_type_with(
                 .as_slice()
                 .split_last()
                 .expect("a name has at least one identifier");
-            if let Some(first) = path.first() {
-                if let Some(error) = scope.module_errors.get(first.as_str()) {
-                    return Err(error.clone());
-                }
-                return Err(ResolveError::ModuleReference {
-                    cursor: first.cursor,
-                });
-            }
-            let (target, expected) = if let Some(index) = parameter(name.as_str()) {
+            let target_scope = scope.module_path(path)?;
+            let type_parameter = if path.is_empty() {
+                parameter(name.as_str())
+            } else {
+                None
+            };
+            let (target, expected) = if let Some(index) = type_parameter {
                 (TypeTarget::Parameter(index), 0)
-            } else if let Some(error) = scope.type_errors.get(name.as_str()) {
+            } else if let Some(error) = target_scope.type_errors.get(name.as_str()) {
                 return Err(error.clone());
-            } else if let Some(id) = scope.types.get(name.as_str()) {
+            } else if let Some(id) = target_scope.types.get(name.as_str()) {
+                if !path.is_empty() {
+                    target_scope.require_type_export(name)?;
+                }
                 (
                     TypeTarget::Declaration(*id),
                     declarations[id.0].parameter_count,
@@ -243,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn a_qualified_type_reports_an_unsupported_module_reference() {
+    fn a_qualified_type_reports_an_unresolved_module_reference() {
         let syntax = parse_from_str("value: ui.Width").unwrap();
         assert!(matches!(
             resolve_binding_types(&syntax),

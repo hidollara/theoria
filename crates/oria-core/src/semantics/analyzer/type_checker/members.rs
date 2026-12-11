@@ -96,11 +96,14 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .iter()
                     .all(|parameter| parameter.item.ty.is_some()) =>
             {
-                self.type_scope()
-                    .constructor_annotations(*body)?
-                    .into_iter()
-                    .map(|ty| ty.expect("each parameter has an annotation"))
-                    .collect()
+                super::TypeScope {
+                    scope: self.type_scopes[owner.0],
+                    ..self.type_scope()
+                }
+                .constructor_annotations(*body)?
+                .into_iter()
+                .map(|ty| ty.expect("each parameter has an annotation"))
+                .collect()
             }
             _ => {
                 self.check_type_definition(owner, cursor)?;

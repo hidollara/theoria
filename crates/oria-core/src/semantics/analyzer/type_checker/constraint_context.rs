@@ -14,6 +14,7 @@ pub(super) struct ConstraintContext<'a, 's, 'c> {
     pub(super) type_signatures: &'c HashMap<ValueId, (TypeId, Rc<Signature>)>,
     constructor_ids_start: usize,
     scope: &'s ModuleScope<'a>,
+    type_scopes: &'c [&'s ModuleScope<'a>],
     pub(super) type_parameters: Vec<&'a syntax::TypeParameter>,
     pub(super) bindings: &'c [BindingEntry<'a>],
     pub(super) signatures: &'c [Option<Signature>],
@@ -56,12 +57,14 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
             MemberState::Pending(body) | MemberState::Inferring(body) => {
                 match &self.type_candidates[owner.0].constructor {
                     Some(types) => types.clone(),
-                    None => self
-                        .type_scope()
-                        .constructor_annotations(*body)
-                        .ok()?
-                        .into_iter()
-                        .collect::<Option<_>>()?,
+                    None => TypeScope {
+                        scope: self.type_scopes[owner.0],
+                        ..self.type_scope()
+                    }
+                    .constructor_annotations(*body)
+                    .ok()?
+                    .into_iter()
+                    .collect::<Option<_>>()?,
                 }
             }
             MemberState::Failed(_) => return None,
@@ -95,7 +98,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
             type_candidates: &self.type_candidates,
             type_signatures: &self.type_signatures,
             constructor_ids_start: self.constructor_ids_start,
-            scope: self.scope,
+            scope: self.definition_scope(),
+            type_scopes: &self.type_scopes,
             type_parameters: self.type_parameters.clone(),
             bindings: &self.bindings,
             signatures: &self.signatures,
