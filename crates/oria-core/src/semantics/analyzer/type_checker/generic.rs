@@ -169,7 +169,7 @@ impl<'a> TypeChecker<'a, '_> {
         })
     }
 
-    fn generic_reference(
+    pub(super) fn generic_reference(
         &mut self,
         id: ValueId,
         cursor: Option<Cursor>,

@@ -66,7 +66,6 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
                         native_constructor: constructor,
                         members,
                         definition: None,
-                        defaults: Vec::new(),
                     }),
                     ResolvedType::Failed(error) => MemberState::Failed(error),
                 })
@@ -77,6 +76,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         constructor_ids_start,
         next_value_id,
         default_functions,
+        generated_defaults: HashMap::new(),
         scope: &scope,
         type_parameters: Vec::new(),
         bindings: bindings
@@ -128,7 +128,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             },
         })
         .collect();
-    let mut members: Vec<_> = checker
+    let members: Vec<_> = checker
         .members
         .into_iter()
         .map(|member| match member {
@@ -136,47 +136,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    let mut generated_bindings = Vec::new();
-    for (owner, members) in declarations.iter().zip(members.iter_mut()) {
-        let Some(CheckedMembers {
-            definition: Some(definition),
-            defaults,
-            ..
-        }) = members
-        else {
-            continue;
-        };
-        for (index, default) in std::mem::take(defaults) {
-            let (id, result) = &definition.parameters[index];
-            let dependencies = &checker
-                .value_targets
-                .parameter_default(*id)
-                .expect("a checked default was resolved")
-                .dependencies;
-            generated_bindings.push((
-                checker.default_functions[id],
-                Binding {
-                    name: format!("<default {} argument {}>", owner.name, index + 1).into(),
-                    body: BindingBody::Definition(TypedExpr {
-                        ty: Type::Function {
-                            parameters: dependencies
-                                .iter()
-                                .map(|&position| definition.parameters[position].1.clone())
-                                .collect(),
-                            result: Box::new(result.clone()),
-                        },
-                        kind: ExprKind::Lambda {
-                            parameters: dependencies
-                                .iter()
-                                .map(|&position| definition.parameters[position].0)
-                                .collect(),
-                            body: Box::new(default),
-                        },
-                    }),
-                },
-            ));
-        }
-    }
+    let mut generated_bindings: Vec<_> = checker.generated_defaults.into_iter().collect();
     generated_bindings.sort_unstable_by_key(|(id, _)| id.0);
     Ok(Library::new(
         declarations,
@@ -267,6 +227,7 @@ struct TypeChecker<'a, 's> {
     constructor_ids_start: usize,
     next_value_id: usize,
     default_functions: HashMap<ValueId, ValueId>,
+    generated_defaults: HashMap<ValueId, Binding>,
     scope: &'s ModuleScope<'a>,
 
     type_parameters: Vec<&'a syntax::TypeParameter>,
@@ -723,6 +684,111 @@ mod tests {
             ExprKind::Reference(definition.parameters[0].0)
         );
         assert_eq!(library.bindings[2].ty(), library.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_tagged_lambda_is_called_with_inferred_type_arguments() {
+        let module = parse_from_str(
+            "type Text: {} value: Text
+             from_tag = <label text=(value)/>
+             from_call = label(value)
+             @tag label<T> = [@attr(text) content: T] content",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let expected = library.bindings[0].ty();
+        assert_eq!(library.bindings[1].ty(), expected);
+        let BindingBody::Definition(tag) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call {
+            callee,
+            type_arguments,
+            arguments,
+        } = &tag.kind
+        else {
+            panic!("expected a function call");
+        };
+        assert_eq!(callee.kind, ExprKind::Reference(ValueId(3)));
+        assert_eq!(type_arguments, std::slice::from_ref(expected));
+        assert_eq!(arguments[0].kind, ExprKind::Reference(ValueId(0)));
+    }
+
+    #[test]
+    fn a_tagged_lambda_default_can_reference_a_later_parameter() {
+        let module = parse_from_str(
+            "type Text: {} value: Text
+             @tag label<T> = [@default(= content) prefix: T, @attr(text) content: T] prefix
+             result = <label text=(value)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(result) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        assert_eq!(result.ty, *library.bindings[0].ty());
+        let ExprKind::Body { bindings, result } = &result.kind else {
+            panic!("expected a body with argument bindings");
+        };
+        let ExprKind::Call { arguments, .. } = &result.kind else {
+            panic!("expected a call to the tag function");
+        };
+        assert_eq!(arguments.len(), 2);
+        assert_eq!(arguments[0].kind, ExprKind::Reference(bindings[0].id));
+        let ExprKind::Call { arguments, .. } = &bindings[0].expr.kind else {
+            panic!("expected a call to the default expression");
+        };
+        assert_eq!(arguments[0].kind, ExprKind::Reference(bindings[1].id));
+    }
+
+    #[test]
+    fn a_tagged_function_declaration_can_collect_children_and_named_arguments() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag row<T>: [@attr(first) T, @children *T] *T
+             value = <row first=(leaf)>(leaf)</row>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(value) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call {
+            callee, arguments, ..
+        } = &value.kind
+        else {
+            panic!("expected a function call");
+        };
+        assert_eq!(callee.kind, ExprKind::Reference(ValueId(1)));
+        assert_eq!(arguments[0].kind, ExprKind::Reference(ValueId(0)));
+        assert!(matches!(&arguments[1].kind, ExprKind::Array(items) if items.len() == 1));
+        assert_eq!(
+            value.ty,
+            Type::Array(Box::new(library.bindings[0].ty().clone()))
+        );
+    }
+
+    #[test]
+    fn tag_function_attributes_require_a_callable_with_named_tag_arguments() {
+        for (source, expected) in [
+            (
+                "type Leaf: {} @tag leaf: Leaf",
+                "@tag requires a function type declaration or a lambda definition",
+            ),
+            (
+                "type Leaf: {} @tag leaf: [Leaf] Leaf",
+                "an unnamed tag function parameter requires @attr(name) or @children",
+            ),
+            (
+                "type Leaf: {} leaf = [x: Leaf] x result = <leaf x=(value)/>",
+                "\"leaf\" has no @tag attribute",
+            ),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, cursor: Some(_) })) if message == expected)
+            );
+        }
     }
 
     #[test]

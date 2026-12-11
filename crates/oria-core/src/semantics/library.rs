@@ -202,7 +202,6 @@ pub(super) struct CheckedMembers {
     pub(super) native_constructor: Option<Vec<Type>>,
     pub(super) members: Vec<MemberDeclaration>,
     pub(super) definition: Option<TypeDefinition>,
-    pub(super) defaults: Vec<(usize, TypedExpr)>,
 }
 
 impl CheckedMembers {

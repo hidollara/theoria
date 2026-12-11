@@ -3,10 +3,16 @@ use crate::semantics::{TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
 use std::collections::HashMap;
 
-pub(super) struct TaggedConstructor<'a> {
-    pub(super) parameters: &'a [syntax::Attributed<syntax::Parameter>],
-    pub(super) labels: Vec<Option<&'a str>>,
+pub(super) struct TaggedCallable<'a> {
+    pub(super) parameters: Vec<TagParameter<'a>>,
     pub(super) children: Option<(usize, ChildShape)>,
+    pub(super) lambda: Option<&'a syntax::Lambda>,
+}
+
+pub(super) struct TagParameter<'a> {
+    pub(super) name: Option<&'a syntax::Identifier>,
+    pub(super) label: Option<&'a str>,
+    pub(super) has_default: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -27,14 +33,44 @@ impl ChildShape {
     }
 }
 
-impl<'a> TaggedConstructor<'a> {
-    fn new(parameters: &'a [syntax::Attributed<syntax::Parameter>]) -> Result<Self, ResolveError> {
+impl<'a> TaggedCallable<'a> {
+    fn named(
+        parameters: &'a [syntax::Attributed<syntax::Parameter>],
+    ) -> Result<Self, ResolveError> {
+        Self::new(parameters.iter().map(|parameter| {
+            (
+                Some(&parameter.item.name),
+                parameter.item.ty.as_ref(),
+                parameter.attributes.as_slice(),
+            )
+        }))
+    }
+
+    fn anonymous(parameters: &'a [syntax::Attributed<syntax::Type>]) -> Result<Self, ResolveError> {
+        Self::new(
+            parameters
+                .iter()
+                .map(|parameter| (None, Some(&parameter.item), parameter.attributes.as_slice())),
+        )
+    }
+
+    fn new(
+        parameters: impl Iterator<
+            Item = (
+                Option<&'a syntax::Identifier>,
+                Option<&'a syntax::Type>,
+                &'a [syntax::Attribute],
+            ),
+        >,
+    ) -> Result<Self, ResolveError> {
         let mut seen = HashMap::new();
-        let mut labels = Vec::with_capacity(parameters.len());
+        let mut slots = Vec::new();
         let mut children = None;
-        for (index, parameter) in parameters.iter().enumerate() {
-            let mut children_attributes = parameter
-                .attributes
+        for (index, (name, ty, attributes)) in parameters.enumerate() {
+            let has_default = attributes
+                .iter()
+                .any(|attr| attr.name.as_str() == "default");
+            let mut children_attributes = attributes
                 .iter()
                 .filter(|attr| attr.name.as_str() == "children");
             if let Some(attr) = children_attributes.next() {
@@ -56,28 +92,27 @@ impl<'a> TaggedConstructor<'a> {
                         cursor: attr.name.cursor,
                     });
                 }
-                if let Some(rename) = parameter
-                    .attributes
-                    .iter()
-                    .find(|attr| attr.name.as_str() == "attr")
-                {
+                if let Some(rename) = attributes.iter().find(|attr| attr.name.as_str() == "attr") {
                     return Err(ResolveError::InvalidTag {
                         message: "@attr cannot name a @children parameter".into(),
                         cursor: rename.name.cursor,
                     });
                 }
-                let Some(ty) = &parameter.item.ty else {
+                let Some(ty) = ty else {
                     return Err(ResolveError::InvalidTag {
                         message: "@children requires a type annotation".into(),
                         cursor: attr.name.cursor,
                     });
                 };
                 children = Some((index, ChildShape::declared(ty)));
-                labels.push(None);
+                slots.push(TagParameter {
+                    name,
+                    label: None,
+                    has_default,
+                });
                 continue;
             }
-            let mut attributes = parameter
-                .attributes
+            let mut attributes = attributes
                 .iter()
                 .filter(|attr| attr.name.as_str() == "attr");
             let label = if let Some(attr) = attributes.next() {
@@ -95,24 +130,32 @@ impl<'a> TaggedConstructor<'a> {
                 };
                 label
             } else {
-                &parameter.item.name
+                name.ok_or_else(|| ResolveError::InvalidTag {
+                    message: "an unnamed tag function parameter requires @attr(name) or @children"
+                        .into(),
+                    cursor: None,
+                })?
             };
-            let parameter_name = parameter.item.name.as_str();
+            let parameter_name = name.map(syntax::Identifier::as_str);
             if seen
                 .insert(label.as_str(), parameter_name)
-                .is_some_and(|previous| previous != parameter_name)
+                .is_some_and(|previous| parameter_name.is_none() || previous != parameter_name)
             {
                 return Err(ResolveError::InvalidTag {
                     message: format!("duplicate tag parameter name {:?}", label.as_str()),
                     cursor: label.cursor,
                 });
             }
-            labels.push(Some(label.as_str()));
+            slots.push(TagParameter {
+                name,
+                label: Some(label.as_str()),
+                has_default,
+            });
         }
         Ok(Self {
-            parameters,
-            labels,
+            parameters: slots,
             children,
+            lambda: None,
         })
     }
 }
@@ -124,7 +167,7 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) type_errors: HashMap<&'a str, ResolveError>,
     pub(super) value_errors: HashMap<&'a str, ResolveError>,
     pub(super) module_errors: HashMap<&'a str, ResolveError>,
-    pub(super) tagged_constructors: HashMap<TypeId, Result<TaggedConstructor<'a>, ResolveError>>,
+    pub(super) tags: HashMap<&'a str, Result<TaggedCallable<'a>, ResolveError>>,
 }
 
 impl<'a> ModuleScope<'a> {
@@ -203,25 +246,17 @@ impl<'a> ModuleScope<'a> {
         item: &'a syntax::Attributed<syntax::ModuleItem>,
         errors: &mut Vec<ResolveError>,
     ) {
-        let (name, constructor) = match &item.item {
-            syntax::ModuleItem::TypeDefinition {
-                name, constructor, ..
-            } => (name, Some(constructor.as_slice())),
-            syntax::ModuleItem::TypeDeclaration {
-                name, constructor, ..
-            } => (
-                name,
-                constructor
-                    .as_ref()
-                    .filter(|types| types.is_empty())
-                    .map(|_| &[][..]),
-            ),
+        let name = match &item.item {
+            syntax::ModuleItem::TypeDefinition { name, .. }
+            | syntax::ModuleItem::TypeDeclaration { name, .. } => {
+                if self.type_errors.contains_key(name.as_str()) {
+                    return;
+                }
+                name
+            }
+            syntax::ModuleItem::Binding { name, .. } => name,
             _ => return,
         };
-        if self.type_errors.contains_key(name.as_str()) {
-            return;
-        }
-        let owner = self.types[name.as_str()];
         let mut attributes = item
             .attributes
             .iter()
@@ -239,19 +274,27 @@ impl<'a> ModuleScope<'a> {
                 message: "duplicate @tag attribute".into(),
                 cursor: duplicate.name.cursor,
             })
-        } else if let Some(parameters) = constructor {
-            TaggedConstructor::new(parameters)
         } else {
-            Err(ResolveError::InvalidTag {
-                message: "@tag requires a constructor with named parameters or no parameters"
-                    .into(),
-                cursor: attr.name.cursor,
-            })
+            match &item.item {
+                syntax::ModuleItem::TypeDefinition { constructor, .. } => {
+                    TaggedCallable::named(constructor)
+                }
+                syntax::ModuleItem::TypeDeclaration {
+                    constructor: Some(parameters),
+                    ..
+                } if parameters.is_empty() => TaggedCallable::named(&[]),
+                syntax::ModuleItem::Binding { body, .. } => tagged_function(body, name),
+                _ => Err(ResolveError::InvalidTag {
+                    message: "@tag requires a constructor with named parameters or no parameters"
+                        .into(),
+                    cursor: attr.name.cursor,
+                }),
+            }
         };
         if let Err(error) = &result {
             errors.push(error.clone());
         }
-        self.tagged_constructors.insert(owner, result);
+        self.tags.entry(name.as_str()).or_insert(result);
     }
 
     pub(super) fn collect_type_names(
@@ -319,4 +362,71 @@ impl<'a> ModuleScope<'a> {
         }
         scope
     }
+}
+
+fn tagged_function<'a>(
+    body: &'a syntax::BindingBody,
+    name: &syntax::Identifier,
+) -> Result<TaggedCallable<'a>, ResolveError> {
+    let result = match body {
+        syntax::BindingBody::Declaration(ty) => {
+            let mut ty = ty;
+            while let syntax::Type::Group(inner) = ty {
+                ty = inner;
+            }
+            match ty {
+                syntax::Type::Function { parameters, .. } => {
+                    Some(TaggedCallable::anonymous(parameters))
+                }
+                _ => None,
+            }
+        }
+        syntax::BindingBody::Definition(expr) => {
+            let mut expr = expr;
+            loop {
+                match expr {
+                    syntax::Expr::Body(body) => expr = &body.result,
+                    syntax::Expr::Ascribed { expr: inner, .. } => expr = inner,
+                    syntax::Expr::Lambda(lambda) => {
+                        break Some(TaggedCallable::named(&lambda.parameters).map(
+                            |mut signature| {
+                                signature.lambda = Some(lambda);
+                                signature
+                            },
+                        ));
+                    }
+                    _ => break None,
+                }
+            }
+        }
+    };
+    let result = result.ok_or_else(|| ResolveError::InvalidTag {
+        message: "@tag requires a function type declaration or a lambda definition".into(),
+        cursor: name.cursor,
+    })?;
+    result
+        .and_then(|signature| {
+            if signature.lambda.is_none()
+                && signature
+                    .parameters
+                    .iter()
+                    .any(|parameter| parameter.has_default)
+            {
+                return Err(ResolveError::Unsupported {
+                    construct: "defaults on type-only tag function declarations",
+                    cursor: name.cursor,
+                });
+            }
+            Ok(signature)
+        })
+        .map_err(|error| match error {
+            ResolveError::InvalidTag {
+                message,
+                cursor: None,
+            } => ResolveError::InvalidTag {
+                message,
+                cursor: name.cursor,
+            },
+            error => error,
+        })
 }

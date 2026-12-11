@@ -15,6 +15,7 @@ pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
         scopes: vec![HashMap::new()],
         targets: &mut ValueTargets::default(),
         module: None,
+        tagged_lambda: None,
         first_id: 0,
     };
     let mut definitions = Vec::new();
@@ -39,6 +40,7 @@ pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
 
 pub(super) fn resolve_definition<'a>(
     expr: &'a syntax::Expr,
+    tagged_lambda: Option<&'a syntax::Lambda>,
     scope: &ModuleScope<'a>,
     next_id: &mut usize,
     targets: &mut ValueTargets<'a>,
@@ -48,6 +50,7 @@ pub(super) fn resolve_definition<'a>(
         scopes: vec![],
         targets,
         module: Some(scope),
+        tagged_lambda,
         first_id: *next_id,
     };
     let mut references = Vec::new();
@@ -68,48 +71,11 @@ pub(super) fn resolve_type_body<'a>(
         scopes: vec![HashMap::new()],
         targets,
         module: Some(scope),
+        tagged_lambda: None,
         first_id: *next_id,
     };
     let result = (|| {
-        let ids = parameters
-            .iter()
-            .map(|parameter| resolver.declare(&parameter.item.name))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (parameter, &id) in parameters.iter().zip(&ids) {
-            let mut attributes = default_attributes(parameter);
-            if let Some(attribute) = attributes.next() {
-                if let Some(duplicate) = attributes.next() {
-                    return Err(ResolveError::InvalidDefault {
-                        message: "duplicate @default attribute",
-                        cursor: duplicate.name.cursor,
-                    });
-                }
-                let Some(syntax::AttributeArg::Expr(default)) = &attribute.argument else {
-                    return Err(ResolveError::InvalidDefault {
-                        message: "@default requires an expression written as @default(= expression)",
-                        cursor: attribute.name.cursor,
-                    });
-                };
-                let mut references = Vec::new();
-                resolver.resolve(default, &mut references)?;
-                let referenced: HashSet<_> = references
-                    .into_iter()
-                    .map(|reference| reference.target)
-                    .collect();
-                let dependencies = ids
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(index, id)| referenced.contains(id).then_some(index))
-                    .collect();
-                resolver.targets.defaults.insert(
-                    id,
-                    ResolvedDefault {
-                        expr: default,
-                        dependencies,
-                    },
-                );
-            }
-        }
+        resolver.resolve_parameters(parameters, true, &mut Vec::new())?;
         resolver.resolve_local_bindings(bindings, &mut Vec::new())
     })();
     *next_id += resolver.declarations.len();
@@ -121,6 +87,7 @@ struct Resolver<'a, 'callback> {
     scopes: Vec<HashMap<&'a str, ValueId>>,
     targets: &'callback mut ValueTargets<'a>,
     module: Option<&'callback ModuleScope<'a>>,
+    tagged_lambda: Option<&'a syntax::Lambda>,
     first_id: usize,
 }
 
@@ -216,6 +183,7 @@ impl<'a> Resolver<'a, '_> {
             syntax::Expr::Tag(tag) => {
                 if let Some(scope) = self.module {
                     let resolved = resolve_tag(scope, tag)?;
+                    self.reference(resolved.name, resolved.target, references);
                     for &(_, argument) in &resolved.arguments {
                         match argument {
                             CallArgument::Expr(expr) => self.resolve(expr, references)?,
@@ -270,15 +238,84 @@ impl<'a> Resolver<'a, '_> {
         Ok(())
     }
 
+    fn resolve_parameters(
+        &mut self,
+        parameters: &'a [syntax::Attributed<syntax::Parameter>],
+        resolve_defaults: bool,
+        all_references: &mut Vec<ValueReference>,
+    ) -> Result<(), ResolveError> {
+        let ids = parameters
+            .iter()
+            .map(|parameter| self.declare(&parameter.item.name))
+            .collect::<Result<Vec<_>, _>>()?;
+        if !resolve_defaults {
+            return Ok(());
+        }
+        let enclosing: HashSet<_> = self
+            .scopes
+            .iter()
+            .rev()
+            .skip(1)
+            .flat_map(|scope| scope.values().copied())
+            .collect();
+        for (parameter, &id) in parameters.iter().zip(&ids) {
+            let mut attributes = default_attributes(parameter);
+            if let Some(attribute) = attributes.next() {
+                if let Some(duplicate) = attributes.next() {
+                    return Err(ResolveError::InvalidDefault {
+                        message: "duplicate @default attribute",
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                let Some(syntax::AttributeArg::Expr(default)) = &attribute.argument else {
+                    return Err(ResolveError::InvalidDefault {
+                        message: "@default requires an expression written as @default(= expression)",
+                        cursor: attribute.name.cursor,
+                    });
+                };
+                let mut references = Vec::new();
+                self.resolve(default, &mut references)?;
+                if references
+                    .iter()
+                    .any(|reference| enclosing.contains(&reference.target))
+                {
+                    return Err(ResolveError::Unsupported {
+                        construct: "tag function defaults that capture enclosing local bindings",
+                        cursor: attribute.name.cursor,
+                    });
+                }
+                let referenced: HashSet<_> = references
+                    .iter()
+                    .map(|reference| reference.target)
+                    .collect();
+                all_references.extend(references);
+                let dependencies = ids
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(index, id)| referenced.contains(id).then_some(index))
+                    .collect();
+                self.targets.defaults.insert(
+                    id,
+                    ResolvedDefault {
+                        expr: default,
+                        dependencies,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn resolve_lambda(
         &mut self,
         lambda: &'a syntax::Lambda,
         references: &mut Vec<ValueReference>,
     ) -> Result<(), ResolveError> {
         self.scopes.push(HashMap::new());
-        for parameter in &lambda.parameters {
-            self.declare(&parameter.item.name)?;
-        }
+        let resolve_defaults = self
+            .tagged_lambda
+            .is_some_and(|tagged| ptr::eq(tagged, lambda));
+        self.resolve_parameters(&lambda.parameters, resolve_defaults, references)?;
         self.resolve(&lambda.body, references)?;
         self.scopes.pop();
         Ok(())
@@ -315,29 +352,21 @@ fn resolve_tag<'a>(
     let Some(&target) = scope.values.get(name.as_str()) else {
         return Err(unknown_value(name));
     };
-    let ValueTarget::Constructor(owner, type_parameters) = target else {
-        return Err(invalid(
-            format!("{:?} is not a tag constructor", name.as_str()),
-            name.cursor,
-        ));
-    };
-    let Some(constructor) = scope.tagged_constructors.get(&owner) else {
+    let Some(constructor) = scope.tags.get(name.as_str()) else {
         return Err(invalid(
             format!("{:?} has no @tag attribute", name.as_str()),
             name.cursor,
         ));
     };
     let constructor = constructor.as_ref().map_err(Clone::clone)?;
-    let parameters = constructor.parameters;
+    let parameters = &constructor.parameters;
     let mut arguments = vec![None; parameters.len()];
     let children = tag.children.as_deref().unwrap_or_default();
     if let Some((index, shape)) = constructor.children {
         arguments[index] = match (shape, children) {
             (ChildShape::Array, _) => Some(CallArgument::Array(children)),
             (ChildShape::Single, [child]) => Some(CallArgument::Expr(child)),
-            (ChildShape::Single, []) if default_attributes(&parameters[index]).next().is_some() => {
-                None
-            }
+            (ChildShape::Single, []) if parameters[index].has_default => None,
             (ChildShape::Single, _) => {
                 return Err(invalid(
                     format!(
@@ -357,10 +386,9 @@ fn resolve_tag<'a>(
     }
     for argument in &tag.arguments {
         let label = argument.name.as_str();
-        let Some(index) = constructor
-            .labels
+        let Some(index) = parameters
             .iter()
-            .position(|&name| name == Some(label))
+            .position(|parameter| parameter.label == Some(label))
         else {
             return Err(invalid(
                 format!("unknown tag argument {label:?}"),
@@ -377,11 +405,10 @@ fn resolve_tag<'a>(
             ));
         }
     }
-    for ((argument, parameter), label) in arguments.iter().zip(parameters).zip(&constructor.labels)
-    {
-        if let Some(label) = label
+    for (argument, parameter) in arguments.iter().zip(parameters) {
+        if let Some(label) = parameter.label
             && argument.is_none()
-            && default_attributes(parameter).next().is_none()
+            && !parameter.has_default
         {
             return Err(invalid(
                 format!("missing tag argument {label:?}"),
@@ -390,10 +417,9 @@ fn resolve_tag<'a>(
         }
     }
     Ok(ResolvedTag {
-        owner,
+        target,
         name,
-        type_parameters,
-        parameters,
+        parameters: parameters.iter().map(|parameter| parameter.name).collect(),
         arguments: arguments
             .into_iter()
             .enumerate()

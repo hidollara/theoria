@@ -53,7 +53,18 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         let ResolvedBindingBody::Definition(expr) = binding.body else {
             continue;
         };
-        match resolve_definition(expr, &scope, &mut next_id, &mut value_targets) {
+        let tagged_lambda = scope
+            .tags
+            .get(binding.name.as_str())
+            .and_then(|signature| signature.as_ref().ok())
+            .and_then(|signature| signature.lambda);
+        match resolve_definition(
+            expr,
+            tagged_lambda,
+            &scope,
+            &mut next_id,
+            &mut value_targets,
+        ) {
             Ok(references) => {
                 for reference in references {
                     let id = reference.target;
@@ -134,10 +145,9 @@ pub(super) struct ResolvedDefault<'a> {
 }
 
 pub(super) struct ResolvedTag<'a> {
-    pub(super) owner: TypeId,
+    pub(super) target: ValueTarget<'a>,
     pub(super) name: &'a syntax::Identifier,
-    pub(super) type_parameters: &'a [syntax::TypeParameter],
-    pub(super) parameters: &'a [syntax::Attributed<syntax::Parameter>],
+    pub(super) parameters: Vec<Option<&'a syntax::Identifier>>,
     pub(super) arguments: Vec<(usize, CallArgument<'a>)>,
 }
 

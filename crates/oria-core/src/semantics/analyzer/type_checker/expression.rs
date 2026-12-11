@@ -342,13 +342,20 @@ impl<'a, 's> TypeChecker<'a, 's> {
             name: tag.name,
             type_arguments: None,
         };
-        let type_parameters = tag.type_parameters;
-        let parameters = tag.parameters;
+        let parameters = tag.parameters.clone();
         let arity = parameters.len();
         let supplied = tag.arguments.clone();
-        let constructor = self.constructor(tag.owner, type_parameters, cursor)?;
+        let (target, type_parameters) = match tag.target {
+            ValueTarget::Constructor(owner, parameters) => {
+                (self.constructor(owner, parameters, cursor)?, parameters)
+            }
+            ValueTarget::Binding(id) => {
+                let (callee, parameters, _) = self.generic_reference(id, cursor)?;
+                (callee, parameters)
+            }
+        };
         let call = self.instantiate_call(
-            constructor,
+            target,
             CallTypeParameters {
                 fixed: &[],
                 inferred: type_parameters,
@@ -375,7 +382,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             ..
         } = &callee.ty
         else {
-            unreachable!("a tag constructor has a function type");
+            unreachable!("a checked tag has a function type");
         };
         let mut values: Vec<_> = (0..arity).map(|_| None).collect();
         for ((index, _), argument) in supplied.into_iter().zip(arguments) {
@@ -401,7 +408,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
             let expr = if let Some(value) = value {
                 value
             } else {
-                let parameter_id = self.local_id(&parameter.item.name);
+                let parameter_id =
+                    self.local_id(parameter.expect("a defaulted parameter has a name"));
                 let helper = self.default_functions[&parameter_id];
                 let dependencies = &self
                     .value_targets
@@ -703,19 +711,32 @@ impl<'a, 's> TypeChecker<'a, 's> {
             .iter()
             .map(|parameter| self.local_id(&parameter.item.name))
             .collect();
-        let body = self.check_parameter_scope(
+        let (defaults, body) = self.check_parameter_scope(
             &lambda.parameters,
             &parameters,
             &mut parameter_types,
-            |checker| checker.check_expr(&lambda.body, expected_result, cursor),
+            |checker| {
+                let defaults = checker.check_parameter_defaults(&parameters)?;
+                let body = checker.check_expr(&lambda.body, expected_result, cursor)?;
+                Ok((defaults, body))
+            },
         )?;
+        let parameter_types: Vec<_> = parameter_types
+            .into_iter()
+            .map(|ty| ty.expect("each lambda parameter has a type"))
+            .collect();
+        if !defaults.is_empty() {
+            let arguments: Vec<_> = parameters
+                .iter()
+                .copied()
+                .zip(parameter_types.iter().cloned())
+                .collect();
+            self.save_default_functions("tag function", &arguments, defaults);
+        }
         let result = expected_result.unwrap_or(&body.ty).clone();
         Ok(TypedExpr {
             ty: Type::Function {
-                parameters: parameter_types
-                    .into_iter()
-                    .map(|ty| ty.expect("each lambda parameter has a type"))
-                    .collect(),
+                parameters: parameter_types,
                 result: Box::new(result),
             },
             kind: ExprKind::Lambda {

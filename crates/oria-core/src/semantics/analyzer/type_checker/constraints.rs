@@ -65,7 +65,7 @@ enum Operation<'expr> {
     ),
     Definition {
         id: ValueId,
-        reference: &'expr NameReference,
+        reference: CallSite<'expr>,
         called: bool,
     },
     Projection(Projection),
@@ -380,19 +380,11 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
             constraints.local_values.insert(id, term);
             constraints.scope_parameters.push(term);
         }
-        for id in parameters {
-            if let Some(default) = self.value_targets.parameter_default(id) {
-                let expected = constraints.local_values[&id];
-                let Some(actual) = constraints.expression(self, default.expr, ExprUse::Expected)
-                else {
-                    return constraints.dependency_error.take().map_or(Ok(None), Err);
-                };
-                constraints.requirements.push(Requirement {
-                    actual,
-                    expected,
-                    expression: Some(ptr::from_ref(default.expr)),
-                });
-            }
+        if constraints
+            .collect_parameter_defaults(self, parameters)
+            .is_none()
+        {
+            return constraints.dependency_error.take().map_or(Ok(None), Err);
         }
         let collected = constraints.collect_bindings(self, body.bindings);
         if let Some(error) = constraints.dependency_error {
@@ -459,6 +451,14 @@ impl<'expr> Constraints<'expr> {
                         .insert(context.value_targets.local_id(&parameter.name), ty);
                     parameters.push(ty);
                 }
+                self.collect_parameter_defaults(
+                    context,
+                    lambda
+                        .parameters
+                        .iter()
+                        .map(|parameter| context.value_targets.local_id(&parameter.item.name))
+                        .collect::<Vec<_>>(),
+                )?;
                 let result = self.expression(context, &lambda.body, usage.for_result())?;
                 self.lambda_parameters
                     .insert(ptr::from_ref(lambda), parameters.clone());
@@ -477,13 +477,7 @@ impl<'expr> Constraints<'expr> {
                     name: tag.name,
                     type_arguments: None,
                 };
-                let callee = self.constructor_reference(
-                    context,
-                    tag.owner,
-                    tag.type_parameters,
-                    site,
-                    true,
-                )?;
+                let callee = self.target_reference(context, tag.target, site, true)?;
                 self.call(
                     context,
                     callee,
@@ -513,6 +507,25 @@ impl<'expr> Constraints<'expr> {
             }
             _ => None,
         }
+    }
+
+    fn collect_parameter_defaults(
+        &mut self,
+        context: &mut ConstraintContext<'expr, '_, '_>,
+        parameters: impl IntoIterator<Item = ValueId>,
+    ) -> Option<()> {
+        for id in parameters {
+            if let Some(default) = context.value_targets.parameter_default(id) {
+                let expected = self.local_values[&id];
+                let actual = self.expression(context, default.expr, ExprUse::Expected)?;
+                self.requirements.push(Requirement {
+                    actual,
+                    expected,
+                    expression: Some(ptr::from_ref(default.expr)),
+                });
+            }
+        }
+        Some(())
     }
 
     fn collect_bindings(
@@ -619,7 +632,7 @@ impl<'expr> Constraints<'expr> {
                     id,
                     reference,
                     called,
-                } => self.definition_reference(context, *id, reference, *called)?,
+                } => self.definition_reference(context, *id, *reference, *called)?,
                 Operation::Projection(source) => {
                     self.resolve_projection(context, *source, pending.result)?
                 }
@@ -774,7 +787,7 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         context: &mut ConstraintContext<'expr, '_, '_>,
         id: ValueId,
-        reference: &'expr NameReference,
+        reference: CallSite<'expr>,
         called: bool,
     ) -> Option<Option<TermId>> {
         let (enclosing, count, known) = if let Some(scheme) = self.local_schemes.get(&id) {
@@ -810,12 +823,12 @@ impl<'expr> Constraints<'expr> {
                 .map(Some);
         }
         let root = root.expect("the definition has published a partial signature");
-        let explicit = self.reference_arguments(context, reference, count, called)?;
+        let explicit = self.call_type_arguments(context, reference, count, called)?;
         let source = DefinitionTerm {
             binding: id,
             term: root,
         };
-        self.project_reference(&reference.name, source, fixed, &explicit)
+        self.project_reference(reference.name, source, fixed, &explicit)
             .map(Some)
     }
 
@@ -1220,30 +1233,34 @@ impl<'expr> Constraints<'expr> {
         reference: &'expr NameReference,
         called: bool,
     ) -> Option<TermId> {
-        let id = match context
+        let target = context
             .value_targets
             .get(&reference.name)
-            .expect("the value name was resolved")
-        {
+            .expect("the value name was resolved");
+        self.target_reference(context, target, reference.into(), called)
+    }
+
+    fn target_reference(
+        &mut self,
+        context: &mut ConstraintContext<'expr, '_, '_>,
+        target: ValueTarget<'expr>,
+        reference: CallSite<'expr>,
+        called: bool,
+    ) -> Option<TermId> {
+        let id = match target {
             ValueTarget::Binding(id) => id,
             ValueTarget::Constructor(owner, parameters) => {
-                return self.constructor_reference(
-                    context,
-                    owner,
-                    parameters,
-                    reference.into(),
-                    called,
-                );
+                return self.constructor_reference(context, owner, parameters, reference, called);
             }
         };
         if let Some(scheme) = self.local_schemes.get(&id).cloned() {
-            self.reference_arguments(context, reference, scheme.parameters, called)?;
+            self.call_type_arguments(context, reference, scheme.parameters, called)?;
             if !self
                 .local_references
                 .iter()
                 .any(|&(target, _)| target == id)
             {
-                self.local_references.push((id, &reference.name));
+                self.local_references.push((id, reference.name));
             }
             return Some(self.defer(
                 vec![],
@@ -1454,20 +1471,20 @@ impl<'expr> Constraints<'expr> {
         }
         let count = declaration.type_parameters.len();
         let ty = declaration.ty.clone();
-        self.reference_type(context, name, &ty, fixed, count, called)
+        self.reference_type(context, name.into(), &ty, fixed, count, called)
     }
 
     fn reference_type(
         &mut self,
         context: &ConstraintContext<'expr, '_, '_>,
-        reference: &NameReference,
+        reference: CallSite<'_>,
         signature: &Type,
         fixed: Vec<TermId>,
         count: usize,
         called: bool,
     ) -> Option<TermId> {
-        let explicit = self.reference_arguments(context, reference, count, called)?;
-        self.instantiate(ptr::from_ref(&reference.name), signature, fixed, &explicit)
+        let explicit = self.call_type_arguments(context, reference, count, called)?;
+        self.instantiate(ptr::from_ref(reference.name), signature, fixed, &explicit)
     }
 
     fn reference_arguments(
