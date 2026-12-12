@@ -6,7 +6,9 @@ mod library;
 mod types;
 mod values;
 
-pub use self::analyzer::{analyze, resolve_binding_types, resolve_values};
+pub use self::analyzer::{
+    FileAnalysisError, analyze, analyze_from_path, resolve_binding_types, resolve_values,
+};
 pub use self::diagnostics::{CheckError, CheckWarning, ResolveError};
 pub use self::library::{
     Binding, BindingBody, BindingType, BindingTypes, ExportedValue, Exports, ExprKind, Library,
