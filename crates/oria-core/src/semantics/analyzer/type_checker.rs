@@ -98,6 +98,8 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
                      parameters,
                      body,
                  }| {
+                    let contract_implementation =
+                        matches!(body, ResolvedBindingBody::Implementation { .. });
                     let (state, expected) = match body {
                         ResolvedBindingBody::Declaration(ty) => (State::Declared(ty), None),
                         ResolvedBindingBody::Definition(expr) => (State::Pending(expr), None),
@@ -126,6 +128,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
                         enclosing_type_parameters: Vec::new(),
                         state,
                         expected,
+                        contract_implementation,
                     }
                 },
             )
@@ -153,8 +156,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         if others
             .iter()
             .any(|other: &&crate::semantics::ContractImplementation| {
-                same_type(&other.receiver, &implementation.receiver)
-                    && same_types(&other.arguments, &implementation.arguments)
+                constraints::implementations_overlap(other, implementation)
             })
         {
             let name = resolved.reference.name.as_slice().last().unwrap();
@@ -224,6 +226,7 @@ struct BindingEntry<'a> {
     enclosing_type_parameters: Vec<&'a syntax::TypeParameter>,
     state: State<'a>,
     expected: Option<Type>,
+    contract_implementation: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -264,10 +267,11 @@ impl<'a> From<&'a syntax::NameReference> for CallSite<'a> {
 
 impl BindingEntry<'_> {
     fn check_bounds(&self, cursor: Option<Cursor>) -> Result<(), CheckError> {
-        if self
-            .parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
+        if !self.contract_implementation
+            && self
+                .parameters
+                .iter()
+                .any(|parameter| !parameter.bounds.is_empty())
         {
             return Err(CheckError::Unsupported {
                 construct: "generic bindings with contract bounds",
@@ -805,6 +809,82 @@ mod tests {
         };
         assert_eq!(parameters, &implementations[0].arguments);
         assert!(matches!(binding.body, BindingBody::Declaration(_)));
+    }
+
+    #[test]
+    fn a_generic_implementation_preserves_its_parameters_and_resolved_bounds() {
+        let module = parse_from_str(
+            "type Box<T> = [item: T] { value = item }
+             @export contract read<T>: T
+             contract compatible<Rhs>: Rhs
+             impl<T: compatible<T>> Box<T>: read<T> = [box] box.value",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let implementation = &library.implementations()[0];
+        let t = Type::Named {
+            target: TypeTarget::Parameter(0),
+            arguments: vec![],
+        };
+        assert_eq!(implementation.parameter_count, 1);
+        assert_eq!(implementation.arguments, std::slice::from_ref(&t));
+        assert_eq!(
+            implementation.bounds,
+            [crate::semantics::ContractBound {
+                parameter: 0,
+                contract: crate::semantics::ContractId(1),
+                arguments: vec![t.clone()],
+            }]
+        );
+        let binding = library.binding(implementation.function).unwrap();
+        assert_eq!(
+            binding.ty(),
+            &Type::Function {
+                parameters: vec![implementation.receiver.clone()],
+                result: Box::new(t),
+            }
+        );
+    }
+
+    #[test]
+    fn implementation_overlap_considers_the_receiver_and_contract_arguments_together() {
+        let source = "type Box<T>: {} type A: {} type B: {}
+             contract read<T>: T
+             impl<T> Box<T>: read<T>";
+        let disjoint = parse_from_str(&format!("{source} impl Box<A>: read<B>")).unwrap();
+        assert_eq!(
+            check_bindings(&disjoint).unwrap().implementations().len(),
+            2
+        );
+
+        for overlapping in ["impl Box<A>: read<A>", "impl<U> Box<U>: read<U>"] {
+            let module = parse_from_str(&format!("{source} {overlapping}")).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::DuplicateImplementation { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn implementation_parameters_can_be_supplied_by_contract_arguments() {
+        let module = parse_from_str(
+            "type Box: {} contract read<T>: T
+             impl<T> Box: read<T>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.implementations()[0].parameter_count, 1);
+        let missing = parse_from_str(
+            "type Box: {} contract read: Box
+             impl<T> Box: read",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&missing),
+            Err(CheckError::Resolve(ResolveError::UnconstrainedImplementationParameter { name, .. }))
+                if name.as_ref() == "T"
+        ));
     }
 
     #[test]

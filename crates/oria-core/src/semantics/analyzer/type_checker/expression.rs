@@ -578,6 +578,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
 
                     state: State::Pending(&binding.expr),
                     expected: None,
+                    contract_implementation: false,
                 },
             );
             ids.push(id);

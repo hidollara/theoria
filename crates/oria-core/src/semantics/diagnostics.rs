@@ -204,6 +204,14 @@ impl From<ResolveError> for CheckError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    DuplicateImplementationParameter {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnconstrainedImplementationParameter {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
     DuplicateContract {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -276,6 +284,15 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateImplementationParameter { name, .. } => {
+                write!(f, "implementation parameter {name:?} is already declared")
+            }
+            Self::UnconstrainedImplementationParameter { name, .. } => {
+                write!(
+                    f,
+                    "implementation parameter {name:?} must appear in its receiver or contract arguments"
+                )
+            }
             Self::DuplicateContract { name, .. } => {
                 write!(f, "contract {name:?} is already declared")
             }

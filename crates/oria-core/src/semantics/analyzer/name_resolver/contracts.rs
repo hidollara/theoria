@@ -1,8 +1,9 @@
 use super::{ModuleScope, ResolvedBinding, ResolvedBindingBody, TypeScope, resolve_type};
 use crate::semantics::{
-    ContractDeclaration, ContractImplementation, ResolveError, Type, TypeDeclaration, ValueId,
+    ContractBound, ContractDeclaration, ContractImplementation, ResolveError, Type,
+    TypeDeclaration, ValueId,
 };
-use crate::syntax::{ContractRef, Module, ModuleItem, TypeArgument};
+use crate::syntax::{ContractRef, Module, ModuleItem, TypeArgument, TypeParameter};
 use std::collections::HashSet;
 
 pub(super) fn resolve_contracts<'a>(
@@ -74,31 +75,73 @@ pub(super) fn resolve_contracts<'a>(
     let implementations = implementations
         .into_iter()
         .filter_map(|(scope, path, parameters, target, reference, body)| {
+            let parameters = parameters.unwrap_or_default();
             let name = reference
                 .name
                 .as_slice()
                 .last()
                 .expect("a contract reference has a name");
             let resolved = (|| {
-                if parameters.is_some_and(|parameters| !parameters.is_empty()) {
-                    return Err(ResolveError::Unsupported {
-                        construct: "generic contract implementations",
-                        cursor: name.cursor,
-                    });
-                }
                 let contract = scope.contract_id(reference)?;
                 let Some(declaration) = &contracts[contract.0] else {
                     return Ok(None);
                 };
-                let receiver = resolve_type(target, &[], scope, types)?;
+                let receiver = resolve_type(target, parameters, scope, types)?;
                 if matches!(receiver, Type::Union(_)) {
                     return Err(ResolveError::UnionImplementation {
                         cursor: name.cursor,
                     });
                 }
-                let arguments =
-                    resolve_arguments(reference, scope, types, declaration.parameter_count)?;
+                let arguments = resolve_arguments(
+                    reference,
+                    scope,
+                    types,
+                    parameters,
+                    declaration.parameter_count,
+                )?;
+                let mut seen = HashSet::new();
+                let mut bounds = Vec::new();
+                for (index, parameter) in parameters.iter().enumerate() {
+                    let name = &parameter.name;
+                    if !seen.insert(name.as_str()) {
+                        return Err(ResolveError::DuplicateImplementationParameter {
+                            name: name.as_str().into(),
+                            cursor: name.cursor,
+                        });
+                    }
+                    let is_parameter = |position| position == index;
+                    if !receiver.references_parameter(&is_parameter)
+                        && !arguments
+                            .iter()
+                            .any(|ty| ty.references_parameter(&is_parameter))
+                    {
+                        return Err(ResolveError::UnconstrainedImplementationParameter {
+                            name: name.as_str().into(),
+                            cursor: name.cursor,
+                        });
+                    }
+                    for reference in &parameter.bounds {
+                        let contract = scope.contract_id(reference)?;
+                        let Some(declaration) = &contracts[contract.0] else {
+                            return Ok(None);
+                        };
+                        let arguments = resolve_arguments(
+                            reference,
+                            scope,
+                            types,
+                            parameters,
+                            declaration.parameter_count,
+                        )?;
+                        bounds.push(ContractBound {
+                            parameter: index,
+                            contract,
+                            arguments,
+                        });
+                    }
+                }
                 Ok(Some(ContractImplementation {
+                    parameter_count: parameters.len(),
+                    bounds,
                     contract,
                     arguments,
                     receiver,
@@ -109,7 +152,7 @@ pub(super) fn resolve_contracts<'a>(
                 Ok(Some(implementation)) => {
                     bindings.push(ResolvedBinding {
                         name,
-                        parameters: &[],
+                        parameters,
                         body: ResolvedBindingBody::Implementation {
                             index: implementation.function.0 - first_implementation,
                             body,
@@ -142,6 +185,7 @@ fn resolve_arguments(
     reference: &ContractRef,
     scope: &ModuleScope<'_>,
     types: &[TypeDeclaration],
+    parameters: &[TypeParameter],
     count: usize,
 ) -> Result<Vec<Type>, ResolveError> {
     let name = reference
@@ -150,10 +194,11 @@ fn resolve_arguments(
         .last()
         .expect("a contract reference has a name");
     let arguments = reference.arguments.as_deref().unwrap_or_default();
+    let parameters: Vec<_> = parameters.iter().collect();
     let type_scope = TypeScope {
         scope,
         declarations: types,
-        parameters: &[],
+        parameters: &parameters,
     };
     type_scope
         .explicit_type_arguments(name, Some(arguments), count, name.cursor)?

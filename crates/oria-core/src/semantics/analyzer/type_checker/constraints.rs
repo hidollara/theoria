@@ -10,7 +10,7 @@ use super::{
     CallArgument, CallArguments, CallSite, CheckError, MemberState, State, Type, TypeTarget,
     ValueId, collect_alternatives, is_assignable, union_type,
 };
-use crate::semantics::TypeId;
+use crate::semantics::{ContractImplementation, TypeId};
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -20,6 +20,29 @@ use std::{
 
 type TermId = usize;
 pub(super) type ApplicationTypes = HashMap<*const Identifier, Vec<Type>>;
+
+pub(super) fn implementations_overlap(
+    left: &ContractImplementation,
+    right: &ContractImplementation,
+) -> bool {
+    let mut constraints = Constraints::default();
+    let mut terms = |implementation: &ContractImplementation| {
+        let parameters: Vec<_> = (0..implementation.parameter_count)
+            .map(|_| constraints.term(Term::Variable))
+            .collect();
+        std::iter::once(&implementation.receiver)
+            .chain(&implementation.arguments)
+            .map(|ty| {
+                constraints
+                    .type_term(ty, Some(&parameters))
+                    .expect("implementation parameters were resolved")
+            })
+            .collect::<Vec<_>>()
+    };
+    let left = terms(left);
+    let right = terms(right);
+    constraints.may_unify(left.into_iter().zip(right).collect())
+}
 
 #[derive(Clone, Copy)]
 enum ExprUse {

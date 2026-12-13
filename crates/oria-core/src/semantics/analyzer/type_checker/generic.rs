@@ -55,7 +55,7 @@ impl<'a> PartialSubstitutions<'a> {
     }
 
     fn resolve(&self, ty: &Type) -> Option<Type> {
-        (!references_parameter(ty, &|index| self.is_unresolved(index)))
+        (!ty.references_parameter(&|index| self.is_unresolved(index)))
             .then(|| substitute(ty, &self.arguments))
     }
 }
@@ -682,22 +682,7 @@ fn match_type_parts<'a>(
 }
 
 pub(super) fn has_parameter(ty: &Type, first: usize) -> bool {
-    references_parameter(ty, &|index| index >= first)
-}
-
-pub(super) fn references_parameter(ty: &Type, matches: &impl Fn(usize) -> bool) -> bool {
-    let has_parameter = |ty| references_parameter(ty, matches);
-    match ty {
-        Type::Named { target, arguments } => {
-            matches!(target, TypeTarget::Parameter(index) if matches(*index))
-                || arguments.iter().any(has_parameter)
-        }
-        Type::Array(element) => has_parameter(element),
-        Type::Function { parameters, result } => {
-            parameters.iter().any(has_parameter) || has_parameter(result)
-        }
-        Type::Union(items) => items.iter().any(has_parameter),
-    }
+    ty.references_parameter(&|index| index >= first)
 }
 
 pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {

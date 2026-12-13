@@ -17,6 +17,20 @@ struct Bounds {
 }
 
 impl Constraints<'_> {
+    pub(super) fn may_unify(&mut self, mut equalities: Vec<(TermId, TermId)>) -> bool {
+        loop {
+            let mut linked = false;
+            let Some(pending) = self.solve_equalities(equalities, |_| linked = true) else {
+                return false;
+            };
+            if !linked || pending.is_empty() {
+                // A union that still contains variables may admit a common instance.
+                return true;
+            }
+            equalities = pending;
+        }
+    }
+
     fn solve_equalities(
         &mut self,
         mut equalities: Vec<(TermId, TermId)>,
