@@ -442,14 +442,14 @@ impl<'a, 's> TypeChecker<'a, 's> {
     }
 }
 
-pub(super) struct ImplementationScope<'a> {
-    pub(super) contracts: &'a [Option<crate::semantics::ContractDeclaration>],
-    pub(super) declarations: &'a [crate::semantics::TypeDeclaration],
-    pub(super) implementations: &'a [&'a crate::semantics::ContractImplementation],
+struct ImplementationScope<'a> {
+    contracts: &'a [Option<crate::semantics::ContractDeclaration>],
+    declarations: &'a [crate::semantics::TypeDeclaration],
+    implementations: &'a [&'a crate::semantics::ContractImplementation],
 }
 
 impl ImplementationScope<'_> {
-    pub(super) fn contract_evidence(
+    fn contract_evidence(
         &self,
         receiver: &Type,
         contract: ContractId,

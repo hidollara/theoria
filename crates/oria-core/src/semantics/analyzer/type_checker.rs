@@ -899,103 +899,52 @@ mod tests {
     }
 
     #[test]
-    fn contract_arguments_can_be_selected_by_receiver_or_function_context() {
-        let module = parse_from_str(
-            "type A: [] {} type B: {} contract c<R>: B impl A: c<B>
-            direct = c(A()) function = c: [A] B selected = function(A())",
-        )
-        .unwrap();
-        let library = check_bindings(&module).unwrap();
-        assert_eq!(library.bindings[0].ty(), library.bindings[2].ty());
-        let BindingBody::Definition(expr) = &library.bindings[1].body else {
-            panic!()
-        };
-        assert!(
-            matches!(&expr.kind, ExprKind::Ascribed(inner) if matches!(inner.kind, ExprKind::ContractFunction(_)))
-        );
+    fn contract_arguments_from_the_expected_type_are_stable_when_an_impl_is_added() {
+        let source = "type A: [] {} type B: {} type X: {} contract c<R>: R impl A: c<B>
+            run: [[A] B] B direct = c(A()): B function = run(c)";
+        for source in [source.to_owned(), format!("{source} impl A: c<X>")] {
+            let library = check_bindings(&parse_from_str(&source).unwrap()).unwrap();
+            let BindingBody::Definition(TypedExpr {
+                kind: ExprKind::Ascribed(inner),
+                ..
+            }) = &library.bindings[1].body
+            else {
+                panic!("expected an ascribed call");
+            };
+            assert!(matches!(&inner.kind, ExprKind::ContractCall {
+                evidence: crate::semantics::ContractEvidence::Implementation { function, .. }, ..
+            } if *function == library.implementations()[0].function));
+            assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
+        }
     }
 
     #[test]
-    fn union_arms_can_determine_different_arguments_of_one_contract() {
-        let module = parse_from_str(
-            "type A: {} type B: {} type X: {} type Y: {} type Pair<P,Q>: {}
-            contract c<P,Q>: Pair<P,Q> impl<T> A: c<T,X> impl<U> B: c<Y,U>
-            ab: A | B ba: B | A first = c(ab) second = c(ba) expected: Pair<Y,X>",
-        )
-        .unwrap();
-        let library = check_bindings(&module).unwrap();
-        assert_eq!(library.bindings[2].ty(), library.bindings[4].ty());
-        assert_eq!(library.bindings[3].ty(), library.bindings[4].ty());
+    fn implementation_heads_do_not_supply_missing_contract_arguments() {
+        for source in [
+            "type A: [] {} contract c<R>: R impl A: c<A> value = c(A())",
+            "type A: [] {} type B: {} contract c<R>: R impl A: c<B> value = c(A()): A | B",
+            "type A: [] {} type B: {} contract c<R>: B impl A: c<B> value = c(A()): B",
+            "type A: {} type B: {} type X: {} type Y: {} contract c<P,Q>: P
+             impl<T> A: c<T,X> impl<U> B: c<Y,U> ab: A | B value = c(ab): Y",
+        ] {
+            assert!(
+                matches!(
+                    check_bindings(&parse_from_str(source).unwrap()),
+                    Err(CheckError::CannotInferContractArguments { .. })
+                ),
+                "{source}"
+            );
+        }
     }
 
     #[test]
-    fn union_arms_share_constraints_inside_a_type_argument() {
+    fn a_union_dispatches_with_explicit_and_contextual_contract_arguments() {
         let module = parse_from_str(
-            "type A: {} type B: {} type X: {} type Y: {} type Pair<P,Q>: {}
-            contract c<R>: R impl<T> A: c<Pair<T,X>> impl<U> B: c<Pair<Y,U>>
-            value: A | B result = c(value) expected: Pair<Y,X>",
+            "type A: {} type B: {} type X: {} type Y: {} contract c<P,Q>: P
+            impl<T> A: c<T,X> impl<U> B: c<Y,U> ab: A | B value = c<_,X>(ab): Y",
         )
         .unwrap();
-        let library = check_bindings(&module).unwrap();
-        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
-    }
-
-    #[test]
-    fn different_implementations_on_one_arm_are_alternative_solutions() {
-        let module = parse_from_str(
-            "type A: {} type B: {} type X: {} type Y: {}
-            contract c<P,Q>: P impl<T> A: c<T,X> impl<T> A: c<T,Y> impl<U> B: c<Y,U>
-            value: A | B result = c(value)",
-        )
-        .unwrap();
-        assert!(matches!(
-            check_bindings(&module),
-            Err(CheckError::CannotInferContractArguments { .. })
-        ));
-    }
-
-    #[test]
-    fn contract_argument_inference_intersects_the_union_receivers_candidates() {
-        let module = parse_from_str(
-            "type A: {} type B: {} contract c<R>: R
-            impl A: c<A> impl A: c<B> impl B: c<B>
-            value: A | B result = c(value) b: B",
-        )
-        .unwrap();
-        let library = check_bindings(&module).unwrap();
-        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
-        let ambiguous = parse_from_str(
-            "type A: [] {} type B: {} contract c<R>: R
-            impl A: c<A> impl A: c<B> result = c(A())",
-        )
-        .unwrap();
-        assert!(matches!(
-            check_bindings(&ambiguous),
-            Err(CheckError::CannotInferContractArguments { .. })
-        ));
-    }
-
-    #[test]
-    fn inference_checks_bound_requirements_before_choosing_contract_arguments() {
-        let module = parse_from_str(
-            "type A: [] {} type B: {} contract marker: A contract c<R>: R
-            impl<T: marker> T: c<A> impl A: c<B>
-            run: [[A] B] B result = run(c) direct = c(A())",
-        )
-        .unwrap();
-        let library = check_bindings(&module).unwrap();
-        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
-    }
-
-    #[test]
-    fn an_open_implementation_accepts_arguments_determined_by_another_union_arm() {
-        let module = parse_from_str(
-            "type A: {} type B: {} contract c<R>: R
-            impl<R> A: c<R> impl B: c<B> value: A | B result = c(value) b: B",
-        )
-        .unwrap();
-        let library = check_bindings(&module).unwrap();
-        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
+        assert!(check_bindings(&module).is_ok());
     }
 
     #[test]
