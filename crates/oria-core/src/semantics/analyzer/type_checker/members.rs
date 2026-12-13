@@ -75,12 +75,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         cursor: Option<Cursor>,
     ) -> Result<Type, CheckError> {
         self.record_checked_dependency(Definition::Type(owner));
-        if type_parameters.iter().any(|param| !param.bounds.is_empty()) {
-            return Err(CheckError::Unsupported {
-                construct: "constructors with contract bounds",
-                cursor,
-            });
-        }
         let parameters = match self.members[owner.0]
             .as_ref()
             .expect("a type has a member state")
@@ -273,10 +267,17 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 .expect("a checked default was resolved")
                 .dependencies;
             let helper = self.default_functions[id];
-            if let Some(Definition::Binding(owner)) = self.checking_definition
-                && let Some(bounds) = self.checked_bounds.get(&owner).cloned()
-            {
-                self.checked_bounds.insert(helper, bounds);
+            match self.checking_definition {
+                Some(Definition::Binding(owner)) => {
+                    if let Some(bounds) = self.checked_bounds.get(&owner) {
+                        self.checked_bounds.insert(helper, bounds.clone());
+                    }
+                }
+                Some(Definition::Type(owner)) if !self.declarations[owner.0].bounds.is_empty() => {
+                    self.checked_bounds
+                        .insert(helper, self.declarations[owner.0].bounds.clone());
+                }
+                _ => {}
             }
             self.generated_defaults.insert(
                 helper,
@@ -334,7 +335,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             unreachable!("a member reference has a member kind");
         };
         *type_arguments = arguments;
-        Ok(member)
+        self.with_contracts(member, &substitutions, cursor)
     }
 
     pub(super) fn infer_member_call(
@@ -429,16 +430,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let Some((index, declaration)) = declaration else {
             return Ok(None);
         };
-        if declaration
-            .type_parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
-        {
-            return Err(CheckError::Unsupported {
-                construct: "members with contract bounds",
-                cursor,
-            });
-        }
         Ok(Some((MemberId { owner, index }, declaration)))
     }
 }

@@ -160,7 +160,10 @@ pub struct TypedExpr {
 impl TypedExpr {
     fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
         let children = match &self.kind {
-            ExprKind::Reference(_) | ExprKind::Constructor(_) | ExprKind::ParseLiteral(_) => return,
+            ExprKind::Reference(_)
+            | ExprKind::Constructor(_)
+            | ExprKind::ParseLiteral(_)
+            | ExprKind::ContractFunction(_) => return,
             ExprKind::Member { base: inner, .. }
             | ExprKind::ContractCall {
                 receiver: inner, ..
@@ -216,6 +219,7 @@ pub struct LocalBinding {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExprKind {
+    ContractFunction(super::ContractEvidence),
     ContractCall {
         receiver: Box<TypedExpr>,
         evidence: super::ContractEvidence,

@@ -43,5 +43,6 @@ impl Type {
 pub struct TypeDeclaration {
     pub name: Box<str>,
     pub parameter_count: usize,
+    pub bounds: Vec<super::ContractBound>,
     pub has_literal_parser: bool,
 }

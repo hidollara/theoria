@@ -25,7 +25,9 @@ impl Constraints<'_> {
             };
             if !linked || pending.is_empty() {
                 // A union that still contains variables may admit a common instance.
-                return true;
+                return pending.into_iter().all(|(left, right)| {
+                    self.fixed_union_arms_fit(left, right) && self.fixed_union_arms_fit(right, left)
+                });
             }
             equalities = pending;
         }

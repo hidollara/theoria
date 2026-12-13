@@ -144,11 +144,8 @@ impl<'a> TypeChecker<'a, '_> {
             ValueTarget::Constructor(id, parameters) => {
                 (self.constructor(id, parameters, cursor)?, parameters, 0)
             }
-            ValueTarget::Contract(_) => {
-                return Err(CheckError::Unsupported {
-                    construct: "contract references outside a call",
-                    cursor,
-                });
+            ValueTarget::Contract(contract) => {
+                return self.contract_reference(contract, reference, expected, cursor);
             }
         };
         let enclosing = enclosing_arguments(enclosing);

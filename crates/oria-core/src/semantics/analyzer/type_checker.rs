@@ -181,9 +181,10 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             && let Err(error) = checker.record_binding_bounds(id)
         {
             checker.propagated_failure = None;
-            checker.fail_module_binding(id, &error.into());
+            checker.fail_module_binding(id, &error);
         }
     }
+    checker.validate_signatures();
     checker.check_definitions(&dependencies);
     if !checker.errors.is_empty() {
         return Err(checker.errors);
@@ -435,32 +436,40 @@ impl<'a, 's> TypeChecker<'a, 's> {
     }
 
     fn describe(&self, ty: &Type) -> String {
-        let list = |types: &[Type], delimiter| {
-            types
-                .iter()
-                .map(|ty| self.describe(ty))
-                .collect::<Vec<_>>()
-                .join(delimiter)
-        };
-        match ty {
-            Type::Named { target, arguments } => {
-                let name = match target {
-                    TypeTarget::Declaration(id) => self.declarations[id.0].name.to_string(),
-                    TypeTarget::Parameter(index) => format!("type parameter {}", index + 1),
-                };
-                if arguments.is_empty() {
-                    name
-                } else {
-                    format!("{name}<{}>", list(arguments, ", "))
-                }
+        describe_type(self.declarations, ty)
+    }
+}
+
+fn describe_type(declarations: &[TypeDeclaration], ty: &Type) -> String {
+    let list = |types: &[Type], delimiter| {
+        types
+            .iter()
+            .map(|ty| describe_type(declarations, ty))
+            .collect::<Vec<_>>()
+            .join(delimiter)
+    };
+    match ty {
+        Type::Named { target, arguments } => {
+            let name = match target {
+                TypeTarget::Declaration(id) => declarations[id.0].name.to_string(),
+                TypeTarget::Parameter(index) => format!("type parameter {}", index + 1),
+            };
+            if arguments.is_empty() {
+                name
+            } else {
+                format!("{name}<{}>", list(arguments, ", "))
             }
-            Type::Array(item) => format!("*{}", self.describe(item)),
-            Type::Function { parameters, result } => {
-                format!("[{}] {}", list(parameters, ", "), self.describe(result))
-            }
-            Type::Union(items) if items.is_empty() => "!".into(),
-            Type::Union(items) => list(items, " | "),
         }
+        Type::Array(item) => format!("*{}", describe_type(declarations, item)),
+        Type::Function { parameters, result } => {
+            format!(
+                "[{}] {}",
+                list(parameters, ", "),
+                describe_type(declarations, result)
+            )
+        }
+        Type::Union(items) if items.is_empty() => "!".into(),
+        Type::Union(items) => list(items, " | "),
     }
 }
 
@@ -887,6 +896,148 @@ mod tests {
             Err(CheckError::Resolve(ResolveError::UnconstrainedImplementationParameter { name, .. }))
                 if name.as_ref() == "T"
         ));
+    }
+
+    #[test]
+    fn contract_arguments_can_be_selected_by_receiver_or_function_context() {
+        let module = parse_from_str(
+            "type A: [] {} type B: {} contract c<R>: B impl A: c<B>
+            direct = c(A()) function = c: [A] B selected = function(A())",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[0].ty(), library.bindings[2].ty());
+        let BindingBody::Definition(expr) = &library.bindings[1].body else {
+            panic!()
+        };
+        assert!(
+            matches!(&expr.kind, ExprKind::Ascribed(inner) if matches!(inner.kind, ExprKind::ContractFunction(_)))
+        );
+    }
+
+    #[test]
+    fn contract_argument_inference_intersects_the_union_receivers_candidates() {
+        let module = parse_from_str(
+            "type A: {} type B: {} contract c<R>: R
+            impl A: c<A> impl A: c<B> impl B: c<B>
+            value: A | B result = c(value) b: B",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
+        let ambiguous = parse_from_str(
+            "type A: [] {} type B: {} contract c<R>: R
+            impl A: c<A> impl A: c<B> result = c(A())",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&ambiguous),
+            Err(CheckError::CannotInferContractArguments { .. })
+        ));
+    }
+
+    #[test]
+    fn inference_checks_bound_requirements_before_choosing_contract_arguments() {
+        let module = parse_from_str(
+            "type A: [] {} type B: {} contract marker: A contract c<R>: R
+            impl<T: marker> T: c<A> impl A: c<B>
+            run: [[A] B] B result = run(c) direct = c(A())",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
+    }
+
+    #[test]
+    fn an_open_implementation_accepts_arguments_determined_by_another_union_arm() {
+        let module = parse_from_str(
+            "type A: {} type B: {} contract c<R>: R
+            impl<R> A: c<R> impl B: c<B> value: A | B result = c(value) b: B",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
+    }
+
+    #[test]
+    fn redundant_bounds_require_one_witness() {
+        let module = parse_from_str("type A: {} contract c: A f<T: c & c>: [T] A").unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.contract_bounds(ValueId(0)).len(), 1);
+    }
+
+    #[test]
+    fn a_type_application_requires_its_declared_bounds() {
+        let module =
+            parse_from_str("type A: {} contract c: A type Box<T: c>: {} value: Box<A>").unwrap();
+        assert!(
+            matches!(check_bindings(&module), Err(CheckError::MissingImplementation {receiver,..}) if receiver == "A")
+        );
+    }
+
+    #[test]
+    fn constructors_and_members_can_forward_bounds_from_their_declaration() {
+        let module = parse_from_str(
+            "type A: [] {} contract c: A impl A: c
+            type Box<T: c> = [value: T] { apply<U: c> = [x: U] c(x) }
+            result = Box(A()).apply(A())",
+        )
+        .unwrap();
+        assert!(check_bindings(&module).is_ok());
+        let missing = parse_from_str(
+            "type A: [] {} contract c: A type Box: [] { apply<T: c>: [T] A }
+            result = Box().apply(A())",
+        )
+        .unwrap();
+        assert!(
+            matches!(check_bindings(&missing), Err(CheckError::MissingImplementation {receiver,..}) if receiver == "A")
+        );
+    }
+
+    #[test]
+    fn contract_type_parameters_require_their_bounds_at_implementation_sites() {
+        let module = parse_from_str(
+            "type A: {} contract c<R: other>: A contract other: A
+            impl A: c<A>",
+        )
+        .unwrap();
+        assert!(
+            matches!(check_bindings(&module), Err(CheckError::MissingImplementation {contract,..}) if contract == "other")
+        );
+    }
+
+    #[test]
+    fn shrinking_receivers_can_dispatch_with_growing_contract_arguments() {
+        let module = parse_from_str(
+            "type A: {} type Canvas: {} type Large<T>: {} type Panel: [] {}
+            type Box<T> = [value: T] {} contract c<R>: Canvas impl<R> Panel: c<R>
+            impl<T: c<Large<R>>, R> Box<T>: c<R> value = c<A>(Box(Box(Panel())))",
+        )
+        .unwrap();
+        assert!(check_bindings(&module).is_ok());
+    }
+
+    #[test]
+    fn expanding_contract_requirements_report_a_search_limit() {
+        let m = parse_from_str(
+            "type A: [] {} type Wrap<T>: {} contract c<R>: A
+            impl<T: c<Wrap<R>>, R> T: c<R> value = c<A>(A())",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&m),
+            Err(CheckError::ImplementationSearchLimit { .. })
+        ));
+    }
+
+    #[test]
+    fn incompatible_fixed_union_arms_keep_implementation_heads_disjoint() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type Box<T>: {} contract c: A
+            impl<T> Box<A | T>: c impl Box<B>: c",
+        )
+        .unwrap();
+        assert!(check_bindings(&module).is_ok());
     }
 
     #[test]

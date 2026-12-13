@@ -51,7 +51,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
     let (contracts, implementations) = contracts::resolve_contracts(
         root,
         &scope,
-        &declarations,
+        &mut declarations,
         contract_count,
         &mut bindings,
         &mut errors,

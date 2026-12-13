@@ -9,7 +9,7 @@ use std::collections::HashSet;
 pub(super) fn resolve_contracts<'a>(
     root: &'a Module,
     scope: &ModuleScope<'a>,
-    types: &[TypeDeclaration],
+    types: &mut [TypeDeclaration],
     count: usize,
     bindings: &mut Vec<ResolvedBinding<'a>>,
     errors: &mut Vec<ResolveError>,
@@ -29,22 +29,13 @@ pub(super) fn resolve_contracts<'a>(
                     result,
                 } if seen.insert(name.as_str()) => {
                     let parameters = parameters.as_deref().unwrap_or_default();
-                    if parameters
-                        .iter()
-                        .any(|parameter| !parameter.bounds.is_empty())
-                    {
-                        errors.push(ResolveError::Unsupported {
-                            construct: "bounds on contract parameters",
-                            cursor: name.cursor,
-                        });
-                        continue;
-                    }
                     match resolve_type(result, parameters, scope, types) {
                         Ok(result) => {
                             contracts[scope.contracts[name.as_str()].0] =
                                 Some(ContractDeclaration {
                                     name: name.as_str().into(),
                                     parameter_count: parameters.len(),
+                                    bounds: vec![],
                                     result,
                                 });
                         }
@@ -67,6 +58,50 @@ pub(super) fn resolve_contracts<'a>(
                     ));
                 }
                 _ => {}
+            }
+        }
+    });
+
+    // Names and arities of all contracts are available, including forward references.
+    visit_modules(root, scope, &mut Vec::new(), &mut |module, scope, _| {
+        let mut seen = HashSet::new();
+        for item in &module.items {
+            let (name, parameters) = match &item.item {
+                ModuleItem::TypeDeclaration {
+                    name, parameters, ..
+                }
+                | ModuleItem::TypeDefinition {
+                    name, parameters, ..
+                }
+                | ModuleItem::Contract {
+                    name, parameters, ..
+                } => (name, parameters),
+                _ => continue,
+            };
+            if !seen.insert((
+                matches!(item.item, ModuleItem::Contract { .. }),
+                name.as_str(),
+            )) {
+                continue;
+            }
+            let parameters = parameters.iter().flatten().collect::<Vec<_>>();
+            let bounds = resolve_bounds(
+                &TypeScope {
+                    scope,
+                    declarations: types,
+                    parameters: &parameters,
+                },
+                &contracts,
+                0,
+            );
+            match bounds {
+                Ok(bounds) if matches!(item.item, ModuleItem::Contract { .. }) => {
+                    if let Some(declaration) = &mut contracts[scope.contracts[name.as_str()].0] {
+                        declaration.bounds = bounds;
+                    }
+                }
+                Ok(bounds) => types[scope.types[name.as_str()].0].bounds = bounds,
+                Err(error) => errors.push(error),
             }
         }
     });
@@ -201,11 +236,14 @@ pub(in crate::semantics::analyzer) fn resolve_bounds(
             };
             let arguments =
                 resolve_contract_arguments(reference, scope, declaration.parameter_count)?;
-            bounds.push(ContractBound {
+            let bound = ContractBound {
                 parameter,
                 contract,
                 arguments,
-            });
+            };
+            if !bounds.contains(&bound) {
+                bounds.push(bound);
+            }
         }
     }
     Ok(bounds)

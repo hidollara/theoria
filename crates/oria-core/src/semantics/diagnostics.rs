@@ -63,6 +63,10 @@ pub enum CheckError {
         receiver: String,
         cursor: Option<Cursor>,
     },
+    ImplementationSearchLimit {
+        contract: String,
+        cursor: Option<Cursor>,
+    },
     CyclicImplementation {
         contract: String,
         receiver: String,
@@ -164,6 +168,9 @@ impl fmt::Display for CheckError {
                 contract, receiver, ..
             } => {
                 write!(f, "{receiver} does not implement {contract}")
+            }
+            Self::ImplementationSearchLimit { contract, .. } => {
+                write!(f, "implementation search limit exceeded for {contract}")
             }
             Self::CyclicImplementation {
                 contract, receiver, ..

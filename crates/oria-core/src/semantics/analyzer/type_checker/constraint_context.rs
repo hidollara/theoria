@@ -8,6 +8,7 @@ use crate::{Cursor, syntax};
 use std::{collections::HashMap, rc::Rc};
 
 pub(super) struct ConstraintContext<'a, 's, 'c> {
+    pub(super) implementations: &'c [&'s crate::semantics::ContractImplementation],
     pub(super) contracts: &'s [Option<crate::semantics::ContractDeclaration>],
     pub(super) declarations: &'s [TypeDeclaration],
     pub(super) members: &'c [Option<MemberState<'a>>],
@@ -94,6 +95,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         run: impl FnOnce(&mut ConstraintContext<'a, 's, '_>) -> T,
     ) -> T {
         let mut context = ConstraintContext {
+            implementations: &self.implementations,
             contracts: self.contracts,
             declarations: self.declarations,
             members: &self.members,

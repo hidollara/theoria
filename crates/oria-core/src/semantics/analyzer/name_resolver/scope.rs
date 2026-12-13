@@ -162,6 +162,8 @@ impl<'a> TaggedCallable<'a> {
 
 #[derive(Default)]
 pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
+    pub(in crate::semantics::analyzer) type_parameters:
+        HashMap<TypeId, &'a [syntax::TypeParameter]>,
     pub(super) contracts: HashMap<&'a str, ContractId>,
     pub(super) types: HashMap<&'a str, TypeId>,
     pub(super) values: HashMap<&'a str, ValueTarget<'a>>,
@@ -566,7 +568,11 @@ impl<'a> ModuleScope<'a> {
                         }
                         continue;
                     };
-                    entry.insert(TypeId(declarations.len()));
+                    let id = TypeId(declarations.len());
+                    entry.insert(id);
+                    scope
+                        .type_parameters
+                        .insert(id, parameters.as_deref().unwrap_or_default());
                     let mut parsers = item
                         .attributes
                         .iter()
@@ -589,6 +595,7 @@ impl<'a> ModuleScope<'a> {
                     declarations.push(TypeDeclaration {
                         name: name.as_str().into(),
                         parameter_count: parameters.as_deref().unwrap_or_default().len(),
+                        bounds: vec![],
                         has_literal_parser: parser.is_some(),
                     });
                     continue;

@@ -35,6 +35,56 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 cursor,
             });
         };
+        let receiver = self.check_expr(receiver, None, cursor)?;
+        let (result, evidence) = self.select_contract(contract, reference, &receiver.ty, cursor)?;
+        Ok(TypedExpr {
+            ty: result,
+            kind: ExprKind::ContractCall {
+                receiver: Box::new(receiver),
+                evidence,
+            },
+        })
+    }
+
+    pub(super) fn contract_reference(
+        &mut self,
+        contract: ContractId,
+        reference: &syntax::NameReference,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let Some(Type::Function { parameters, .. }) = expected else {
+            return Err(CheckError::CannotInferContractArguments {
+                contract: reference.name.as_str().into(),
+                cursor,
+            });
+        };
+        let [receiver] = parameters.as_slice() else {
+            return Err(CheckError::ArgumentCount {
+                expected: 1,
+                actual: parameters.len(),
+                cursor,
+            });
+        };
+        let (result, evidence) = self.select_contract(contract, reference, receiver, cursor)?;
+        let ty = Type::Function {
+            parameters: parameters.clone(),
+            result: Box::new(result),
+        };
+        self.check_expected(&ty, expected, cursor)?;
+        Ok(TypedExpr {
+            ty,
+            kind: ExprKind::ContractFunction(evidence),
+        })
+    }
+
+    fn select_contract(
+        &mut self,
+        contract: ContractId,
+        reference: &syntax::NameReference,
+        receiver: &Type,
+        cursor: Option<Cursor>,
+    ) -> Result<(Type, ContractEvidence), CheckError> {
         let name = &reference.name;
         let declaration =
             self.contracts[contract.0]
@@ -62,10 +112,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 })?
         };
         let result = substitute(&declaration.result, &arguments);
-        let receiver = self.check_expr(receiver, None, cursor)?;
         let bounds = resolve_bounds(&self.type_scope(), self.contracts, 0)?;
-        let evidence = self.contract_evidence(
-            &receiver.ty,
+        for ty in &arguments {
+            self.validate_type(ty, &bounds, cursor)?;
+        }
+        self.bound_evidence(&declaration.bounds, &arguments, &bounds, cursor)?;
+        let evidence = self.implementation_scope().contract_evidence(
+            receiver,
             contract,
             &arguments,
             &bounds,
@@ -73,21 +126,32 @@ impl<'a, 's> TypeChecker<'a, 's> {
             &mut Vec::new(),
         )?;
         self.check_evidence_dependencies(&evidence)?;
-        Ok(TypedExpr {
-            ty: result,
-            kind: ExprKind::ContractCall {
-                receiver: Box::new(receiver),
-                evidence,
-            },
-        })
+        Ok((result, evidence))
     }
 
-    pub(super) fn record_binding_bounds(&mut self, id: ValueId) -> Result<(), ResolveError> {
+    pub(super) fn record_binding_bounds(&mut self, id: ValueId) -> Result<(), CheckError> {
         if self.checked_bounds.contains_key(&id) {
             return Ok(());
         }
         let bounds = self.binding_bounds(id)?;
         if !bounds.is_empty() {
+            let binding = self.binding(id).unwrap();
+            let scope = self
+                .value_scopes
+                .get(id.0)
+                .copied()
+                .unwrap_or_else(|| self.definition_scope());
+            let mut available = resolve_bounds(
+                &TypeScope {
+                    scope,
+                    declarations: self.declarations,
+                    parameters: &binding.enclosing_type_parameters,
+                },
+                self.contracts,
+                0,
+            )?;
+            available.extend_from_slice(&bounds);
+            self.validate_bound_arguments(&bounds, &available, binding.name.cursor)?;
             self.checked_bounds.insert(id, bounds);
         }
         Ok(())
@@ -130,31 +194,28 @@ impl<'a, 's> TypeChecker<'a, 's> {
         substitutions: &[Type],
         cursor: Option<Cursor>,
     ) -> Result<TypedExpr, CheckError> {
-        let ExprKind::Reference(id) = target.kind else {
-            return Ok(target);
+        let required = match &target.kind {
+            ExprKind::Reference(id) => self.binding_bounds(*id)?,
+            ExprKind::Constructor(owner) => self.declarations[owner.0].bounds.clone(),
+            ExprKind::Member { member, .. } => {
+                let declaration = match &self.members[member.owner.0] {
+                    Some(super::MemberState::Checked(checked)) => &checked.members[member.index],
+                    _ => self.type_candidates[member.owner.0].members[member.index]
+                        .as_ref()
+                        .unwrap(),
+                };
+                self.member_bounds(member.owner, &declaration.type_parameters)?
+            }
+            _ => return Ok(target),
         };
-        let required = self.binding_bounds(id)?;
+        let available = resolve_bounds(&self.type_scope(), self.contracts, 0)?;
+        for ty in substitutions {
+            self.validate_type(ty, &available, cursor)?;
+        }
         if required.is_empty() {
             return Ok(target);
         }
-        let available = resolve_bounds(&self.type_scope(), self.contracts, 0)?;
-        let evidence = required
-            .iter()
-            .map(|bound| {
-                self.contract_evidence(
-                    &substitutions[bound.parameter],
-                    bound.contract,
-                    &bound
-                        .arguments
-                        .iter()
-                        .map(|ty| substitute(ty, substitutions))
-                        .collect::<Vec<_>>(),
-                    &available,
-                    cursor,
-                    &mut Vec::new(),
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()?;
+        let evidence = self.bound_evidence(&required, substitutions, &available, cursor)?;
         for implementation in &evidence {
             self.check_evidence_dependencies(implementation)?;
         }
@@ -166,6 +227,184 @@ impl<'a, 's> TypeChecker<'a, 's> {
             },
         };
         Ok(target)
+    }
+
+    fn bound_evidence(
+        &self,
+        required: &[ContractBound],
+        substitutions: &[Type],
+        available: &[ContractBound],
+        cursor: Option<Cursor>,
+    ) -> Result<Vec<ContractEvidence>, CheckError> {
+        required
+            .iter()
+            .map(|bound| {
+                self.implementation_scope().contract_evidence(
+                    &substitutions[bound.parameter],
+                    bound.contract,
+                    &bound
+                        .arguments
+                        .iter()
+                        .map(|ty| substitute(ty, substitutions))
+                        .collect::<Vec<_>>(),
+                    available,
+                    cursor,
+                    &mut Vec::new(),
+                )
+            })
+            .collect()
+    }
+
+    fn member_bounds(
+        &self,
+        owner: crate::semantics::TypeId,
+        member: &[syntax::TypeParameter],
+    ) -> Result<Vec<ContractBound>, ResolveError> {
+        let scope = self.type_scopes[owner.0];
+        let enclosing = scope.type_parameters[&owner];
+        let parameters = enclosing.iter().chain(member).collect::<Vec<_>>();
+        resolve_bounds(
+            &TypeScope {
+                scope,
+                declarations: self.declarations,
+                parameters: &parameters,
+            },
+            self.contracts,
+            enclosing.len(),
+        )
+    }
+
+    pub(super) fn validate_type(
+        &self,
+        ty: &Type,
+        available: &[ContractBound],
+        cursor: Option<Cursor>,
+    ) -> Result<(), CheckError> {
+        match ty {
+            Type::Named { target, arguments } => {
+                for argument in arguments {
+                    self.validate_type(argument, available, cursor)?;
+                }
+                if let TypeTarget::Declaration(id) = target {
+                    self.bound_evidence(
+                        &self.declarations[id.0].bounds,
+                        arguments,
+                        available,
+                        cursor,
+                    )?;
+                }
+            }
+            Type::Array(item) => self.validate_type(item, available, cursor)?,
+            Type::Union(items) => {
+                for ty in items {
+                    self.validate_type(ty, available, cursor)?;
+                }
+            }
+            Type::Function { parameters, result } => {
+                for ty in parameters {
+                    self.validate_type(ty, available, cursor)?;
+                }
+                self.validate_type(result, available, cursor)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn validate_signatures(&mut self) {
+        for declaration in self.contracts.iter().flatten() {
+            if let Err(error) = self
+                .validate_bound_arguments(&declaration.bounds, &declaration.bounds, None)
+                .and_then(|()| self.validate_type(&declaration.result, &declaration.bounds, None))
+            {
+                self.record_failure(&error);
+            }
+        }
+        for index in 0..self.members.len() {
+            let owner = crate::semantics::TypeId(index);
+            if let Err(error) = self.validate_member_signatures(owner) {
+                let failure = self.record_failure(&error);
+                self.fail_definition(super::Definition::Type(owner), failure);
+            }
+        }
+        for index in 0..self.bindings.len() {
+            let id = ValueId(index);
+            let binding = &self.bindings[index];
+            let available = self
+                .checked_bounds
+                .get(&id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let ty = match &binding.state {
+                super::State::Declared(ty) => Some(ty),
+                _ => binding.expected.as_ref(),
+            };
+            if let Some(ty) = ty
+                && let Err(error) = self.validate_type(ty, available, binding.name.cursor)
+            {
+                self.fail_module_binding(id, &error);
+            }
+        }
+        for index in 0..self.implementations.len() {
+            let implementation = self.implementations[index];
+            let required = &self.contracts[implementation.contract.0]
+                .as_ref()
+                .unwrap()
+                .bounds;
+            let cursor = self.bindings[implementation.function.0].name.cursor;
+            let result = implementation
+                .arguments
+                .iter()
+                .try_for_each(|ty| self.validate_type(ty, &implementation.bounds, cursor))
+                .and_then(|()| {
+                    self.bound_evidence(
+                        required,
+                        &implementation.arguments,
+                        &implementation.bounds,
+                        cursor,
+                    )
+                });
+            if let Err(error) = result {
+                self.fail_module_binding(implementation.function, &error);
+            }
+        }
+    }
+
+    fn validate_bound_arguments(
+        &self,
+        bounds: &[ContractBound],
+        available: &[ContractBound],
+        cursor: Option<Cursor>,
+    ) -> Result<(), CheckError> {
+        for bound in bounds {
+            for ty in &bound.arguments {
+                self.validate_type(ty, available, cursor)?;
+            }
+            let declaration = self.contracts[bound.contract.0].as_ref().unwrap();
+            self.bound_evidence(&declaration.bounds, &bound.arguments, available, cursor)?;
+        }
+        Ok(())
+    }
+
+    fn validate_member_signatures(
+        &self,
+        owner: crate::semantics::TypeId,
+    ) -> Result<(), CheckError> {
+        let available = &self.declarations[owner.0].bounds;
+        self.validate_bound_arguments(available, available, None)?;
+        let Some(super::MemberState::Checked(checked)) = &self.members[owner.0] else {
+            return Ok(());
+        };
+        for ty in checked.native_constructor.iter().flatten() {
+            self.validate_type(ty, available, None)?;
+        }
+        for member in &checked.members {
+            let mut available = available.clone();
+            let bounds = self.member_bounds(owner, &member.type_parameters)?;
+            available.extend(bounds);
+            self.validate_bound_arguments(&available, &available, None)?;
+            self.validate_type(&member.ty, &available, None)?;
+        }
+        Ok(())
     }
 
     fn check_evidence_dependencies(
@@ -194,15 +433,50 @@ impl<'a, 's> TypeChecker<'a, 's> {
         Ok(())
     }
 
-    fn contract_evidence(
+    fn implementation_scope(&self) -> ImplementationScope<'_> {
+        ImplementationScope {
+            contracts: self.contracts,
+            declarations: self.declarations,
+            implementations: &self.implementations,
+        }
+    }
+}
+
+pub(super) struct ImplementationScope<'a> {
+    pub(super) contracts: &'a [Option<crate::semantics::ContractDeclaration>],
+    pub(super) declarations: &'a [crate::semantics::TypeDeclaration],
+    pub(super) implementations: &'a [&'a crate::semantics::ContractImplementation],
+}
+
+impl ImplementationScope<'_> {
+    pub(super) fn contract_evidence(
         &self,
         receiver: &Type,
         contract: ContractId,
         arguments: &[Type],
         available: &[ContractBound],
         cursor: Option<Cursor>,
-        active: &mut Vec<(ValueId, usize)>,
+        active: &mut Vec<(ValueId, Type, Vec<Type>)>,
     ) -> Result<ContractEvidence, CheckError> {
+        // Bound both nesting and argument expansion (for example Pair<R, R>).
+        // Hitting a resource limit does not establish a cycle.
+        if !active.is_empty()
+            && (active.len() >= 128
+                || std::iter::once(receiver)
+                    .chain(arguments)
+                    .map(type_nodes)
+                    .sum::<usize>()
+                    > 16384)
+        {
+            return Err(CheckError::ImplementationSearchLimit {
+                contract: self.contracts[contract.0]
+                    .as_ref()
+                    .unwrap()
+                    .name
+                    .to_string(),
+                cursor,
+            });
+        }
         if let Type::Union(_) = receiver {
             let mut alternatives = Vec::new();
             collect_alternatives(&mut alternatives, receiver.clone());
@@ -244,25 +518,26 @@ impl<'a, 's> TypeChecker<'a, 's> {
         else {
             return Err(CheckError::MissingImplementation {
                 contract: self.describe_contract(contract, arguments),
-                receiver: self.describe(receiver),
+                receiver: super::describe_type(self.declarations, receiver),
                 cursor,
             });
         };
-        let size = type_size(receiver) + arguments.iter().map(type_size).sum::<usize>();
-        // Reusing a rule needs a smaller goal, so both repeated and expanding requirements stop.
-        if active
-            .iter()
-            .rev()
-            .find(|(function, _)| *function == implementation.function)
-            .is_some_and(|(_, previous_size)| size >= *previous_size)
-        {
+        if active.iter().any(|(function, previous, args)| {
+            *function == implementation.function
+                && super::same_type(previous, receiver)
+                && same_types(args, arguments)
+        }) {
             return Err(CheckError::CyclicImplementation {
                 contract: self.describe_contract(contract, arguments),
-                receiver: self.describe(receiver),
+                receiver: super::describe_type(self.declarations, receiver),
                 cursor,
             });
         }
-        active.push((implementation.function, size));
+        active.push((
+            implementation.function,
+            receiver.clone(),
+            arguments.to_vec(),
+        ));
         let bounds = implementation
             .bounds
             .iter()
@@ -298,20 +573,23 @@ impl<'a, 's> TypeChecker<'a, 's> {
         if arguments.is_empty() {
             name.to_string()
         } else {
-            let arguments: Vec<_> = arguments.iter().map(|ty| self.describe(ty)).collect();
+            let arguments: Vec<_> = arguments
+                .iter()
+                .map(|ty| super::describe_type(self.declarations, ty))
+                .collect();
             format!("{name}<{}>", arguments.join(", "))
         }
     }
 }
 
-fn type_size(ty: &Type) -> usize {
+fn type_nodes(ty: &Type) -> usize {
     1 + match ty {
         Type::Named { arguments, .. } | Type::Union(arguments) => {
-            arguments.iter().map(type_size).sum()
+            arguments.iter().map(type_nodes).sum()
         }
-        Type::Array(item) => type_size(item),
+        Type::Array(item) => type_nodes(item),
         Type::Function { parameters, result } => {
-            parameters.iter().map(type_size).sum::<usize>() + type_size(result)
+            parameters.iter().map(type_nodes).sum::<usize>() + type_nodes(result)
         }
     }
 }

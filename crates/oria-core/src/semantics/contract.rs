@@ -15,6 +15,7 @@ pub struct ContractId(pub(super) usize);
 pub struct ContractDeclaration {
     pub name: Box<str>,
     pub parameter_count: usize,
+    pub bounds: Vec<ContractBound>,
     /// The result of applying the contract to its implicit receiver.
     pub result: Type,
 }

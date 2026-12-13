@@ -188,11 +188,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .expect("the value name was resolved")
                 {
                     ValueTarget::Binding(id) => id,
-                    ValueTarget::Contract(_) => {
-                        return Err(CheckError::Unsupported {
-                            construct: "contract references outside a call",
-                            cursor,
-                        });
+                    ValueTarget::Contract(contract) => {
+                        return self.contract_reference(contract, name, expected, cursor);
                     }
                     ValueTarget::Constructor(id, parameters) => {
                         if !parameters.is_empty() {
@@ -491,12 +488,18 @@ impl<'a, 's> TypeChecker<'a, 's> {
         })
     }
 
-    fn check_expected(
+    pub(super) fn check_expected(
         &self,
         actual: &Type,
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<(), CheckError> {
+        let available =
+            super::super::name_resolver::resolve_bounds(&self.type_scope(), self.contracts, 0)?;
+        self.validate_type(actual, &available, cursor)?;
+        if let Some(expected) = expected {
+            self.validate_type(expected, &available, cursor)?;
+        }
         if let Some(expected) = expected
             && !is_assignable(actual, expected)
         {
@@ -600,7 +603,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let result = ids
             .iter()
             .try_for_each(|&id| self.record_binding_bounds(id))
-            .map_err(CheckError::from)
             .and_then(|()| check(self));
         let result = match result {
             Err(error)

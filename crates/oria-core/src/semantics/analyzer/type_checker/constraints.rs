@@ -10,7 +10,7 @@ use super::{
     CallArgument, CallArguments, CallSite, CheckError, MemberState, State, Type, TypeTarget,
     ValueId, collect_alternatives, is_assignable, union_type,
 };
-use crate::semantics::{ContractImplementation, TypeId};
+use crate::semantics::{ContractId, ContractImplementation, TypeId};
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -49,31 +49,153 @@ pub(super) fn implementation_arguments(
     receiver: &Type,
     arguments: &[Type],
 ) -> Option<Vec<Type>> {
+    let known = arguments.iter().map(Some).collect::<Vec<_>>();
+    match match_implementation(implementation, receiver, &known) {
+        HeadMatch::Matched { parameters, .. } => parameters.into_iter().collect(),
+        _ => None,
+    }
+}
+
+enum HeadMatch {
+    Incompatible,
+    Undetermined,
+    Matched {
+        parameters: Vec<Option<Type>>,
+        arguments: Vec<Option<Type>>,
+    },
+}
+
+fn match_implementation(
+    implementation: &ContractImplementation,
+    receiver: &Type,
+    known: &[Option<&Type>],
+) -> HeadMatch {
     let mut constraints = Constraints::default();
     let variables: Vec<_> = (0..implementation.parameter_count)
         .map(|_| constraints.term(Term::Variable))
         .collect();
-    let root = constraints.type_term(receiver, None)?;
-    for (pattern, actual) in std::iter::once(&implementation.receiver)
-        .chain(&implementation.arguments)
-        .zip(std::iter::once(receiver).chain(arguments))
-    {
-        let pattern = constraints.type_term(pattern, Some(&variables))?;
-        let actual = constraints.type_term(actual, None)?;
-        constraints.equalities.push((pattern, actual));
-    }
-    loop {
-        match constraints.solve_pending(root) {
-            SolveStep::Solved(_) => {
-                return variables
-                    .into_iter()
-                    .map(|term| constraints.concrete_type(term))
-                    .collect();
-            }
-            SolveStep::Pending { changed: true } => {}
-            _ => return None,
+    let receiver = constraints
+        .type_term(receiver, None)
+        .expect("receiver is a resolved type");
+    let head = constraints
+        .type_term(&implementation.receiver, Some(&variables))
+        .expect("implementation parameters were resolved");
+    constraints.equalities.push((receiver, head));
+    let args: Vec<_> = implementation
+        .arguments
+        .iter()
+        .map(|ty| {
+            constraints
+                .type_term(ty, Some(&variables))
+                .expect("implementation parameters were resolved")
+        })
+        .collect();
+    for (&arg, known) in args.iter().zip(known) {
+        if let Some(ty) = known {
+            let term = constraints
+                .type_term(ty, None)
+                .expect("contract arguments are resolved types");
+            constraints.equalities.push((arg, term));
         }
     }
+    loop {
+        match constraints.solve_pending(receiver) {
+            SolveStep::Conflict => return HeadMatch::Incompatible,
+            SolveStep::Pending { changed: true } => continue,
+            SolveStep::Solved(_) => {
+                return HeadMatch::Matched {
+                    parameters: variables
+                        .into_iter()
+                        .map(|term| constraints.concrete_type(term))
+                        .collect(),
+                    arguments: args
+                        .into_iter()
+                        .map(|term| constraints.concrete_type(term))
+                        .collect(),
+                };
+            }
+            _ => return HeadMatch::Undetermined,
+        }
+    }
+}
+
+fn infer_contract_arguments(
+    context: &ConstraintContext<'_, '_, '_>,
+    contract: ContractId,
+    receiver: &Type,
+    known: &[Option<Type>],
+) -> Option<Vec<Type>> {
+    let bounds =
+        super::super::name_resolver::resolve_bounds(&context.type_scope(), context.contracts, 0)
+            .ok()?;
+    let scope = super::contracts::ImplementationScope {
+        contracts: context.contracts,
+        declarations: context.declarations,
+        implementations: context.implementations,
+    };
+    let known: Vec<_> = known.iter().map(Option::as_ref).collect();
+    let mut alternatives = Vec::new();
+    collect_alternatives(&mut alternatives, receiver.clone());
+    // Every union arm must support the same application. A single arm with a
+    // finite candidate set suffices, even when another arm accepts any argument.
+    for alternative in alternatives {
+        let mut candidates = Vec::new();
+        if let Type::Named {
+            target: TypeTarget::Parameter(parameter),
+            ..
+        } = &alternative
+        {
+            candidates.extend(
+                bounds
+                    .iter()
+                    .filter(|bound| {
+                        bound.parameter == *parameter
+                            && bound.contract == contract
+                            && bound.arguments.iter().zip(&known).all(|(ty, known)| {
+                                known.is_none_or(|other| super::same_type(ty, other))
+                            })
+                    })
+                    .map(|bound| bound.arguments.clone()),
+            );
+        }
+        let mut open = false;
+        for implementation in context
+            .implementations
+            .iter()
+            .filter(|imp| imp.contract == contract)
+        {
+            match match_implementation(implementation, &alternative, &known) {
+                HeadMatch::Incompatible => {}
+                HeadMatch::Matched { arguments, .. } if arguments.iter().all(Option::is_some) => {
+                    candidates.push(arguments.into_iter().flatten().collect())
+                }
+                _ => {
+                    open = true;
+                    break;
+                }
+            }
+        }
+        if open {
+            continue;
+        }
+        let mut selected = None;
+        for args in candidates {
+            if scope
+                .contract_evidence(receiver, contract, &args, &bounds, None, &mut Vec::new())
+                .is_ok()
+            {
+                if selected
+                    .as_ref()
+                    .is_some_and(|previous: &Vec<Type>| !super::same_types(previous, &args))
+                {
+                    return None;
+                }
+                selected = Some(args);
+            }
+        }
+        return selected;
+    }
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -112,6 +234,7 @@ struct Requirement {
 
 #[derive(Clone)]
 enum Operation<'expr> {
+    ContractArguments(ContractId),
     Constructor(
         TypeId,
         &'expr [crate::syntax::TypeParameter],
@@ -549,20 +672,8 @@ impl<'expr> Constraints<'expr> {
                     let [receiver] = arguments.as_slice() else {
                         return None;
                     };
-                    self.expression(context, receiver, ExprUse::Value)?;
-                    let declaration = context.contracts[id.0].as_ref()?;
-                    let explicit = self.call_type_arguments(
-                        context,
-                        reference.into(),
-                        declaration.parameter_count,
-                        true,
-                    )?;
-                    return self.instantiate(
-                        ptr::from_ref(&reference.name),
-                        &declaration.result,
-                        vec![],
-                        &explicit,
-                    );
+                    let receiver = self.expression(context, receiver, ExprUse::Value)?;
+                    return self.contract_result(context, id, reference.into(), receiver);
                 }
                 let callee = self.expression(context, callee, ExprUse::Callee)?;
                 self.call(context, callee, CallArguments::positional(arguments))
@@ -721,6 +832,28 @@ impl<'expr> Constraints<'expr> {
                 unreachable!("an operation awaiting input types has a pending result");
             };
             let result = match &mut pending.operation {
+                Operation::ContractArguments(contract) => {
+                    let (&receiver, arguments) = terms.split_first()?;
+                    let known: Vec<_> = arguments
+                        .iter()
+                        .map(|&term| self.concrete_type(term))
+                        .collect();
+                    if known.iter().all(Option::is_some) {
+                        Some(receiver)
+                    } else if let Some(ty) = self.concrete_type(receiver)
+                        && let Some(inferred) =
+                            infer_contract_arguments(context, *contract, &ty, &known)
+                    {
+                        let equalities: Vec<_> = arguments.iter().copied().zip(inferred).collect();
+                        for (term, ty) in equalities {
+                            let value = self.type_term(&ty, None)?;
+                            self.equalities.push((term, value));
+                        }
+                        Some(receiver)
+                    } else {
+                        None
+                    }
+                }
                 Operation::Constructor(owner, parameters, reference, called) => {
                     if self.constructor_ready(context, *owner) {
                         Some(self.constructor(context, *owner, parameters, *reference, *called)?)
@@ -1346,7 +1479,11 @@ impl<'expr> Constraints<'expr> {
             ValueTarget::Constructor(owner, parameters) => {
                 return self.constructor_reference(context, owner, parameters, reference, called);
             }
-            ValueTarget::Contract(_) => return None,
+            ValueTarget::Contract(id) => {
+                let receiver = self.term(Term::Variable);
+                let result = self.contract_result(context, id, reference, receiver)?;
+                return Some(self.term(Term::Function(vec![receiver], result)));
+            }
         };
         if let Some(scheme) = self.local_schemes.get(&id).cloned() {
             self.call_type_arguments(context, reference, scheme.parameters, called)?;
@@ -1453,12 +1590,6 @@ impl<'expr> Constraints<'expr> {
         site: CallSite<'_>,
         called: bool,
     ) -> Option<TermId> {
-        if parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
-        {
-            return None;
-        }
         context.record_type_dependency(owner);
         let explicit = self.call_type_arguments(context, site, parameters.len(), called)?;
         if let Some(source) = self.published_constructor(context, owner) {
@@ -1538,25 +1669,12 @@ impl<'expr> Constraints<'expr> {
         let (owner, fixed) = self.member_owner(receiver)?;
         let fixed = fixed.to_vec();
         if let Some((source, parameters)) = Self::published_member(context, owner, name) {
-            if parameters
-                .iter()
-                .any(|parameter| !parameter.bounds.is_empty())
-            {
-                return None;
-            }
             context.record_type_dependency(owner);
             let explicit = self.reference_arguments(context, name, parameters.len(), called)?;
             return self.project_reference(&name.name, source, fixed, &explicit);
         }
         context.record_type_dependency(owner);
         let declaration = context.known_member(owner, name.name.as_str())?;
-        if declaration
-            .type_parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
-        {
-            return None;
-        }
         let count = declaration.type_parameters.len();
         let ty = declaration.ty.clone();
         self.reference_type(context, name.into(), &ty, fixed, count, called)
@@ -1602,6 +1720,32 @@ impl<'expr> Constraints<'expr> {
                 .ok()?
                 .unwrap_or_else(|| vec![None; count]),
         )
+    }
+
+    fn contract_result(
+        &mut self,
+        context: &ConstraintContext<'expr, '_, '_>,
+        id: ContractId,
+        site: CallSite<'_>,
+        receiver: TermId,
+    ) -> Option<TermId> {
+        let contract = context.contracts[id.0].as_ref()?;
+        let explicit = self.call_type_arguments(context, site, contract.parameter_count, true)?;
+        let arguments = self.type_argument_terms(&explicit)?;
+        let result = self.type_term(&contract.result, Some(&arguments))?;
+        if explicit.iter().any(Option::is_none) {
+            self.defer(
+                std::iter::once(receiver)
+                    .chain(arguments.iter().copied())
+                    .collect(),
+                Operation::ContractArguments(id),
+            );
+        }
+        if !arguments.is_empty() {
+            self.applications
+                .insert(ptr::from_ref(site.name), arguments);
+        }
+        Some(result)
     }
 
     fn instantiate(
