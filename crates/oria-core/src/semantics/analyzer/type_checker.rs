@@ -916,6 +916,45 @@ mod tests {
     }
 
     #[test]
+    fn union_arms_can_determine_different_arguments_of_one_contract() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type X: {} type Y: {} type Pair<P,Q>: {}
+            contract c<P,Q>: Pair<P,Q> impl<T> A: c<T,X> impl<U> B: c<Y,U>
+            ab: A | B ba: B | A first = c(ab) second = c(ba) expected: Pair<Y,X>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[2].ty(), library.bindings[4].ty());
+        assert_eq!(library.bindings[3].ty(), library.bindings[4].ty());
+    }
+
+    #[test]
+    fn union_arms_share_constraints_inside_a_type_argument() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type X: {} type Y: {} type Pair<P,Q>: {}
+            contract c<R>: R impl<T> A: c<Pair<T,X>> impl<U> B: c<Pair<Y,U>>
+            value: A | B result = c(value) expected: Pair<Y,X>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[1].ty(), library.bindings[2].ty());
+    }
+
+    #[test]
+    fn different_implementations_on_one_arm_are_alternative_solutions() {
+        let module = parse_from_str(
+            "type A: {} type B: {} type X: {} type Y: {}
+            contract c<P,Q>: P impl<T> A: c<T,X> impl<T> A: c<T,Y> impl<U> B: c<Y,U>
+            value: A | B result = c(value)",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferContractArguments { .. })
+        ));
+    }
+
+    #[test]
     fn contract_argument_inference_intersects_the_union_receivers_candidates() {
         let module = parse_from_str(
             "type A: {} type B: {} contract c<R>: R

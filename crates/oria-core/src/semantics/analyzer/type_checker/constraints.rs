@@ -41,7 +41,8 @@ pub(super) fn implementations_overlap(
     };
     let left = terms(left);
     let right = terms(right);
-    constraints.may_unify(left.into_iter().zip(right).collect())
+    constraints.equalities.extend(left.into_iter().zip(right));
+    constraints.unify_known_equalities()
 }
 
 pub(super) fn implementation_arguments(
@@ -49,73 +50,47 @@ pub(super) fn implementation_arguments(
     receiver: &Type,
     arguments: &[Type],
 ) -> Option<Vec<Type>> {
-    let known = arguments.iter().map(Some).collect::<Vec<_>>();
-    match match_implementation(implementation, receiver, &known) {
-        HeadMatch::Matched { parameters, .. } => parameters.into_iter().collect(),
-        _ => None,
-    }
-}
-
-enum HeadMatch {
-    Incompatible,
-    Undetermined,
-    Matched {
-        parameters: Vec<Option<Type>>,
-        arguments: Vec<Option<Type>>,
-    },
-}
-
-fn match_implementation(
-    implementation: &ContractImplementation,
-    receiver: &Type,
-    known: &[Option<&Type>],
-) -> HeadMatch {
     let mut constraints = Constraints::default();
-    let variables: Vec<_> = (0..implementation.parameter_count)
-        .map(|_| constraints.term(Term::Variable))
-        .collect();
-    let receiver = constraints
-        .type_term(receiver, None)
-        .expect("receiver is a resolved type");
-    let head = constraints
-        .type_term(&implementation.receiver, Some(&variables))
-        .expect("implementation parameters were resolved");
-    constraints.equalities.push((receiver, head));
-    let args: Vec<_> = implementation
-        .arguments
+    let receiver = constraints.type_term(receiver, None)?;
+    let arguments = arguments
         .iter()
-        .map(|ty| {
-            constraints
-                .type_term(ty, Some(&variables))
-                .expect("implementation parameters were resolved")
-        })
-        .collect();
-    for (&arg, known) in args.iter().zip(known) {
-        if let Some(ty) = known {
-            let term = constraints
-                .type_term(ty, None)
-                .expect("contract arguments are resolved types");
-            constraints.equalities.push((arg, term));
-        }
-    }
+        .map(|ty| constraints.type_term(ty, None))
+        .collect::<Option<Vec<_>>>()?;
+    let variables = constraints.require_implementation(implementation, receiver, &arguments);
     loop {
         match constraints.solve_pending(receiver) {
-            SolveStep::Conflict => return HeadMatch::Incompatible,
-            SolveStep::Pending { changed: true } => continue,
             SolveStep::Solved(_) => {
-                return HeadMatch::Matched {
-                    parameters: variables
-                        .into_iter()
-                        .map(|term| constraints.concrete_type(term))
-                        .collect(),
-                    arguments: args
-                        .into_iter()
-                        .map(|term| constraints.concrete_type(term))
-                        .collect(),
-                };
+                return variables
+                    .into_iter()
+                    .map(|term| constraints.concrete_type(term))
+                    .collect();
             }
-            _ => return HeadMatch::Undetermined,
+            SolveStep::Pending { changed: true } => {}
+            _ => return None,
         }
+    }
+}
+
+impl Constraints<'_> {
+    fn require_implementation(
+        &mut self,
+        implementation: &ContractImplementation,
+        receiver: TermId,
+        arguments: &[TermId],
+    ) -> Vec<TermId> {
+        let variables: Vec<_> = (0..implementation.parameter_count)
+            .map(|_| self.term(Term::Variable))
+            .collect();
+        for (pattern, term) in std::iter::once(&implementation.receiver)
+            .chain(&implementation.arguments)
+            .zip(std::iter::once(receiver).chain(arguments.iter().copied()))
+        {
+            let pattern = self
+                .type_term(pattern, Some(&variables))
+                .expect("implementation parameters were resolved");
+            self.equalities.push((pattern, term));
+        }
+        variables
     }
 }
 
@@ -133,53 +108,34 @@ fn infer_contract_arguments(
         declarations: context.declarations,
         implementations: context.implementations,
     };
-    let known: Vec<_> = known.iter().map(Option::as_ref).collect();
     let mut alternatives = Vec::new();
     collect_alternatives(&mut alternatives, receiver.clone());
-    // Every union arm must support the same application. A single arm with a
-    // finite candidate set suffices, even when another arm accepts any argument.
-    for alternative in alternatives {
-        let mut candidates = Vec::new();
-        if let Type::Named {
-            target: TypeTarget::Parameter(parameter),
-            ..
-        } = &alternative
-        {
-            candidates.extend(
-                bounds
-                    .iter()
-                    .filter(|bound| {
-                        bound.parameter == *parameter
-                            && bound.contract == contract
-                            && bound.arguments.iter().zip(&known).all(|(ty, known)| {
-                                known.is_none_or(|other| super::same_type(ty, other))
-                            })
-                    })
-                    .map(|bound| bound.arguments.clone()),
-            );
+    let mut constraints = Constraints::default();
+    let arguments = constraints.type_argument_terms(known)?;
+    let root = constraints.type_term(receiver, None)?;
+    let mut pending = vec![(alternatives.as_slice(), constraints)];
+    let mut selected = None;
+    'search: while let Some((remaining, mut constraints)) = pending.pop() {
+        // Preserve unresolved equalities across arms. Each candidate gets fresh impl
+        // variables, but refers to the same contract argument terms.
+        if !constraints.unify_known_equalities() {
+            continue;
         }
-        let mut open = false;
-        for implementation in context
-            .implementations
-            .iter()
-            .filter(|imp| imp.contract == contract)
-        {
-            match match_implementation(implementation, &alternative, &known) {
-                HeadMatch::Incompatible => {}
-                HeadMatch::Matched { arguments, .. } if arguments.iter().all(Option::is_some) => {
-                    candidates.push(arguments.into_iter().flatten().collect())
-                }
-                _ => {
-                    open = true;
-                    break;
+        if remaining.is_empty() {
+            loop {
+                match constraints.solve_pending(root) {
+                    SolveStep::Pending { changed: true } => {}
+                    SolveStep::Conflict => continue 'search,
+                    SolveStep::Solved(_) => break,
+                    _ => return None,
                 }
             }
         }
-        if open {
-            continue;
-        }
-        let mut selected = None;
-        for args in candidates {
+        let concrete: Option<Vec<_>> = arguments
+            .iter()
+            .map(|&term| constraints.concrete_type(term))
+            .collect();
+        if let Some(args) = concrete {
             if scope
                 .contract_evidence(receiver, contract, &args, &bounds, None, &mut Vec::new())
                 .is_ok()
@@ -192,10 +148,38 @@ fn infer_contract_arguments(
                 }
                 selected = Some(args);
             }
+            continue;
         }
-        return selected;
+        let (alternative, rest) = remaining.split_first()?;
+        if let Type::Named {
+            target: TypeTarget::Parameter(parameter),
+            ..
+        } = alternative
+        {
+            for bound in bounds
+                .iter()
+                .filter(|bound| bound.parameter == *parameter && bound.contract == contract)
+            {
+                let mut candidate = constraints.clone();
+                for (ty, &argument) in bound.arguments.iter().zip(&arguments) {
+                    let term = candidate.type_term(ty, None)?;
+                    candidate.equalities.push((argument, term));
+                }
+                pending.push((rest, candidate));
+            }
+        }
+        let arm = constraints.type_term(alternative, None)?;
+        for implementation in context
+            .implementations
+            .iter()
+            .filter(|imp| imp.contract == contract)
+        {
+            let mut candidate = constraints.clone();
+            candidate.require_implementation(implementation, arm, &arguments);
+            pending.push((rest, candidate));
+        }
     }
-    None
+    selected
 }
 
 #[derive(Clone, Copy)]
