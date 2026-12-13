@@ -8,7 +8,7 @@ use super::{
 use crate::semantics::library::{CheckedMembers, MemberDeclaration, MemberId, TypeDefinition};
 use crate::{
     Cursor,
-    semantics::{Type, TypeId, TypeTarget},
+    semantics::{Binding, BindingBody, Type, TypeId, TypeTarget, ValueId},
     syntax,
 };
 
@@ -96,11 +96,14 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .iter()
                     .all(|parameter| parameter.item.ty.is_some()) =>
             {
-                self.type_scope()
-                    .constructor_annotations(*body)?
-                    .into_iter()
-                    .map(|ty| ty.expect("each parameter has an annotation"))
-                    .collect()
+                super::TypeScope {
+                    scope: self.type_scopes[owner.0],
+                    ..self.type_scope()
+                }
+                .constructor_annotations(*body)?
+                .into_iter()
+                .map(|ty| ty.expect("each parameter has an annotation"))
+                .collect()
             }
             _ => {
                 self.check_type_definition(owner, cursor)?;
@@ -195,11 +198,15 @@ impl<'a, 's> TypeChecker<'a, 's> {
             Some(types) => types.iter().cloned().map(Some).collect(),
             None => self.type_scope().constructor_annotations(body)?,
         };
-        let (_, bindings) = self.check_parameter_scope(
+        let (defaults, bindings) = self.check_parameter_scope(
             body.constructor,
             &parameters,
             &mut parameter_types,
-            |checker| checker.with_local_bindings(body.bindings, |_| Ok(())),
+            |checker| {
+                let defaults = checker.check_parameter_defaults(&parameters)?;
+                let ((), bindings) = checker.with_local_bindings(body.bindings, |_| Ok(()))?;
+                Ok((defaults, bindings))
+            },
         )?;
         let members = body
             .bindings
@@ -211,7 +218,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 ty: binding.expr.ty.clone(),
             })
             .collect();
-        let parameters = parameters
+        let parameters: Vec<_> = parameters
             .into_iter()
             .zip(
                 parameter_types
@@ -219,6 +226,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .map(|ty| ty.expect("each constructor parameter has a type")),
             )
             .collect();
+        self.save_default_functions(body.name.as_str(), &parameters, defaults);
         Ok(CheckedMembers {
             native_constructor: None,
             members,
@@ -227,6 +235,66 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 bindings,
             }),
         })
+    }
+
+    pub(super) fn check_parameter_defaults(
+        &mut self,
+        parameters: &[ValueId],
+    ) -> Result<Vec<(usize, TypedExpr)>, CheckError> {
+        let defaults: Vec<_> = parameters
+            .iter()
+            .copied()
+            .enumerate()
+            .filter_map(|(index, id)| {
+                self.value_targets
+                    .parameter_default(id)
+                    .map(|default| (index, id, default.expr))
+            })
+            .collect();
+        self.check_each(defaults, |checker, (index, id, default)| {
+            let expected = checker.local_types.get(&id).cloned();
+            checker
+                .check_expr(default, expected.as_ref(), None)
+                .map(|expr| (index, expr))
+        })
+    }
+
+    pub(super) fn save_default_functions(
+        &mut self,
+        name: &str,
+        parameters: &[(ValueId, Type)],
+        defaults: Vec<(usize, TypedExpr)>,
+    ) {
+        for (index, default) in defaults {
+            let (id, result) = &parameters[index];
+            let dependencies = &self
+                .value_targets
+                .parameter_default(*id)
+                .expect("a checked default was resolved")
+                .dependencies;
+            self.generated_defaults.insert(
+                self.default_functions[id],
+                Binding {
+                    name: format!("<default {} argument {}>", name, index + 1).into(),
+                    body: BindingBody::Definition(TypedExpr {
+                        ty: Type::Function {
+                            parameters: dependencies
+                                .iter()
+                                .map(|&position| parameters[position].1.clone())
+                                .collect(),
+                            result: Box::new(result.clone()),
+                        },
+                        kind: ExprKind::Lambda {
+                            parameters: dependencies
+                                .iter()
+                                .map(|&position| parameters[position].0)
+                                .collect(),
+                            body: Box::new(default),
+                        },
+                    }),
+                },
+            );
+        }
     }
 
     pub(super) fn infer_member(
@@ -278,7 +346,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 fixed: &member.owner_arguments,
                 inferred: &member.type_parameters,
             },
-            name,
+            name.into(),
             arguments,
             expected,
             cursor,

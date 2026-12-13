@@ -7,8 +7,8 @@ use super::definitions::unresolved_cycle;
 use super::generic::has_parameter;
 use super::members::constructed_type;
 use super::{
-    CheckError, MemberState, State, Type, TypeTarget, ValueId, collect_alternatives, is_assignable,
-    union_type,
+    CallArgument, CallArguments, CallSite, CheckError, MemberState, State, Type, TypeTarget,
+    ValueId, collect_alternatives, is_assignable, union_type,
 };
 use crate::semantics::TypeId;
 use crate::syntax::{Attributed, BindingDefinition, Expr, Identifier, Lambda, NameReference};
@@ -60,12 +60,12 @@ enum Operation<'expr> {
     Constructor(
         TypeId,
         &'expr [crate::syntax::TypeParameter],
-        &'expr NameReference,
+        CallSite<'expr>,
         bool,
     ),
     Definition {
         id: ValueId,
-        reference: &'expr NameReference,
+        reference: CallSite<'expr>,
         called: bool,
     },
     Projection(Projection),
@@ -81,7 +81,7 @@ enum Operation<'expr> {
         enclosing: usize,
     },
     Member(&'expr NameReference, bool),
-    Call(&'expr [Expr]),
+    Call(CallArguments<Vec<(usize, CallArgument<'expr>)>>),
 }
 
 #[derive(Clone)]
@@ -380,6 +380,12 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
             constraints.local_values.insert(id, term);
             constraints.scope_parameters.push(term);
         }
+        if constraints
+            .collect_parameter_defaults(self, parameters)
+            .is_none()
+        {
+            return constraints.dependency_error.take().map_or(Ok(None), Err);
+        }
         let collected = constraints.collect_bindings(self, body.bindings);
         if let Some(error) = constraints.dependency_error {
             return Err(error);
@@ -419,6 +425,9 @@ impl<'expr> Constraints<'expr> {
             Expr::Name(reference) => {
                 self.reference(context, reference, matches!(usage, ExprUse::Callee))
             }
+            Expr::Member { name, .. } if context.value_targets.get(&name.name).is_some() => {
+                self.reference(context, name, matches!(usage, ExprUse::Callee))
+            }
             Expr::Member { base, name } => {
                 let receiver = self.expression(context, base, ExprUse::Value)?;
                 let called = matches!(usage, ExprUse::Callee);
@@ -445,6 +454,14 @@ impl<'expr> Constraints<'expr> {
                         .insert(context.value_targets.local_id(&parameter.name), ty);
                     parameters.push(ty);
                 }
+                self.collect_parameter_defaults(
+                    context,
+                    lambda
+                        .parameters
+                        .iter()
+                        .map(|parameter| context.value_targets.local_id(&parameter.item.name))
+                        .collect::<Vec<_>>(),
+                )?;
                 let result = self.expression(context, &lambda.body, usage.for_result())?;
                 self.lambda_parameters
                     .insert(ptr::from_ref(lambda), parameters.clone());
@@ -452,7 +469,26 @@ impl<'expr> Constraints<'expr> {
             }
             Expr::Call { callee, arguments } => {
                 let callee = self.expression(context, callee, ExprUse::Callee)?;
-                self.call(context, callee, arguments)
+                self.call(context, callee, CallArguments::positional(arguments))
+            }
+            Expr::Tag(tag) => {
+                let tag = context
+                    .value_targets
+                    .tag(tag)
+                    .expect("the tag was resolved");
+                let site = CallSite {
+                    name: tag.name,
+                    type_arguments: None,
+                };
+                let callee = self.target_reference(context, tag.target, site, true)?;
+                self.call(
+                    context,
+                    callee,
+                    CallArguments {
+                        arity: tag.parameters.len(),
+                        supplied: tag.arguments.iter().copied(),
+                    },
+                )
             }
             Expr::Match {
                 arguments,
@@ -472,8 +508,28 @@ impl<'expr> Constraints<'expr> {
                 });
                 Some(expected)
             }
+            Expr::Literal(_) => Some(self.term(Term::Variable)),
             _ => None,
         }
+    }
+
+    fn collect_parameter_defaults(
+        &mut self,
+        context: &mut ConstraintContext<'expr, '_, '_>,
+        parameters: impl IntoIterator<Item = ValueId>,
+    ) -> Option<()> {
+        for id in parameters {
+            if let Some(default) = context.value_targets.parameter_default(id) {
+                let expected = self.local_values[&id];
+                let actual = self.expression(context, default.expr, ExprUse::Expected)?;
+                self.requirements.push(Requirement {
+                    actual,
+                    expected,
+                    expression: Some(ptr::from_ref(default.expr)),
+                });
+            }
+        }
+        Some(())
     }
 
     fn collect_bindings(
@@ -571,7 +627,7 @@ impl<'expr> Constraints<'expr> {
             let result = match &mut pending.operation {
                 Operation::Constructor(owner, parameters, reference, called) => {
                     if self.constructor_ready(context, *owner) {
-                        Some(self.constructor(context, *owner, parameters, reference, *called)?)
+                        Some(self.constructor(context, *owner, parameters, *reference, *called)?)
                     } else {
                         None
                     }
@@ -580,7 +636,7 @@ impl<'expr> Constraints<'expr> {
                     id,
                     reference,
                     called,
-                } => self.definition_reference(context, *id, reference, *called)?,
+                } => self.definition_reference(context, *id, *reference, *called)?,
                 Operation::Projection(source) => {
                     self.resolve_projection(context, *source, pending.result)?
                 }
@@ -700,7 +756,14 @@ impl<'expr> Constraints<'expr> {
                         None
                     } else {
                         let actual = actual.to_vec();
-                        Some(self.apply_call(callee, &actual, arguments)?)
+                        Some(self.apply_call(
+                            callee,
+                            &actual,
+                            CallArguments {
+                                arity: arguments.arity,
+                                supplied: arguments.supplied.iter().copied(),
+                            },
+                        )?)
                     }
                 }
             };
@@ -728,7 +791,7 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         context: &mut ConstraintContext<'expr, '_, '_>,
         id: ValueId,
-        reference: &'expr NameReference,
+        reference: CallSite<'expr>,
         called: bool,
     ) -> Option<Option<TermId>> {
         let (enclosing, count, known) = if let Some(scheme) = self.local_schemes.get(&id) {
@@ -764,18 +827,18 @@ impl<'expr> Constraints<'expr> {
                 .map(Some);
         }
         let root = root.expect("the definition has published a partial signature");
-        let explicit = self.reference_arguments(context, reference, count, called)?;
+        let explicit = self.call_type_arguments(context, reference, count, called)?;
         let source = DefinitionTerm {
             binding: id,
             term: root,
         };
-        self.project_reference(reference, source, fixed, &explicit)
+        self.project_reference(reference.name, source, fixed, &explicit)
             .map(Some)
     }
 
     fn project_reference(
         &mut self,
-        reference: &NameReference,
+        name: &Identifier,
         source: DefinitionTerm,
         fixed: Vec<TermId>,
         explicit: &[Option<Type>],
@@ -788,8 +851,7 @@ impl<'expr> Constraints<'expr> {
             self.projection_arguments
                 .push(fixed.into_iter().chain(supplied.iter().copied()).collect());
             if !supplied.is_empty() {
-                self.applications
-                    .insert(ptr::from_ref(&reference.name), supplied);
+                self.applications.insert(ptr::from_ref(name), supplied);
             }
             Some(index)
         };
@@ -949,16 +1011,26 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         context: &mut ConstraintContext<'expr, '_, '_>,
         callee: TermId,
-        arguments: &'expr [Expr],
+        arguments: CallArguments<impl Iterator<Item = (usize, CallArgument<'expr>)> + Clone>,
     ) -> Option<TermId> {
         let actual = arguments
-            .iter()
-            .map(|argument| self.expression(context, argument, ExprUse::Expected))
+            .supplied
+            .clone()
+            .map(|(_, argument)| match argument {
+                CallArgument::Expr(expr) => self.expression(context, expr, ExprUse::Expected),
+                CallArgument::Array(items) => self.array(context, items, ExprUse::Expected),
+            })
             .collect::<Option<Vec<_>>>()?;
         let callee = self.representative(callee);
         if self.awaiting_type(callee) {
             let dependencies = std::iter::once(callee).chain(actual).collect();
-            return Some(self.defer(dependencies, Operation::Call(arguments)));
+            return Some(self.defer(
+                dependencies,
+                Operation::Call(CallArguments {
+                    arity: arguments.arity,
+                    supplied: arguments.supplied.collect(),
+                }),
+            ));
         }
         self.apply_call(callee, &actual, arguments)
     }
@@ -967,24 +1039,32 @@ impl<'expr> Constraints<'expr> {
         &mut self,
         callee: TermId,
         actual: &[TermId],
-        arguments: &[Expr],
+        arguments: CallArguments<impl Iterator<Item = (usize, CallArgument<'expr>)>>,
     ) -> Option<TermId> {
         if let Term::Function(parameters, result) = &self.terms[callee] {
-            if parameters.len() != actual.len() {
+            if parameters.len() != arguments.arity {
                 return None;
             }
-            self.requirements
-                .extend(arguments.iter().zip(actual).zip(parameters).map(
-                    |((expr, &actual), &expected)| Requirement {
-                        actual,
-                        expected,
-                        expression: Some(ptr::from_ref(expr)),
+            self.requirements.extend(arguments.supplied.zip(actual).map(
+                |((index, argument), &actual)| Requirement {
+                    actual,
+                    expected: parameters[index],
+                    expression: match argument {
+                        CallArgument::Expr(expr) => Some(ptr::from_ref(expr)),
+                        CallArgument::Array(_) => None,
                     },
-                ));
+                },
+            ));
             return Some(*result);
         }
         let result = self.term(Term::Variable);
-        let callable = self.term(Term::Function(actual.to_vec(), result));
+        let mut parameters = Vec::with_capacity(arguments.arity);
+        for ((index, _), &actual) in arguments.supplied.zip(actual) {
+            parameters.resize_with(index, || self.term(Term::Variable));
+            parameters.push(actual);
+        }
+        parameters.resize_with(arguments.arity, || self.term(Term::Variable));
+        let callable = self.term(Term::Function(parameters, result));
         self.equalities.push((callee, callable));
         Some(result)
     }
@@ -1157,30 +1237,34 @@ impl<'expr> Constraints<'expr> {
         reference: &'expr NameReference,
         called: bool,
     ) -> Option<TermId> {
-        let id = match context
+        let target = context
             .value_targets
             .get(&reference.name)
-            .expect("the value name was resolved")
-        {
+            .expect("the value name was resolved");
+        self.target_reference(context, target, reference.into(), called)
+    }
+
+    fn target_reference(
+        &mut self,
+        context: &mut ConstraintContext<'expr, '_, '_>,
+        target: ValueTarget<'expr>,
+        reference: CallSite<'expr>,
+        called: bool,
+    ) -> Option<TermId> {
+        let id = match target {
             ValueTarget::Binding(id) => id,
             ValueTarget::Constructor(owner, parameters) => {
-                if self.constructor_ready(context, owner) {
-                    return self.constructor(context, owner, parameters, reference, called);
-                }
-                return Some(self.defer(
-                    vec![],
-                    Operation::Constructor(owner, parameters, reference, called),
-                ));
+                return self.constructor_reference(context, owner, parameters, reference, called);
             }
         };
         if let Some(scheme) = self.local_schemes.get(&id).cloned() {
-            self.reference_arguments(context, reference, scheme.parameters, called)?;
+            self.call_type_arguments(context, reference, scheme.parameters, called)?;
             if !self
                 .local_references
                 .iter()
                 .any(|&(target, _)| target == id)
             {
-                self.local_references.push((id, &reference.name));
+                self.local_references.push((id, reference.name));
             }
             return Some(self.defer(
                 vec![],
@@ -1259,12 +1343,30 @@ impl<'expr> Constraints<'expr> {
             }
     }
 
+    fn constructor_reference(
+        &mut self,
+        context: &mut ConstraintContext<'expr, '_, '_>,
+        owner: TypeId,
+        parameters: &'expr [crate::syntax::TypeParameter],
+        site: CallSite<'expr>,
+        called: bool,
+    ) -> Option<TermId> {
+        if self.constructor_ready(context, owner) {
+            self.constructor(context, owner, parameters, site, called)
+        } else {
+            Some(self.defer(
+                vec![],
+                Operation::Constructor(owner, parameters, site, called),
+            ))
+        }
+    }
+
     fn constructor(
         &mut self,
         context: &mut ConstraintContext<'expr, '_, '_>,
         owner: TypeId,
         parameters: &[crate::syntax::TypeParameter],
-        reference: &NameReference,
+        site: CallSite<'_>,
         called: bool,
     ) -> Option<TermId> {
         if parameters
@@ -1274,20 +1376,12 @@ impl<'expr> Constraints<'expr> {
             return None;
         }
         context.record_type_dependency(owner);
+        let explicit = self.call_type_arguments(context, site, parameters.len(), called)?;
         if let Some(source) = self.published_constructor(context, owner) {
-            let explicit =
-                self.reference_arguments(context, reference, parameters.len(), called)?;
-            return self.project_reference(reference, source, vec![], &explicit);
+            return self.project_reference(site.name, source, vec![], &explicit);
         }
         let signature = context.known_constructor(owner, parameters.len())?;
-        self.reference_type(
-            context,
-            reference,
-            &signature,
-            vec![],
-            parameters.len(),
-            called,
-        )
+        self.instantiate(ptr::from_ref(site.name), &signature, vec![], &explicit)
     }
 
     fn published_constructor(
@@ -1368,7 +1462,7 @@ impl<'expr> Constraints<'expr> {
             }
             context.record_type_dependency(owner);
             let explicit = self.reference_arguments(context, name, parameters.len(), called)?;
-            return self.project_reference(name, source, fixed, &explicit);
+            return self.project_reference(&name.name, source, fixed, &explicit);
         }
         context.record_type_dependency(owner);
         let declaration = context.known_member(owner, name.name.as_str())?;
@@ -1381,20 +1475,20 @@ impl<'expr> Constraints<'expr> {
         }
         let count = declaration.type_parameters.len();
         let ty = declaration.ty.clone();
-        self.reference_type(context, name, &ty, fixed, count, called)
+        self.reference_type(context, name.into(), &ty, fixed, count, called)
     }
 
     fn reference_type(
         &mut self,
         context: &ConstraintContext<'expr, '_, '_>,
-        reference: &NameReference,
+        reference: CallSite<'_>,
         signature: &Type,
         fixed: Vec<TermId>,
         count: usize,
         called: bool,
     ) -> Option<TermId> {
-        let explicit = self.reference_arguments(context, reference, count, called)?;
-        self.instantiate(ptr::from_ref(&reference.name), signature, fixed, &explicit)
+        let explicit = self.call_type_arguments(context, reference, count, called)?;
+        self.instantiate(ptr::from_ref(reference.name), signature, fixed, &explicit)
     }
 
     fn reference_arguments(
@@ -1404,13 +1498,23 @@ impl<'expr> Constraints<'expr> {
         count: usize,
         called: bool,
     ) -> Option<Vec<Option<Type>>> {
-        if count > 0 && reference.type_arguments.is_none() && !called {
+        self.call_type_arguments(context, reference.into(), count, called)
+    }
+
+    fn call_type_arguments(
+        &self,
+        context: &ConstraintContext<'expr, '_, '_>,
+        site: CallSite<'_>,
+        count: usize,
+        called: bool,
+    ) -> Option<Vec<Option<Type>>> {
+        if count > 0 && site.type_arguments.is_none() && !called {
             return None;
         }
         Some(
             context
                 .type_scope()
-                .explicit_type_arguments(reference, count, reference.name.cursor)
+                .explicit_type_arguments(site.name, site.type_arguments, count, site.name.cursor)
                 .ok()?
                 .unwrap_or_else(|| vec![None; count]),
         )

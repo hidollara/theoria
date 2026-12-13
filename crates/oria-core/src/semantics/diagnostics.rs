@@ -56,6 +56,13 @@ pub enum CheckError {
     CannotInferArrayElement {
         cursor: Option<Cursor>,
     },
+    CannotInferLiteralType {
+        cursor: Option<Cursor>,
+    },
+    LiteralParserRequired {
+        ty: String,
+        cursor: Option<Cursor>,
+    },
     CannotInferParameter {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -86,6 +93,7 @@ impl CheckError {
         matches!(
             self,
             Self::CannotInferArrayElement { .. }
+                | Self::CannotInferLiteralType { .. }
                 | Self::CannotInferParameter { .. }
                 | Self::CannotInferTypeArgument { .. }
         )
@@ -129,6 +137,12 @@ impl fmt::Display for CheckError {
             }
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")
+            }
+            Self::CannotInferLiteralType { .. } => {
+                f.write_str("cannot infer the type of a string literal")
+            }
+            Self::LiteralParserRequired { ty, .. } => {
+                write!(f, "type {ty} has no string literal parser")
             }
             Self::CannotInferParameter { name, .. } => {
                 write!(f, "cannot infer the type of parameter {name:?}")
@@ -180,6 +194,26 @@ impl From<ResolveError> for CheckError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    InvalidExport {
+        message: &'static str,
+        cursor: Option<Cursor>,
+    },
+    PrivateName {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    InvalidParse {
+        message: &'static str,
+        cursor: Option<Cursor>,
+    },
+    InvalidDefault {
+        message: &'static str,
+        cursor: Option<Cursor>,
+    },
+    InvalidTag {
+        message: String,
+        cursor: Option<Cursor>,
+    },
     DuplicateValue {
         name: Box<str>,
         cursor: Option<Cursor>,
@@ -221,6 +255,11 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::InvalidExport { message, .. } => f.write_str(message),
+            Self::PrivateName { name, .. } => write!(f, "name {name:?} is private"),
+            Self::InvalidParse { message, .. } => f.write_str(message),
+            Self::InvalidDefault { message, .. } => f.write_str(message),
+            Self::InvalidTag { message, .. } => f.write_str(message),
             Self::DuplicateValue { name, .. } => write!(f, "value {name:?} is already declared"),
             Self::UnknownValue { name, .. } => write!(f, "unknown value {name:?}"),
             Self::DuplicateType { name, .. } => write!(f, "type {name:?} is already declared"),
@@ -229,7 +268,7 @@ impl fmt::Display for ResolveError {
             Self::UnresolvedTypeArgument { .. } => {
                 f.write_str("cannot infer a type argument in a type annotation")
             }
-            Self::ModuleReference { .. } => f.write_str("module references are not supported yet"),
+            Self::ModuleReference { .. } => f.write_str("unresolved module reference"),
             Self::Unsupported { construct, .. } => {
                 write!(f, "{construct} are not supported yet")
             }

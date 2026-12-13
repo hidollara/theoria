@@ -1,7 +1,164 @@
 use super::{ResolveError, ValueTarget};
-use crate::semantics::{TypeDeclaration, TypeId, ValueId};
+use crate::semantics::{ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+pub(super) struct TaggedCallable<'a> {
+    pub(super) parameters: Vec<TagParameter<'a>>,
+    pub(super) children: Option<(usize, ChildShape)>,
+    pub(super) lambda: Option<&'a syntax::Lambda>,
+}
+
+pub(super) struct TagParameter<'a> {
+    pub(super) name: Option<&'a syntax::Identifier>,
+    pub(super) label: Option<&'a str>,
+    pub(super) has_default: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ChildShape {
+    Single,
+    Array,
+}
+
+impl ChildShape {
+    fn declared(mut ty: &syntax::Type) -> Self {
+        while let syntax::Type::Group(inner) = ty {
+            ty = inner;
+        }
+        match ty {
+            syntax::Type::Array(_) => Self::Array,
+            _ => Self::Single,
+        }
+    }
+}
+
+impl<'a> TaggedCallable<'a> {
+    fn named(
+        parameters: &'a [syntax::Attributed<syntax::Parameter>],
+    ) -> Result<Self, ResolveError> {
+        Self::new(parameters.iter().map(|parameter| {
+            (
+                Some(&parameter.item.name),
+                parameter.item.ty.as_ref(),
+                parameter.attributes.as_slice(),
+            )
+        }))
+    }
+
+    fn anonymous(parameters: &'a [syntax::Attributed<syntax::Type>]) -> Result<Self, ResolveError> {
+        Self::new(
+            parameters
+                .iter()
+                .map(|parameter| (None, Some(&parameter.item), parameter.attributes.as_slice())),
+        )
+    }
+
+    fn new(
+        parameters: impl Iterator<
+            Item = (
+                Option<&'a syntax::Identifier>,
+                Option<&'a syntax::Type>,
+                &'a [syntax::Attribute],
+            ),
+        >,
+    ) -> Result<Self, ResolveError> {
+        let mut seen = HashMap::new();
+        let mut slots = Vec::new();
+        let mut children = None;
+        for (index, (name, ty, attributes)) in parameters.enumerate() {
+            let has_default = attributes
+                .iter()
+                .any(|attr| attr.name.as_str() == "default");
+            let mut children_attributes = attributes
+                .iter()
+                .filter(|attr| attr.name.as_str() == "children");
+            if let Some(attr) = children_attributes.next() {
+                if attr.argument.is_some() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@children does not take an argument".into(),
+                        cursor: attr.name.cursor,
+                    });
+                }
+                if let Some(duplicate) = children_attributes.next() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "duplicate @children attribute".into(),
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                if children.is_some() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "a tag can have only one child parameter".into(),
+                        cursor: attr.name.cursor,
+                    });
+                }
+                if let Some(rename) = attributes.iter().find(|attr| attr.name.as_str() == "attr") {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@attr cannot name a @children parameter".into(),
+                        cursor: rename.name.cursor,
+                    });
+                }
+                let Some(ty) = ty else {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@children requires a type annotation".into(),
+                        cursor: attr.name.cursor,
+                    });
+                };
+                children = Some((index, ChildShape::declared(ty)));
+                slots.push(TagParameter {
+                    name,
+                    label: None,
+                    has_default,
+                });
+                continue;
+            }
+            let mut attributes = attributes
+                .iter()
+                .filter(|attr| attr.name.as_str() == "attr");
+            let label = if let Some(attr) = attributes.next() {
+                if let Some(duplicate) = attributes.next() {
+                    return Err(ResolveError::InvalidTag {
+                        message: "duplicate @attr attribute".into(),
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                let Some(syntax::AttributeArg::Identifier(label)) = &attr.argument else {
+                    return Err(ResolveError::InvalidTag {
+                        message: "@attr requires a tag argument name written as @attr(name)".into(),
+                        cursor: attr.name.cursor,
+                    });
+                };
+                label
+            } else {
+                name.ok_or_else(|| ResolveError::InvalidTag {
+                    message: "an unnamed tag function parameter requires @attr(name) or @children"
+                        .into(),
+                    cursor: None,
+                })?
+            };
+            let parameter_name = name.map(syntax::Identifier::as_str);
+            if seen
+                .insert(label.as_str(), parameter_name)
+                .is_some_and(|previous| parameter_name.is_none() || previous != parameter_name)
+            {
+                return Err(ResolveError::InvalidTag {
+                    message: format!("duplicate tag parameter name {:?}", label.as_str()),
+                    cursor: label.cursor,
+                });
+            }
+            slots.push(TagParameter {
+                name,
+                label: Some(label.as_str()),
+                has_default,
+            });
+        }
+        Ok(Self {
+            parameters: slots,
+            children,
+            lambda: None,
+        })
+    }
+}
 
 #[derive(Default)]
 pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
@@ -10,9 +167,40 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) type_errors: HashMap<&'a str, ResolveError>,
     pub(super) value_errors: HashMap<&'a str, ResolveError>,
     pub(super) module_errors: HashMap<&'a str, ResolveError>,
+    pub(super) tags: HashMap<&'a str, Result<TaggedCallable<'a>, ResolveError>>,
+    pub(super) modules: HashMap<&'a str, ModuleScope<'a>>,
+    exported_types: HashSet<&'a str>,
+    exported_values: HashSet<&'a str>,
+    exported_modules: HashSet<&'a str>,
 }
 
 impl<'a> ModuleScope<'a> {
+    pub(in crate::semantics::analyzer) fn exports(&self) -> Exports {
+        Exports {
+            types: self
+                .exported_types
+                .iter()
+                .map(|&name| (name.into(), self.types[name]))
+                .collect(),
+            values: self
+                .exported_values
+                .iter()
+                .map(|&name| {
+                    let value = match self.values[name] {
+                        ValueTarget::Binding(id) => ExportedValue::Binding(id),
+                        ValueTarget::Constructor(id, _) => ExportedValue::Constructor(id),
+                    };
+                    (name.into(), value)
+                })
+                .collect(),
+            modules: self
+                .exported_modules
+                .iter()
+                .map(|&name| (name.into(), self.modules[name].exports()))
+                .collect(),
+        }
+    }
+
     pub(super) fn collect_names(
         module: &'a syntax::Module,
         declarations: &mut Vec<TypeDeclaration>,
@@ -21,7 +209,140 @@ impl<'a> ModuleScope<'a> {
     ) -> Self {
         let mut scope = Self::collect_type_names(module, declarations, errors);
         scope.register_values(module, next_id, errors);
+        for item in &module.items {
+            let name = match &item.item {
+                syntax::ModuleItem::Binding { name, .. }
+                | syntax::ModuleItem::TypeDeclaration { name, .. }
+                | syntax::ModuleItem::TypeDefinition { name, .. }
+                | syntax::ModuleItem::Module { name, .. } => name,
+                _ => continue,
+            };
+            let mut attributes = item
+                .attributes
+                .iter()
+                .filter(|attr| attr.name.as_str() == "export");
+            if let Some(attr) = attributes.next() {
+                if attr.argument.is_some() {
+                    errors.push(ResolveError::InvalidExport {
+                        message: "@export does not take an argument",
+                        cursor: attr.name.cursor,
+                    });
+                }
+                if let Some(duplicate) = attributes.next() {
+                    errors.push(ResolveError::InvalidExport {
+                        message: "duplicate @export attribute",
+                        cursor: duplicate.name.cursor,
+                    });
+                }
+                match &item.item {
+                    syntax::ModuleItem::Binding { .. } => {
+                        scope.exported_values.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::Module { .. } => {
+                        scope.exported_modules.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::TypeDefinition { .. }
+                    | syntax::ModuleItem::TypeDeclaration {
+                        constructor: Some(_),
+                        ..
+                    } => {
+                        scope.exported_types.insert(name.as_str());
+                        scope.exported_values.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::TypeDeclaration {
+                        constructor: None, ..
+                    } => {
+                        scope.exported_types.insert(name.as_str());
+                    }
+                    _ => unreachable!("only module, value and type names are collected here"),
+                }
+            }
+            if let syntax::ModuleItem::Module { body, .. } = &item.item {
+                if scope.modules.contains_key(name.as_str())
+                    || scope.values.contains_key(name.as_str())
+                    || scope.module_errors.contains_key(name.as_str())
+                {
+                    errors.push(ResolveError::DuplicateValue {
+                        name: name.as_str().into(),
+                        cursor: name.cursor,
+                    });
+                    continue;
+                }
+                let child = Self::collect_names(body, declarations, next_id, errors);
+                scope.modules.insert(name.as_str(), child);
+            }
+        }
         scope
+    }
+
+    pub(in crate::semantics::analyzer) fn definition_scopes(
+        &self,
+        types: usize,
+        values: usize,
+    ) -> (Vec<&Self>, Vec<&Self>) {
+        let mut type_scopes = vec![self; types];
+        let mut value_scopes = vec![self; values];
+        self.assign_definition_scopes(&mut type_scopes, &mut value_scopes);
+        (type_scopes, value_scopes)
+    }
+
+    fn assign_definition_scopes<'s>(
+        &'s self,
+        type_scopes: &mut [&'s Self],
+        value_scopes: &mut [&'s Self],
+    ) {
+        for id in self.types.values() {
+            type_scopes[id.0] = self;
+        }
+        for target in self.values.values() {
+            if let ValueTarget::Binding(id) = target {
+                value_scopes[id.0] = self;
+            }
+        }
+        for module in self.modules.values() {
+            module.assign_definition_scopes(type_scopes, value_scopes);
+        }
+    }
+
+    pub(super) fn module_path(&self, path: &[syntax::Identifier]) -> Result<&Self, ResolveError> {
+        let mut scope = self;
+        for (index, name) in path.iter().enumerate() {
+            if let Some(error) = scope.module_errors.get(name.as_str()) {
+                return Err(error.clone());
+            }
+            let child = scope
+                .modules
+                .get(name.as_str())
+                .ok_or(ResolveError::ModuleReference {
+                    cursor: name.cursor,
+                })?;
+            if index != 0 {
+                scope.require_module_export(name)?;
+            }
+            scope = child;
+        }
+        Ok(scope)
+    }
+
+    pub(super) fn require_module_export(
+        &self,
+        name: &syntax::Identifier,
+    ) -> Result<(), ResolveError> {
+        require_export(&self.exported_modules, name)
+    }
+
+    pub(super) fn require_value_export(
+        &self,
+        name: &syntax::Identifier,
+    ) -> Result<(), ResolveError> {
+        require_export(&self.exported_values, name)
+    }
+
+    pub(super) fn require_type_export(
+        &self,
+        name: &syntax::Identifier,
+    ) -> Result<(), ResolveError> {
+        require_export(&self.exported_types, name)
     }
 
     fn register_values(
@@ -31,6 +352,7 @@ impl<'a> ModuleScope<'a> {
         errors: &mut Vec<ResolveError>,
     ) {
         for item in &module.items {
+            self.register_tag(item, errors);
             let (name, target) = match &item.item {
                 syntax::ModuleItem::Binding { name, .. } => {
                     let target = ValueTarget::Binding(ValueId(*next_id));
@@ -82,6 +404,62 @@ impl<'a> ModuleScope<'a> {
         }
     }
 
+    fn register_tag(
+        &mut self,
+        item: &'a syntax::Attributed<syntax::ModuleItem>,
+        errors: &mut Vec<ResolveError>,
+    ) {
+        let name = match &item.item {
+            syntax::ModuleItem::TypeDefinition { name, .. }
+            | syntax::ModuleItem::TypeDeclaration { name, .. } => {
+                if self.type_errors.contains_key(name.as_str()) {
+                    return;
+                }
+                name
+            }
+            syntax::ModuleItem::Binding { name, .. } => name,
+            _ => return,
+        };
+        let mut attributes = item
+            .attributes
+            .iter()
+            .filter(|attr| attr.name.as_str() == "tag");
+        let Some(attr) = attributes.next() else {
+            return;
+        };
+        let result = if attr.argument.is_some() {
+            Err(ResolveError::InvalidTag {
+                message: "@tag does not take an argument".into(),
+                cursor: attr.name.cursor,
+            })
+        } else if let Some(duplicate) = attributes.next() {
+            Err(ResolveError::InvalidTag {
+                message: "duplicate @tag attribute".into(),
+                cursor: duplicate.name.cursor,
+            })
+        } else {
+            match &item.item {
+                syntax::ModuleItem::TypeDefinition { constructor, .. } => {
+                    TaggedCallable::named(constructor)
+                }
+                syntax::ModuleItem::TypeDeclaration {
+                    constructor: Some(parameters),
+                    ..
+                } if parameters.is_empty() => TaggedCallable::named(&[]),
+                syntax::ModuleItem::Binding { body, .. } => tagged_function(body, name),
+                _ => Err(ResolveError::InvalidTag {
+                    message: "@tag requires a constructor with named parameters or no parameters"
+                        .into(),
+                    cursor: attr.name.cursor,
+                }),
+            }
+        };
+        if let Err(error) = &result {
+            errors.push(error.clone());
+        }
+        self.tags.entry(name.as_str()).or_insert(result);
+    }
+
     pub(super) fn collect_type_names(
         module: &'a syntax::Module,
         declarations: &mut Vec<TypeDeclaration>,
@@ -112,14 +490,34 @@ impl<'a> ModuleScope<'a> {
                         continue;
                     };
                     entry.insert(TypeId(declarations.len()));
+                    let mut parsers = item
+                        .attributes
+                        .iter()
+                        .filter(|attribute| attribute.name.as_str() == "parse");
+                    let parser = parsers.next();
+                    if let Some(attribute) = parser {
+                        if attribute.argument.is_some() {
+                            errors.push(ResolveError::InvalidParse {
+                                message: "@parse does not take an argument",
+                                cursor: attribute.name.cursor,
+                            });
+                        }
+                        if let Some(duplicate) = parsers.next() {
+                            errors.push(ResolveError::InvalidParse {
+                                message: "duplicate @parse attribute",
+                                cursor: duplicate.name.cursor,
+                            });
+                        }
+                    }
                     declarations.push(TypeDeclaration {
                         name: name.as_str().into(),
                         parameter_count: parameters.as_deref().unwrap_or_default().len(),
+                        has_literal_parser: parser.is_some(),
                     });
                     continue;
                 }
-                syntax::ModuleItem::Module { name, .. }
-                | syntax::ModuleItem::ExternalModule { name } => {
+                syntax::ModuleItem::Module { .. } => continue,
+                syntax::ModuleItem::ExternalModule { name } => {
                     let error = ResolveError::Unsupported {
                         construct: "module declarations",
                         cursor: name.cursor,
@@ -147,4 +545,82 @@ impl<'a> ModuleScope<'a> {
         }
         scope
     }
+}
+
+fn require_export(exports: &HashSet<&str>, name: &syntax::Identifier) -> Result<(), ResolveError> {
+    if exports.contains(name.as_str()) {
+        Ok(())
+    } else {
+        Err(ResolveError::PrivateName {
+            name: name.as_str().into(),
+            cursor: name.cursor,
+        })
+    }
+}
+
+fn tagged_function<'a>(
+    body: &'a syntax::BindingBody,
+    name: &syntax::Identifier,
+) -> Result<TaggedCallable<'a>, ResolveError> {
+    let result = match body {
+        syntax::BindingBody::Declaration(ty) => {
+            let mut ty = ty;
+            while let syntax::Type::Group(inner) = ty {
+                ty = inner;
+            }
+            match ty {
+                syntax::Type::Function { parameters, .. } => {
+                    Some(TaggedCallable::anonymous(parameters))
+                }
+                _ => None,
+            }
+        }
+        syntax::BindingBody::Definition(expr) => {
+            let mut expr = expr;
+            loop {
+                match expr {
+                    syntax::Expr::Body(body) => expr = &body.result,
+                    syntax::Expr::Ascribed { expr: inner, .. } => expr = inner,
+                    syntax::Expr::Lambda(lambda) => {
+                        break Some(TaggedCallable::named(&lambda.parameters).map(
+                            |mut signature| {
+                                signature.lambda = Some(lambda);
+                                signature
+                            },
+                        ));
+                    }
+                    _ => break None,
+                }
+            }
+        }
+    };
+    let result = result.ok_or_else(|| ResolveError::InvalidTag {
+        message: "@tag requires a function type declaration or a lambda definition".into(),
+        cursor: name.cursor,
+    })?;
+    result
+        .and_then(|signature| {
+            if signature.lambda.is_none()
+                && signature
+                    .parameters
+                    .iter()
+                    .any(|parameter| parameter.has_default)
+            {
+                return Err(ResolveError::Unsupported {
+                    construct: "defaults on type-only tag function declarations",
+                    cursor: name.cursor,
+                });
+            }
+            Ok(signature)
+        })
+        .map_err(|error| match error {
+            ResolveError::InvalidTag {
+                message,
+                cursor: None,
+            } => ResolveError::InvalidTag {
+                message,
+                cursor: name.cursor,
+            },
+            error => error,
+        })
 }

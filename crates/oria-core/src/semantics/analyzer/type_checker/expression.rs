@@ -1,12 +1,12 @@
 use super::super::name_resolver::ValueTarget;
 use super::constraints::BindingSolution;
 use super::definitions::DefinitionResult;
-use super::generic::CallTypeParameters;
+use super::generic::{CallTypeParameters, InstantiatedCall};
 use super::{
-    BindingEntry, CheckError, Definition, ExprKind, LocalBinding, State, TypeChecker, TypedExpr,
-    collect_alternatives, is_assignable, same_type,
+    BindingEntry, CallArgument, CallArguments, CallSite, CheckError, Definition, ExprKind,
+    LocalBinding, State, TypeChecker, TypedExpr, collect_alternatives, is_assignable, same_type,
 };
-use crate::semantics::{Type, ValueId};
+use crate::semantics::{Type, TypeTarget, ValueId};
 use crate::{Cursor, syntax};
 use std::ptr;
 
@@ -277,7 +277,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                                     fixed: &[],
                                     inferred: parameters,
                                 },
-                                name,
+                                name.into(),
                                 arguments,
                                 expected,
                                 cursor,
@@ -319,21 +319,157 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     },
                 }
             }
-            syntax::Expr::Tag(_) => {
-                return Err(CheckError::Unsupported {
-                    construct: "tag expressions",
-                    cursor,
-                });
-            }
-            syntax::Expr::Literal(_) => {
-                return Err(CheckError::Unsupported {
-                    construct: "string literals",
-                    cursor,
-                });
+            syntax::Expr::Tag(tag) => self.infer_tag(tag, expected, cursor)?,
+            syntax::Expr::Literal(text) => {
+                let ty = expected.ok_or(CheckError::CannotInferLiteralType { cursor })?;
+                if !matches!(
+                    ty,
+                    Type::Named { target: TypeTarget::Declaration(id), .. }
+                        if self.declarations[id.0].has_literal_parser
+                ) {
+                    return Err(CheckError::LiteralParserRequired {
+                        ty: self.describe(ty),
+                        cursor,
+                    });
+                }
+                TypedExpr {
+                    ty: ty.clone(),
+                    kind: ExprKind::ParseLiteral(text.clone()),
+                }
             }
         };
         self.check_expected(&actual.ty, expected, cursor)?;
         Ok(actual)
+    }
+
+    fn infer_tag(
+        &mut self,
+        tag: &syntax::Tag,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        let tag = self.value_targets.tag(tag).expect("the tag was resolved");
+        let site = CallSite {
+            name: tag.name,
+            type_arguments: None,
+        };
+        let parameters = tag.parameters.clone();
+        let arity = parameters.len();
+        let supplied = tag.arguments.clone();
+        let (target, type_parameters) = match tag.target {
+            ValueTarget::Constructor(owner, parameters) => {
+                (self.constructor(owner, parameters, cursor)?, parameters)
+            }
+            ValueTarget::Binding(id) => {
+                let (callee, parameters, _) = self.generic_reference(id, cursor)?;
+                (callee, parameters)
+            }
+        };
+        let call = self.instantiate_call(
+            target,
+            CallTypeParameters {
+                fixed: &[],
+                inferred: type_parameters,
+            },
+            site,
+            CallArguments {
+                arity,
+                supplied: supplied.iter().copied(),
+            },
+            expected,
+            cursor,
+        )?;
+        if supplied.len() == arity {
+            return Ok(call.into_expr());
+        }
+        let InstantiatedCall {
+            callee,
+            type_arguments,
+            arguments,
+            result,
+        } = call;
+        let Type::Function {
+            parameters: parameter_types,
+            ..
+        } = &callee.ty
+        else {
+            unreachable!("a checked tag has a function type");
+        };
+        let mut values: Vec<_> = (0..arity).map(|_| None).collect();
+        for ((index, _), argument) in supplied.into_iter().zip(arguments) {
+            values[index] = Some(argument);
+        }
+        // Defaults may reference any argument binding, including a later one.
+        let locals: Vec<_> = values
+            .iter()
+            .zip(parameter_types)
+            .map(|(value, parameter_type)| {
+                let id = ValueId(self.next_value_id);
+                self.next_value_id += 1;
+                (
+                    id,
+                    value
+                        .as_ref()
+                        .map_or_else(|| parameter_type.clone(), |expr| expr.ty.clone()),
+                )
+            })
+            .collect();
+        let mut bindings = Vec::with_capacity(arity);
+        for (index, (parameter, value)) in parameters.iter().zip(values).enumerate() {
+            let expr = if let Some(value) = value {
+                value
+            } else {
+                let parameter_id =
+                    self.local_id(parameter.expect("a defaulted parameter has a name"));
+                let helper = self.default_functions[&parameter_id];
+                let dependencies = &self
+                    .value_targets
+                    .parameter_default(parameter_id)
+                    .expect("an omitted argument has a default")
+                    .dependencies;
+                let ty = parameter_types[index].clone();
+                TypedExpr {
+                    ty: ty.clone(),
+                    kind: ExprKind::Call {
+                        callee: Box::new(TypedExpr {
+                            ty: Type::Function {
+                                parameters: dependencies
+                                    .iter()
+                                    .map(|&position| parameter_types[position].clone())
+                                    .collect(),
+                                result: Box::new(ty),
+                            },
+                            kind: ExprKind::Reference(helper),
+                        }),
+                        type_arguments: type_arguments.clone(),
+                        arguments: dependencies
+                            .iter()
+                            .map(|&position| local_reference(&locals[position]))
+                            .collect(),
+                    },
+                }
+            };
+            bindings.push(LocalBinding {
+                id: locals[index].0,
+                expr,
+            });
+        }
+        let arguments = locals.iter().map(local_reference).collect();
+        Ok(TypedExpr {
+            ty: result.clone(),
+            kind: ExprKind::Body {
+                result: Box::new(
+                    InstantiatedCall {
+                        callee,
+                        type_arguments,
+                        arguments,
+                        result,
+                    }
+                    .into_expr(),
+                ),
+                bindings,
+            },
+        })
     }
 
     fn check_expected(
@@ -586,19 +722,32 @@ impl<'a, 's> TypeChecker<'a, 's> {
             .iter()
             .map(|parameter| self.local_id(&parameter.item.name))
             .collect();
-        let body = self.check_parameter_scope(
+        let (defaults, body) = self.check_parameter_scope(
             &lambda.parameters,
             &parameters,
             &mut parameter_types,
-            |checker| checker.check_expr(&lambda.body, expected_result, cursor),
+            |checker| {
+                let defaults = checker.check_parameter_defaults(&parameters)?;
+                let body = checker.check_expr(&lambda.body, expected_result, cursor)?;
+                Ok((defaults, body))
+            },
         )?;
+        let parameter_types: Vec<_> = parameter_types
+            .into_iter()
+            .map(|ty| ty.expect("each lambda parameter has a type"))
+            .collect();
+        if !defaults.is_empty() {
+            let arguments: Vec<_> = parameters
+                .iter()
+                .copied()
+                .zip(parameter_types.iter().cloned())
+                .collect();
+            self.save_default_functions("tag function", &arguments, defaults);
+        }
         let result = expected_result.unwrap_or(&body.ty).clone();
         Ok(TypedExpr {
             ty: Type::Function {
-                parameters: parameter_types
-                    .into_iter()
-                    .map(|ty| ty.expect("each lambda parameter has a type"))
-                    .collect(),
+                parameters: parameter_types,
                 result: Box::new(result),
             },
             kind: ExprKind::Lambda {
@@ -606,6 +755,22 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 body: Box::new(body),
             },
         })
+    }
+
+    pub(super) fn check_call_argument(
+        &mut self,
+        argument: CallArgument<'a>,
+        expected: Option<&Type>,
+        cursor: Option<Cursor>,
+    ) -> Result<TypedExpr, CheckError> {
+        match argument {
+            CallArgument::Expr(expr) => self.check_expr(expr, expected, cursor),
+            CallArgument::Array(items) => {
+                let array = self.infer_array(items, expected, cursor)?;
+                self.check_expected(&array.ty, expected, cursor)?;
+                Ok(array)
+            }
+        }
     }
 
     fn infer_array(
@@ -645,6 +810,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
             ty: Type::Array(Box::new(element)),
             kind: ExprKind::Array(items),
         })
+    }
+}
+
+fn local_reference((id, ty): &(ValueId, Type)) -> TypedExpr {
+    TypedExpr {
+        ty: ty.clone(),
+        kind: ExprKind::Reference(*id),
     }
 }
 

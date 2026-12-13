@@ -71,16 +71,17 @@ impl TypeScope<'_, '_, '_> {
     }
     pub(crate) fn explicit_type_arguments(
         &self,
-        reference: &syntax::NameReference,
+        name: &syntax::Identifier,
+        arguments: Option<&[syntax::TypeArgument]>,
         count: usize,
         cursor: Option<Cursor>,
     ) -> Result<Option<Vec<Option<Type>>>, ResolveError> {
-        let Some(explicit) = &reference.type_arguments else {
+        let Some(explicit) = arguments else {
             return Ok(None);
         };
         if explicit.len() != count {
             return Err(ResolveError::TypeArgumentCount {
-                name: reference.name.as_str().into(),
+                name: name.as_str().into(),
                 expected: count,
                 actual: explicit.len(),
                 cursor,
@@ -143,19 +144,20 @@ pub(super) fn resolve_type_with(
                 .as_slice()
                 .split_last()
                 .expect("a name has at least one identifier");
-            if let Some(first) = path.first() {
-                if let Some(error) = scope.module_errors.get(first.as_str()) {
-                    return Err(error.clone());
-                }
-                return Err(ResolveError::ModuleReference {
-                    cursor: first.cursor,
-                });
-            }
-            let (target, expected) = if let Some(index) = parameter(name.as_str()) {
+            let target_scope = scope.module_path(path)?;
+            let type_parameter = if path.is_empty() {
+                parameter(name.as_str())
+            } else {
+                None
+            };
+            let (target, expected) = if let Some(index) = type_parameter {
                 (TypeTarget::Parameter(index), 0)
-            } else if let Some(error) = scope.type_errors.get(name.as_str()) {
+            } else if let Some(error) = target_scope.type_errors.get(name.as_str()) {
                 return Err(error.clone());
-            } else if let Some(id) = scope.types.get(name.as_str()) {
+            } else if let Some(id) = target_scope.types.get(name.as_str()) {
+                if !path.is_empty() {
+                    target_scope.require_type_export(name)?;
+                }
                 (
                     TypeTarget::Declaration(*id),
                     declarations[id.0].parameter_count,
@@ -242,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn a_qualified_type_reports_an_unsupported_module_reference() {
+    fn a_qualified_type_reports_an_unresolved_module_reference() {
         let syntax = parse_from_str("value: ui.Width").unwrap();
         assert!(matches!(
             resolve_binding_types(&syntax),
@@ -258,7 +260,8 @@ mod tests {
             module.type_declaration(TypeId(1)),
             Some(&TypeDeclaration {
                 name: "Box".into(),
-                parameter_count: 1
+                parameter_count: 1,
+                has_literal_parser: false,
             })
         );
         assert_eq!(

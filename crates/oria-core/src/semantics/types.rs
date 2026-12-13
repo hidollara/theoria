@@ -1,4 +1,4 @@
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct TypeId(pub(super) usize);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,4 +26,5 @@ pub enum Type {
 pub struct TypeDeclaration {
     pub name: Box<str>,
     pub parameter_count: usize,
+    pub has_literal_parser: bool,
 }

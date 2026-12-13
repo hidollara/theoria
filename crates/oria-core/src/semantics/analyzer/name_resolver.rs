@@ -32,39 +32,53 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         &mut members,
         &mut errors,
     );
-    let mut value_targets = HashMap::new();
-    for member in members.iter_mut().flatten() {
+    let mut value_targets = ValueTargets::default();
+    let binding_count = bindings.len();
+    let (type_scopes, value_scopes) = scope.definition_scopes(declarations.len(), binding_count);
+    for (member, &scope) in members.iter_mut().zip(&type_scopes) {
+        let Some(member) = member else {
+            continue;
+        };
         let ResolvedType::Definition(body) = member else {
             continue;
         };
         if let Err(error) = resolve_type_body(
             body.constructor,
             body.bindings,
-            &scope,
+            scope,
             &mut next_id,
-            |name, target| {
-                value_targets.insert(ptr::from_ref(name), target);
-            },
+            &mut value_targets,
         ) {
             *member = ResolvedType::Failed(record_resolve_failure(&mut errors, error));
         }
     }
-    let binding_count = bindings.len();
     let mut dependencies = vec![Vec::new(); binding_count];
-    for (binding, dependencies) in bindings.iter_mut().zip(&mut dependencies) {
+    for ((binding, dependencies), &scope) in bindings
+        .iter_mut()
+        .zip(&mut dependencies)
+        .zip(&value_scopes)
+    {
         let ResolvedBindingBody::Definition(expr) = binding.body else {
             continue;
         };
-        if let Err(error) = resolve_definition(expr, &scope, &mut next_id, |name, target| {
-            value_targets.insert(ptr::from_ref(name), target);
-            if let ValueTarget::Binding(id) = target
-                && id.0 < binding_count
-                && !dependencies.contains(&id)
-            {
-                dependencies.push(id);
+        let tagged_lambda = scope
+            .tags
+            .get(binding.name.as_str())
+            .and_then(|signature| signature.as_ref().ok())
+            .and_then(|signature| signature.lambda);
+        match resolve_definition(expr, tagged_lambda, scope, &mut next_id, &mut value_targets) {
+            Ok(references) => {
+                for reference in references {
+                    let id = reference.target;
+                    if id.0 < binding_count && !dependencies.contains(&id) {
+                        dependencies.push(id);
+                    }
+                }
             }
-        }) {
-            binding.body = ResolvedBindingBody::Failed(record_resolve_failure(&mut errors, error));
+            Err(error) => {
+                binding.body =
+                    ResolvedBindingBody::Failed(record_resolve_failure(&mut errors, error))
+            }
         }
     }
     ResolvedModule {
@@ -72,7 +86,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         scope,
         bindings,
         members,
-        targets: ValueTargets(value_targets),
+        targets: value_targets,
         dependencies,
         constructor_ids_start: next_id,
         errors,
@@ -119,11 +133,47 @@ pub(crate) struct ResolvedModule<'a> {
     pub(crate) errors: Vec<ResolveError>,
 }
 
-pub(crate) struct ValueTargets<'a>(HashMap<*const syntax::Identifier, ValueTarget<'a>>);
+#[derive(Default)]
+pub(crate) struct ValueTargets<'a> {
+    names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
+    tags: HashMap<*const syntax::Tag, ResolvedTag<'a>>,
+    defaults: HashMap<ValueId, ResolvedDefault<'a>>,
+}
+
+pub(super) struct ResolvedDefault<'a> {
+    pub(super) expr: &'a syntax::Expr,
+    /// The referenced constructor parameter positions, in declaration order.
+    pub(super) dependencies: Vec<usize>,
+}
+
+pub(super) struct ResolvedTag<'a> {
+    pub(super) target: ValueTarget<'a>,
+    pub(super) name: &'a syntax::Identifier,
+    pub(super) parameters: Vec<Option<&'a syntax::Identifier>>,
+    pub(super) arguments: Vec<(usize, CallArgument<'a>)>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CallArgument<'a> {
+    Expr(&'a syntax::Expr),
+    Array(&'a [syntax::Expr]),
+}
 
 impl<'a> ValueTargets<'a> {
     pub(crate) fn get(&self, name: &syntax::Identifier) -> Option<ValueTarget<'a>> {
-        self.0.get(&ptr::from_ref(name)).copied()
+        self.names.get(&ptr::from_ref(name)).copied()
+    }
+
+    pub(super) fn tag(&self, tag: &syntax::Tag) -> Option<&ResolvedTag<'a>> {
+        self.tags.get(&ptr::from_ref(tag))
+    }
+
+    pub(super) fn parameter_default(&self, parameter: ValueId) -> Option<&ResolvedDefault<'a>> {
+        self.defaults.get(&parameter)
+    }
+
+    pub(super) fn parameters_with_defaults(&self) -> impl Iterator<Item = ValueId> + '_ {
+        self.defaults.keys().copied()
     }
 
     pub(crate) fn local_id(&self, name: &syntax::Identifier) -> ValueId {
@@ -242,6 +292,15 @@ fn resolve_module_items<'a>(
             _ => {}
         }
     }
+    let mut seen = HashSet::new();
+    for item in &module.items {
+        if let syntax::ModuleItem::Module { name, body } = &item.item
+            && let Some(child) = scope.modules.get(name.as_str())
+            && seen.insert(name.as_str())
+        {
+            resolve_module_items(body, child, declarations, bindings, members, errors);
+        }
+    }
 }
 
 fn skip_type_declaration(
@@ -268,6 +327,10 @@ fn record_resolve_failure(errors: &mut Vec<ResolveError>, error: ResolveError) -
         &error,
         ResolveError::DuplicateType { .. }
             | ResolveError::DuplicateValue { .. }
+            | ResolveError::InvalidTag {
+                cursor: Some(_),
+                ..
+            }
             | ResolveError::Unsupported { .. }
     ) && let Some(id) = errors.iter().position(|reported| reported == &error)
     {

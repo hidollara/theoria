@@ -1,11 +1,14 @@
 use super::{CheckWarning, Type, TypeDeclaration, TypeId, ValueId};
 use crate::{Cursor, syntax};
+use std::collections::HashMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Library {
     declarations: Vec<TypeDeclaration>,
     members: Vec<Option<CheckedMembers>>,
     pub bindings: Vec<Binding>,
+    generated_bindings: Vec<(ValueId, Binding)>,
+    exports: Exports,
     pub warnings: Vec<CheckWarning>,
 }
 
@@ -14,9 +17,14 @@ impl Library {
         declarations: Vec<TypeDeclaration>,
         members: Vec<Option<CheckedMembers>>,
         bindings: Vec<Binding>,
+        generated_bindings: Vec<(ValueId, Binding)>,
+        exports: Exports,
     ) -> Self {
         let mut warnings = Vec::new();
-        for binding in &bindings {
+        for binding in bindings
+            .iter()
+            .chain(generated_bindings.iter().map(|(_, binding)| binding))
+        {
             if let BindingBody::Definition(expr) = &binding.body {
                 expr.collect_warnings(&mut warnings);
             }
@@ -32,16 +40,28 @@ impl Library {
             declarations,
             members,
             bindings,
+            generated_bindings,
+            exports,
             warnings,
         }
     }
 
     pub fn binding(&self, id: ValueId) -> Option<&Binding> {
-        self.bindings.get(id.0)
+        self.bindings.get(id.0).or_else(|| {
+            let index = self
+                .generated_bindings
+                .binary_search_by_key(&id.0, |(id, _)| id.0)
+                .ok()?;
+            Some(&self.generated_bindings[index].1)
+        })
     }
 
     pub fn type_declaration(&self, id: TypeId) -> Option<&TypeDeclaration> {
         self.declarations.get(id.0)
+    }
+
+    pub fn exports(&self) -> &Exports {
+        &self.exports
     }
 
     pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
@@ -55,6 +75,33 @@ impl Library {
     pub fn type_definition(&self, id: TypeId) -> Option<&TypeDefinition> {
         self.members.get(id.0)?.as_ref()?.definition.as_ref()
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Exports {
+    pub(crate) types: HashMap<Box<str>, TypeId>,
+    pub(crate) values: HashMap<Box<str>, ExportedValue>,
+    pub(crate) modules: HashMap<Box<str>, Exports>,
+}
+
+impl Exports {
+    pub fn type_id(&self, name: &str) -> Option<TypeId> {
+        self.types.get(name).copied()
+    }
+
+    pub fn value(&self, name: &str) -> Option<ExportedValue> {
+        self.values.get(name).copied()
+    }
+
+    pub fn module(&self, name: &str) -> Option<&Self> {
+        self.modules.get(name)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExportedValue {
+    Binding(ValueId),
+    Constructor(TypeId),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -87,7 +134,7 @@ pub struct TypedExpr {
 impl TypedExpr {
     fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
         let children = match &self.kind {
-            ExprKind::Reference(_) | ExprKind::Constructor(_) => return,
+            ExprKind::Reference(_) | ExprKind::Constructor(_) | ExprKind::ParseLiteral(_) => return,
             ExprKind::Member { base: inner, .. }
             | ExprKind::Ascribed(inner)
             | ExprKind::Specialized { target: inner, .. }
@@ -141,6 +188,8 @@ pub struct LocalBinding {
 pub enum ExprKind {
     Reference(ValueId),
     Constructor(TypeId),
+    /// Decoded text to pass to the parser for the expression's type.
+    ParseLiteral(Box<str>),
     Specialized {
         target: Box<TypedExpr>,
         type_arguments: Vec<Type>,

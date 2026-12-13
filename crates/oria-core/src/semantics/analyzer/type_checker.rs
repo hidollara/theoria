@@ -11,8 +11,8 @@ use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 use self::members::{MemberState, TypeCandidates};
 use super::name_resolver::{
-    ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType, TypeScope,
-    ValueTargets,
+    CallArgument, ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType,
+    TypeScope, ValueTargets,
 };
 use crate::semantics::library::{
     Binding, BindingBody, CheckedMembers, ExprKind, LocalBinding, MemberDeclaration, TypedExpr,
@@ -42,6 +42,17 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     } = module;
     let binding_count = bindings.len();
     let type_count = declarations.len();
+    let (type_scopes, value_scopes) = scope.definition_scopes(type_count, binding_count);
+    // Reserve identities before checking any expressions so defaults may call each other.
+    let mut default_parameters: Vec<_> = value_targets.parameters_with_defaults().collect();
+    default_parameters.sort_unstable_by_key(|id| id.0);
+    let generated_start = constructor_ids_start + type_count;
+    let next_value_id = generated_start + default_parameters.len();
+    let default_functions = default_parameters
+        .into_iter()
+        .enumerate()
+        .map(|(index, parameter)| (parameter, ValueId(generated_start + index)))
+        .collect();
     let mut checker = TypeChecker {
         declarations: &declarations,
         members: members
@@ -64,7 +75,12 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         type_candidates: (0..type_count).map(|_| TypeCandidates::default()).collect(),
         type_signatures: HashMap::new(),
         constructor_ids_start,
+        next_value_id,
+        default_functions,
+        generated_defaults: HashMap::new(),
         scope: &scope,
+        type_scopes,
+        value_scopes,
         type_parameters: Vec::new(),
         bindings: bindings
             .into_iter()
@@ -115,7 +131,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             },
         })
         .collect();
-    let members = checker
+    let members: Vec<_> = checker
         .members
         .into_iter()
         .map(|member| match member {
@@ -123,7 +139,15 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             _ => unreachable!("each type has been checked"),
         })
         .collect();
-    Ok(Library::new(declarations, members, bindings))
+    let mut generated_bindings: Vec<_> = checker.generated_defaults.into_iter().collect();
+    generated_bindings.sort_unstable_by_key(|(id, _)| id.0);
+    Ok(Library::new(
+        declarations,
+        members,
+        bindings,
+        generated_bindings,
+        scope.exports(),
+    ))
 }
 
 struct BindingEntry<'a> {
@@ -131,6 +155,42 @@ struct BindingEntry<'a> {
     parameters: &'a [syntax::TypeParameter],
     enclosing_type_parameters: Vec<&'a syntax::TypeParameter>,
     state: State<'a>,
+}
+
+#[derive(Clone, Copy)]
+struct CallSite<'a> {
+    name: &'a syntax::Identifier,
+    type_arguments: Option<&'a [syntax::TypeArgument]>,
+}
+
+#[derive(Clone)]
+struct CallArguments<I> {
+    arity: usize,
+    /// Expressions with their parameter indices, in ascending order.
+    supplied: I,
+}
+
+impl CallArguments<()> {
+    fn positional(
+        arguments: &[syntax::Expr],
+    ) -> CallArguments<impl Iterator<Item = (usize, CallArgument<'_>)> + Clone> {
+        CallArguments {
+            arity: arguments.len(),
+            supplied: arguments
+                .iter()
+                .enumerate()
+                .map(|(index, expr)| (index, CallArgument::Expr(expr))),
+        }
+    }
+}
+
+impl<'a> From<&'a syntax::NameReference> for CallSite<'a> {
+    fn from(reference: &'a syntax::NameReference) -> Self {
+        Self {
+            name: &reference.name,
+            type_arguments: reference.type_arguments.as_deref(),
+        }
+    }
 }
 
 impl BindingEntry<'_> {
@@ -169,7 +229,12 @@ struct TypeChecker<'a, 's> {
     type_candidates: Vec<TypeCandidates>,
     type_signatures: HashMap<ValueId, (TypeId, Rc<Signature>)>,
     constructor_ids_start: usize,
+    next_value_id: usize,
+    default_functions: HashMap<ValueId, ValueId>,
+    generated_defaults: HashMap<ValueId, Binding>,
     scope: &'s ModuleScope<'a>,
+    type_scopes: Vec<&'s ModuleScope<'a>>,
+    value_scopes: Vec<&'s ModuleScope<'a>>,
 
     type_parameters: Vec<&'a syntax::TypeParameter>,
     bindings: Vec<BindingEntry<'a>>,
@@ -517,9 +582,101 @@ mod tests {
     }
 
     #[test]
+    fn module_exports_expose_types_values_and_tags_across_a_boundary() {
+        let module = parse_from_str(
+            "@export module ui {
+                type Width: [] {}
+                @export @tag type Panel = [width: Width] { actual = width }
+                @export width = Width()
+                @export @tag identity<T> = [value: T] value
+                @export module shapes {
+                    @export type Circle: [] {}
+                }
+                module internal {}
+             }
+             @export panel = <ui.Panel width=(ui.identity(ui.width))/>
+             same: ui.Panel
+             actual = panel.actual
+             circle = ui.shapes.Circle()",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[0].ty(), library.bindings[1].ty());
+        assert_eq!(library.bindings[2].ty(), library.bindings[4].ty());
+        assert_eq!(
+            library.exports().value("panel"),
+            Some(crate::semantics::ExportedValue::Binding(ValueId(0)))
+        );
+        assert_eq!(library.exports().value("actual"), None);
+        let ui = library.exports().module("ui").unwrap();
+        let panel = ui.type_id("Panel").unwrap();
+        assert_eq!(
+            ui.value("Panel"),
+            Some(crate::semantics::ExportedValue::Constructor(panel))
+        );
+        assert_eq!(ui.type_id("Width"), None);
+        assert_eq!(ui.module("internal"), None);
+        assert!(ui.module("shapes").unwrap().type_id("Circle").is_some());
+    }
+
+    #[test]
+    fn a_private_name_is_accessible_only_from_its_module() {
+        for (suffix, expected) in [
+            ("copy = ui.value", "value"),
+            ("copy: ui.Leaf", "Leaf"),
+            ("copy = <ui.Leaf/>", "Leaf"),
+            ("copy = ui.nested.value", "nested"),
+        ] {
+            let source = format!(
+                "module ui {{
+                @tag type Leaf: [] {{}}
+                value = Leaf()
+                @export visible = value
+                module nested {{
+                    type Seed: [] {{}}
+                    @export value = Seed()
+                }}
+            }}
+            {suffix}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::Resolve(ResolveError::PrivateName { name, .. })) if name.as_ref() == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn exporting_a_type_without_constructor_does_not_export_a_same_named_binding() {
+        let module = parse_from_str(
+            "module ui {
+                @export type Width: {}
+                Width: Width
+             }
+             leak = ui.Width",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::Resolve(ResolveError::PrivateName { name, .. })) if name.as_ref() == "Width"
+        ));
+    }
+
+    #[test]
+    fn an_exported_name_does_not_require_its_own_module_to_export_its_name() {
+        let module = parse_from_str(
+            "module ui { @export type Width: [] {} }
+             width = ui.Width()",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.exports().module("ui"), None);
+    }
+
+    #[test]
     fn deferred_declarations_are_reported_without_checking_their_contents() {
         for (source, expected) in [
-            ("module ui { bad = missing }", "module declarations"),
             ("module ui", "module declarations"),
             ("contract drawing: Canvas", "contracts"),
             ("impl Panel: drawing = missing", "contract implementations"),
@@ -535,16 +692,968 @@ mod tests {
     }
 
     #[test]
-    fn tags_are_reported_before_resolving_their_arguments() {
+    fn a_missing_tag_target_is_reported_before_its_arguments() {
         let source = "panel = <Panel width=(missing)/>";
         let module = parse_from_str(source).unwrap();
         assert_eq!(
             check_bindings(&module),
-            Err(CheckError::Unsupported {
-                construct: "tag expressions",
+            Err(CheckError::Resolve(ResolveError::UnknownValue {
+                name: "Panel".into(),
                 cursor: Some(Cursor::default().advanced("panel = <".chars())),
-            }),
+            })),
         );
+    }
+
+    #[test]
+    fn typed_literals_use_the_same_parser_in_tags_calls_and_ascriptions() {
+        let module = parse_from_str(
+            r#"@parse type Width: {}
+               @tag label: [@attr(width) Width] Width
+               tag = <label width="12\npx"/>
+               call = label("12\npx")
+               explicit = "12\npx": Width"#,
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert!(
+            library
+                .type_declaration(TypeId(0))
+                .unwrap()
+                .has_literal_parser
+        );
+        let Type::Function { parameters, .. } = library.bindings[0].ty() else {
+            panic!("expected a function declaration");
+        };
+        let literal = TypedExpr {
+            ty: parameters[0].clone(),
+            kind: ExprKind::ParseLiteral("12\npx".into()),
+        };
+        for binding in &library.bindings[1..3] {
+            let BindingBody::Definition(TypedExpr {
+                kind: ExprKind::Call { arguments, .. },
+                ..
+            }) = &binding.body
+            else {
+                panic!("expected a function call");
+            };
+            assert_eq!(arguments, std::slice::from_ref(&literal));
+        }
+        assert_eq!(
+            library.bindings[3].body,
+            BindingBody::Definition(TypedExpr {
+                ty: literal.ty.clone(),
+                kind: ExprKind::Ascribed(Box::new(literal)),
+            })
+        );
+    }
+
+    #[test]
+    fn a_tag_literal_can_use_a_type_inferred_from_another_argument() {
+        let module = parse_from_str(
+            r#"@parse type Width: {}
+               width: Width
+               @tag type Panel<T> = [literal: T, witness: T] {}
+               panel = <Panel literal="12px" witness=(width)/>"#,
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(TypedExpr {
+            kind: ExprKind::Call { arguments, .. },
+            ..
+        }) = &library.bindings[1].body
+        else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(
+            arguments[0],
+            TypedExpr {
+                ty: library.bindings[0].ty().clone(),
+                kind: ExprKind::ParseLiteral("12px".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn a_tag_literal_can_use_a_type_inferred_from_the_result() {
+        let module = parse_from_str(
+            r#"@parse type Width: {}
+               @tag label<T>: [@attr(value) T] T
+               from_tag = <label value="12px"/>: Width"#,
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(TypedExpr {
+            kind: ExprKind::Ascribed(result),
+            ty,
+        }) = &library.bindings[1].body
+        else {
+            panic!("expected a typed result");
+        };
+        let ExprKind::Call {
+            type_arguments,
+            arguments,
+            ..
+        } = &result.kind
+        else {
+            panic!("expected a tag function call");
+        };
+        assert_eq!(type_arguments, std::slice::from_ref(ty));
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: ty.clone(),
+                kind: ExprKind::ParseLiteral("12px".into()),
+            }]
+        );
+    }
+
+    #[test]
+    fn a_literal_needs_a_type_with_a_declared_parser() {
+        let unknown = parse_from_str(r#"@parse type Width: {} bare = "12px""#).unwrap();
+        assert!(matches!(
+            check_bindings(&unknown),
+            Err(CheckError::CannotInferLiteralType { .. })
+        ));
+
+        let missing = parse_from_str(
+            r#"type Width: {} @tag type Panel = [width: Width] {}
+               panel = <Panel width="12px"/>"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&missing),
+            Err(CheckError::LiteralParserRequired { ty, .. }) if ty == "Width"
+        ));
+    }
+
+    #[test]
+    fn parse_is_a_marker_on_the_type_declaration() {
+        for (source, expected) in [
+            (
+                "@parse(width) type Width: {}",
+                "@parse does not take an argument",
+            ),
+            ("@parse @parse type Width: {}", "duplicate @parse attribute"),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(matches!(
+                check_bindings(&module),
+                Err(CheckError::Resolve(ResolveError::InvalidParse { message, cursor: Some(_) }))
+                    if message == expected
+            ));
+        }
+    }
+
+    #[test]
+    fn a_tag_checks_named_arguments_as_a_generic_constructor_call() {
+        let module = parse_from_str(
+            "type Width: {} type Height: {}
+             @tag type Panel<T> = [width: T, height: Height] {}
+             width: Width height: Height
+             panel = <Panel height=(height) width=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let named = |id| Type::Named {
+            target: TypeTarget::Declaration(TypeId(id)),
+            arguments: vec![],
+        };
+        let width = named(0);
+        let height = named(1);
+        let panel = Type::Named {
+            target: TypeTarget::Declaration(TypeId(2)),
+            arguments: vec![width.clone()],
+        };
+        let reference = |id, ty| TypedExpr {
+            ty,
+            kind: ExprKind::Reference(ValueId(id)),
+        };
+        assert_eq!(
+            library.bindings[2].body,
+            BindingBody::Definition(TypedExpr {
+                ty: panel.clone(),
+                kind: ExprKind::Call {
+                    callee: Box::new(TypedExpr {
+                        ty: Type::Function {
+                            parameters: vec![width.clone(), height.clone()],
+                            result: Box::new(panel),
+                        },
+                        kind: ExprKind::Constructor(TypeId(2)),
+                    }),
+                    type_arguments: vec![width.clone()],
+                    arguments: vec![reference(0, width), reference(1, height)],
+                },
+            })
+        );
+    }
+
+    #[test]
+    fn an_expected_type_specializes_a_tag_without_arguments() {
+        let module = parse_from_str(
+            "type Width: {} @tag type Panel<T>: [] {} panel = (<Panel/>): Panel<Width>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(
+            library.bindings[0].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(1)),
+                arguments: vec![Type::Named {
+                    target: TypeTarget::Declaration(TypeId(0)),
+                    arguments: vec![],
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn a_tag_argument_alias_preserves_the_constructor_parameter_name() {
+        let module = parse_from_str(
+            "type Width: {} w: Width
+             @tag type Panel = [@attr(width) size: Width, @default(= size) height: Width] { value = size }
+             panel = <Panel width=(w)/>
+             result = panel.value",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        assert_eq!(
+            definition.bindings[0].expr.kind,
+            ExprKind::Reference(definition.parameters[0].0)
+        );
+        assert_eq!(library.bindings[2].ty(), library.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_tagged_lambda_is_called_with_inferred_type_arguments() {
+        let module = parse_from_str(
+            "type Text: {} value: Text
+             from_tag = <label text=(value)/>
+             from_call = label(value)
+             @tag label<T> = [@attr(text) content: T] content",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let expected = library.bindings[0].ty();
+        assert_eq!(library.bindings[1].ty(), expected);
+        let BindingBody::Definition(tag) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call {
+            callee,
+            type_arguments,
+            arguments,
+        } = &tag.kind
+        else {
+            panic!("expected a function call");
+        };
+        assert_eq!(callee.kind, ExprKind::Reference(ValueId(3)));
+        assert_eq!(type_arguments, std::slice::from_ref(expected));
+        assert_eq!(arguments[0].kind, ExprKind::Reference(ValueId(0)));
+    }
+
+    #[test]
+    fn a_tagged_lambda_default_can_reference_a_later_parameter() {
+        let module = parse_from_str(
+            "type Text: {} value: Text
+             @tag label<T> = [@default(= content) prefix: T, @attr(text) content: T] prefix
+             result = <label text=(value)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(result) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        assert_eq!(result.ty, *library.bindings[0].ty());
+        let ExprKind::Body { bindings, result } = &result.kind else {
+            panic!("expected a body with argument bindings");
+        };
+        let ExprKind::Call { arguments, .. } = &result.kind else {
+            panic!("expected a call to the tag function");
+        };
+        assert_eq!(arguments.len(), 2);
+        assert_eq!(arguments[0].kind, ExprKind::Reference(bindings[0].id));
+        let ExprKind::Call { arguments, .. } = &bindings[0].expr.kind else {
+            panic!("expected a call to the default expression");
+        };
+        assert_eq!(arguments[0].kind, ExprKind::Reference(bindings[1].id));
+    }
+
+    #[test]
+    fn a_tagged_function_declaration_can_collect_children_and_named_arguments() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag row<T>: [@attr(first) T, @children *T] *T
+             value = <row first=(leaf)>(leaf)</row>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(value) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call {
+            callee, arguments, ..
+        } = &value.kind
+        else {
+            panic!("expected a function call");
+        };
+        assert_eq!(callee.kind, ExprKind::Reference(ValueId(1)));
+        assert_eq!(arguments[0].kind, ExprKind::Reference(ValueId(0)));
+        assert!(matches!(&arguments[1].kind, ExprKind::Array(items) if items.len() == 1));
+        assert_eq!(
+            value.ty,
+            Type::Array(Box::new(library.bindings[0].ty().clone()))
+        );
+    }
+
+    #[test]
+    fn tag_function_attributes_require_a_callable_with_named_tag_arguments() {
+        for (source, expected) in [
+            (
+                "type Leaf: {} @tag leaf: Leaf",
+                "@tag requires a function type declaration or a lambda definition",
+            ),
+            (
+                "type Leaf: {} @tag leaf: [Leaf] Leaf",
+                "an unnamed tag function parameter requires @attr(name) or @children",
+            ),
+            (
+                "type Leaf: {} leaf = [x: Leaf] x result = <leaf x=(value)/>",
+                "\"leaf\" has no @tag attribute",
+            ),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, cursor: Some(_) })) if message == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn tag_children_are_an_array_and_infer_the_constructor_type_arguments() {
+        let module = parse_from_str(
+            "@tag type Leaf = [] {} leaf: Leaf
+             @tag type Row<T> = [@children items: *T] {}
+             row = <Row><Leaf/>(leaf)</Row>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let leaf = library.bindings[0].ty();
+        let BindingBody::Definition(row) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call {
+            type_arguments,
+            arguments,
+            ..
+        } = &row.kind
+        else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(type_arguments, std::slice::from_ref(leaf));
+        assert_eq!(arguments[0].ty, Type::Array(Box::new(leaf.clone())));
+        let ExprKind::Array(items) = &arguments[0].kind else {
+            panic!("expected a child array");
+        };
+        assert!(
+            matches!(&items[0].kind, ExprKind::Call { callee, .. } if callee.kind == ExprKind::Constructor(TypeId(0)))
+        );
+        assert_eq!(items[1].kind, ExprKind::Reference(ValueId(0)));
+    }
+
+    #[test]
+    fn both_empty_tag_forms_supply_an_empty_array() {
+        let module = parse_from_str(
+            "type Leaf: {}
+             @tag type Row<T> = [@children items: *T] {}
+             paired = (<Row></Row>): Row<Leaf>
+             short = (<Row/>): Row<Leaf>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        for binding in &library.bindings {
+            let BindingBody::Definition(expr) = &binding.body else {
+                panic!("expected a binding definition");
+            };
+            let ExprKind::Ascribed(row) = &expr.kind else {
+                panic!("expected a type ascription");
+            };
+            let ExprKind::Call { arguments, .. } = &row.kind else {
+                panic!("expected a constructor call");
+            };
+            assert_eq!(arguments[0].kind, ExprKind::Array(vec![]));
+            assert_eq!(
+                arguments[0].ty,
+                Type::Array(Box::new(Type::Named {
+                    target: TypeTarget::Declaration(TypeId(0)),
+                    arguments: vec![]
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn a_single_child_is_passed_directly() {
+        let module = parse_from_str(
+            "type Leaf: {} type Other: {} leaf: Leaf
+             @tag type Panel = [@children item: (Leaf | Other)] {}
+             panel = <Panel>(leaf)</Panel>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call { arguments, .. } = &panel.kind else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: library.bindings[0].ty().clone(),
+                kind: ExprKind::Reference(ValueId(0)),
+            }]
+        );
+    }
+
+    #[test]
+    fn an_omitted_single_child_can_use_a_default() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag type Panel = [@children @default(= leaf) item: Leaf] {}
+             panel = <Panel/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        assert!(
+            matches!(&panel.kind, ExprKind::Body { result, bindings } if bindings.len() == 1 && matches!(result.kind, ExprKind::Call { .. }))
+        );
+    }
+
+    #[test]
+    fn a_single_child_parameter_reports_an_incorrect_child_count() {
+        for (tag, count) in [("<Panel/>", 0), ("<Panel>(leaf)(leaf)</Panel>", 2)] {
+            let source = format!(
+                "type Leaf: {{}} leaf: Leaf @tag type Panel = [@children item: Leaf] {{}} panel = {tag}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            let expected = format!("tag \"Panel\" expects one child, found {count}");
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, .. })) if message == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn the_child_annotation_determines_the_argument_shape() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag type Panel<T> = [@children item: T] {}
+             @tag type Row<T> = [@children items: (*T)] {}
+             panel = <Panel>(leaf)</Panel>
+             row = <Row>(leaf)</Row>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let leaf = library.bindings[0].ty();
+        assert_eq!(
+            library.bindings[1].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(1)),
+                arguments: vec![leaf.clone()]
+            }
+        );
+        assert_eq!(
+            library.bindings[2].ty(),
+            &Type::Named {
+                target: TypeTarget::Declaration(TypeId(2)),
+                arguments: vec![leaf.clone()]
+            }
+        );
+    }
+
+    #[test]
+    fn substituting_an_array_for_a_type_parameter_keeps_a_single_child() {
+        let module = parse_from_str(
+            "type Leaf: {} leaves: *Leaf
+             @tag type Panel<T> = [@children items: T] {}
+             panel = <Panel>(leaves)</Panel>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Call { arguments, .. } = &panel.kind else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: library.bindings[0].ty().clone(),
+                kind: ExprKind::Reference(ValueId(0))
+            }]
+        );
+    }
+
+    #[test]
+    fn a_child_with_the_wrong_type_reports_a_type_mismatch() {
+        let module = parse_from_str(
+            "type Leaf: {} type Other: {} other: Other
+             @tag type Row = [@children items: *Leaf] {}
+             row = <Row>(other)</Row>",
+        )
+        .unwrap();
+        assert!(
+            matches!(check_bindings(&module), Err(CheckError::TypeMismatch { expected, actual, .. }) if expected == "Leaf" && actual == "Other")
+        );
+    }
+
+    #[test]
+    fn a_default_can_reference_the_child_array() {
+        let module = parse_from_str(
+            "type Leaf: {} leaf: Leaf
+             @tag type Row<T> = [@default(= items) saved: *T, @children items: *T] { mirror = saved }
+             row = <Row>(leaf)</Row>
+             mirror = row.mirror",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(
+            library.bindings[2].ty(),
+            &Type::Array(Box::new(library.bindings[0].ty().clone()))
+        );
+    }
+
+    #[test]
+    fn children_have_one_tag_parameter_and_no_named_argument() {
+        for (parameters, tag, expected) in [
+            (
+                "",
+                "<Row>(leaf)</Row>",
+                "tag \"Row\" does not accept children",
+            ),
+            (
+                "@children items: *Leaf",
+                "<Row items=(leaf)/>",
+                "unknown tag argument \"items\"",
+            ),
+            (
+                "@children first: *Leaf, @children second: *Leaf",
+                "<Row/>",
+                "a tag can have only one child parameter",
+            ),
+            (
+                "@children first: Leaf, @children second: *Leaf",
+                "<Row/>",
+                "a tag can have only one child parameter",
+            ),
+            (
+                "@children @children items: *Leaf",
+                "<Row/>",
+                "duplicate @children attribute",
+            ),
+            (
+                "@children items",
+                "<Row/>",
+                "@children requires a type annotation",
+            ),
+            (
+                "@children(items) items: *Leaf",
+                "<Row/>",
+                "@children does not take an argument",
+            ),
+            (
+                "@attr(items) @children items: *Leaf",
+                "<Row/>",
+                "@attr cannot name a @children parameter",
+            ),
+        ] {
+            let source = format!(
+                "type Leaf: {{}} leaf: Leaf @tag type Row = [{parameters}] {{}} row = {tag}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, .. })) if message == expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tag_uses_the_public_argument_name_in_diagnostics() {
+        for (tag, expected) in [
+            ("<Panel/>", "missing tag argument \"width\""),
+            ("<Panel size=(w)/>", "unknown tag argument \"size\""),
+            (
+                "<Panel width=(w) width=(w)/>",
+                "duplicate tag argument \"width\"",
+            ),
+        ] {
+            let source = format!(
+                "type Width: {{}} w: Width @tag type Panel = [@attr(width) size: Width] {{}} panel = {tag}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidTag { message, .. })) if message == expected),
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_tag_argument_aliases_are_reported_once() {
+        for (parameters, expected) in [
+            (
+                "@attr(\"width\") size: Width",
+                "@attr requires a tag argument name written as @attr(name)",
+            ),
+            (
+                "@attr(width) @attr(height) size: Width",
+                "duplicate @attr attribute",
+            ),
+            (
+                "@attr(width) size: Width, width: Width",
+                "duplicate tag parameter name \"width\"",
+            ),
+            (
+                "@attr(width) size: Width, @attr(width) other: Width",
+                "duplicate tag parameter name \"width\"",
+            ),
+        ] {
+            let source = format!(
+                "type Width: {{}} @tag type Panel = [{parameters}] {{}} first = <Panel/> second = <Panel/>"
+            );
+            let module = parse_from_str(&source).unwrap();
+            let errors = analyze(&module).unwrap_err();
+            assert!(
+                matches!(errors.as_slice(), [CheckError::Resolve(ResolveError::InvalidTag { message, cursor: Some(_) })] if message == expected),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn omitted_tag_arguments_use_defaults_in_constructor_order() {
+        let module = parse_from_str(
+            "type Width: {}
+             @tag type Panel<T> = [first: T, @default(= first) second: T, @default(= second) third: T] {}
+             width: Width
+             omitted = <Panel first=(width)/>
+             overridden = <Panel third=(width) first=(width) second=(width) />",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        let BindingBody::Definition(omitted) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Body { result, bindings } = &omitted.kind else {
+            panic!("expected temporary bindings for constructor arguments");
+        };
+        let width = library.bindings[0].ty();
+        let reference = |id| TypedExpr {
+            kind: ExprKind::Reference(id),
+            ty: width.clone(),
+        };
+        assert_eq!(bindings[0].expr, reference(ValueId(0)));
+        for index in 1..bindings.len() {
+            let ExprKind::Call {
+                callee,
+                type_arguments,
+                arguments,
+            } = &bindings[index].expr.kind
+            else {
+                panic!("expected a call to the default");
+            };
+            let ExprKind::Reference(helper) = callee.kind else {
+                panic!("expected a reference to a generated binding");
+            };
+            assert_eq!(type_arguments, std::slice::from_ref(width));
+            assert_eq!(arguments, &[reference(bindings[index - 1].id)]);
+            let BindingBody::Definition(lambda) = &library.binding(helper).unwrap().body else {
+                panic!("expected a default binding");
+            };
+            let ExprKind::Lambda { parameters, body } = &lambda.kind else {
+                panic!("expected a default function");
+            };
+            let preceding = definition.parameters[index - 1].0;
+            assert_eq!(parameters, &[preceding]);
+            assert_eq!(body.kind, ExprKind::Reference(preceding));
+        }
+        let ExprKind::Call {
+            callee,
+            type_arguments,
+            arguments,
+        } = &result.kind
+        else {
+            panic!("expected a constructor call");
+        };
+        assert_eq!(callee.kind, ExprKind::Constructor(TypeId(1)));
+        assert_eq!(type_arguments, std::slice::from_ref(width));
+        assert_eq!(
+            *arguments,
+            bindings
+                .iter()
+                .map(|binding| reference(binding.id))
+                .collect::<Vec<_>>()
+        );
+        let BindingBody::Definition(overridden) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        assert!(
+            matches!(&overridden.kind, ExprKind::Call { arguments, .. } if arguments.len() == 3)
+        );
+        assert_eq!(overridden.ty, omitted.ty);
+    }
+
+    #[test]
+    fn a_recursive_default_lowers_to_a_call_to_its_own_binding() {
+        let module =
+            parse_from_str("@tag type Node = [@default(= <Node/>) next: Node] {} value = <Node/>")
+                .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let helper = |expr: &TypedExpr| {
+            let ExprKind::Body { bindings, .. } = &expr.kind else {
+                panic!("expected a lowered tag call");
+            };
+            let ExprKind::Call { callee, .. } = &bindings[0].expr.kind else {
+                panic!("expected a default call");
+            };
+            let ExprKind::Reference(helper) = callee.kind else {
+                panic!("expected a reference to the default");
+            };
+            helper
+        };
+        let BindingBody::Definition(value) = &library.bindings[0].body else {
+            panic!("expected a binding definition");
+        };
+        let default = helper(value);
+        let BindingBody::Definition(lambda) = &library.binding(default).unwrap().body else {
+            panic!("expected a default binding");
+        };
+        let ExprKind::Lambda { body, .. } = &lambda.kind else {
+            panic!("expected a default function");
+        };
+        assert_eq!(helper(body), default);
+    }
+
+    #[test]
+    fn a_default_can_infer_its_type_from_a_later_parameter() {
+        let module = parse_from_str(
+            "type Width: {} width: Width
+             @tag type Panel = [@default(= second) first, second: Width] {}
+             panel = <Panel second=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        let width = library.bindings[0].ty();
+        assert_eq!(&definition.parameters[0].1, width);
+        let BindingBody::Definition(panel) = &library.bindings[1].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Body { bindings, .. } = &panel.kind else {
+            panic!("expected temporary bindings");
+        };
+        let ExprKind::Call { arguments, .. } = &bindings[0].expr.kind else {
+            panic!("expected a call to the default");
+        };
+        assert_eq!(
+            arguments,
+            &[TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Reference(bindings[1].id)
+            }]
+        );
+    }
+
+    #[test]
+    fn circular_defaults_with_known_types_are_ordinary_binding_references() {
+        let module = parse_from_str(
+            "type Width: {} width: Width
+             @tag type Panel = [@default(= second) first: Width, @default(= first) second: Width] {}
+             cyclic = <Panel/>
+             supplied = <Panel second=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let body = |index: usize| {
+            let BindingBody::Definition(expr) = &library.bindings[index].body else {
+                panic!("expected a binding definition");
+            };
+            let ExprKind::Body { bindings, .. } = &expr.kind else {
+                panic!("expected ordinary local bindings");
+            };
+            bindings
+        };
+        let cyclic = body(1);
+        for (binding, referenced) in cyclic.iter().zip(cyclic.iter().rev()) {
+            let ExprKind::Call { arguments, .. } = &binding.expr.kind else {
+                panic!("expected a default call");
+            };
+            assert_eq!(arguments[0].kind, ExprKind::Reference(referenced.id));
+        }
+        assert_eq!(body(2)[1].expr.kind, ExprKind::Reference(ValueId(0)));
+    }
+
+    #[test]
+    fn circular_defaults_without_known_types_fail_to_infer_a_parameter() {
+        let module = parse_from_str("@tag type Panel = [@default(= second) first, @default(= first) second] {} panel = <Panel/>").unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferParameter { .. })
+        ));
+    }
+
+    #[test]
+    fn a_supplied_argument_after_a_default_constrains_its_own_parameter() {
+        let module = parse_from_str(
+            "type Height: {} type Width: {}
+             height: Height width: Width
+             @tag type Panel<T> = [@default(= height) h: Height, w: T] {}
+             panel = <Panel w=(width)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(panel) = &library.bindings[2].body else {
+            panic!("expected a binding definition");
+        };
+        let ExprKind::Body { result, bindings } = &panel.kind else {
+            panic!("expected temporary bindings for constructor arguments");
+        };
+        let ExprKind::Call {
+            type_arguments,
+            arguments,
+            ..
+        } = &result.kind
+        else {
+            panic!("expected a constructor call");
+        };
+        let width = library.bindings[1].ty();
+        assert_eq!(type_arguments, std::slice::from_ref(width));
+        assert_eq!(
+            arguments[1],
+            TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Reference(bindings[1].id)
+            }
+        );
+        assert_eq!(
+            bindings[1].expr,
+            TypedExpr {
+                ty: width.clone(),
+                kind: ExprKind::Reference(ValueId(1))
+            }
+        );
+    }
+
+    #[test]
+    fn a_default_is_checked_even_when_the_tag_supplies_the_argument() {
+        let module = parse_from_str(
+            "type Width: {} type Height: {}
+             width: Width height: Height
+             @tag type Panel = [@default(= height) size: Width] {}
+             supplied = <Panel size=(width)/>",
+        )
+        .unwrap();
+        assert!(
+            matches!(check_bindings(&module), Err(CheckError::TypeMismatch { expected, actual, .. }) if expected == "Width" && actual == "Height")
+        );
+    }
+
+    #[test]
+    fn positional_constructor_calls_still_require_all_arguments() {
+        let module = parse_from_str(
+            "type Width: {} width: Width @tag type Panel = [@default(= width) size: Width] {} panel = Panel()",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::ArgumentCount {
+                expected: 1,
+                actual: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_default_supplies_the_type_of_an_unannotated_constructor_parameter() {
+        let module = parse_from_str(
+            "type Width: {} width: Width
+             @tag type Panel = [@default(= width) size] {}
+             panel = <Panel/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let definition = library.type_definition(TypeId(1)).unwrap();
+        assert_eq!(&definition.parameters[0].1, library.bindings[0].ty());
+    }
+
+    #[test]
+    fn a_default_attribute_requires_one_expression() {
+        for (attributes, expected) in [
+            (
+                "@default(width)",
+                "@default requires an expression written as @default(= expression)",
+            ),
+            (
+                "@default(= width) @default(= width)",
+                "duplicate @default attribute",
+            ),
+        ] {
+            let source = format!(
+                "type Width: {{}} width: Width @tag type Panel = [{attributes} size: Width] {{}}"
+            );
+            let module = parse_from_str(&source).unwrap();
+            assert!(
+                matches!(check_bindings(&module), Err(CheckError::Resolve(ResolveError::InvalidDefault { message, cursor: Some(_) })) if message == expected)
+            );
+        }
+    }
+
+    #[test]
+    fn tag_shape_and_attribute_errors_are_reported() {
+        for (source, message) in [
+            (
+                "type Panel = [] {} panel = <Panel/>",
+                "\"Panel\" has no @tag attribute",
+            ),
+            (
+                "@tag(label) type Panel = [] {}",
+                "@tag does not take an argument",
+            ),
+            ("@tag @tag type Panel = [] {}", "duplicate @tag attribute"),
+            (
+                "@tag type Panel: {}",
+                "@tag requires a constructor with named parameters or no parameters",
+            ),
+            (
+                "type A: {} @tag type Panel = [width: A] {} panel = <Panel/>",
+                "missing tag argument \"width\"",
+            ),
+            (
+                "@tag type Panel = [] {} panel = <Panel width=(missing)/>",
+                "unknown tag argument \"width\"",
+            ),
+            (
+                "type A: {} @tag type Panel = [width: A] {} panel = <Panel width=(a) width=(a)/>",
+                "duplicate tag argument \"width\"",
+            ),
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(
+                matches!(
+                    check_bindings(&module),
+                    Err(CheckError::Resolve(ResolveError::InvalidTag { message: actual, cursor: Some(_) })) if actual == message
+                ),
+                "{source}"
+            );
+        }
     }
 
     #[test]
@@ -1078,7 +2187,7 @@ mod diagnostic_tests {
     #[test]
     fn referring_to_an_unsupported_module_preserves_its_original_diagnostic() {
         let module = parse_from_str(
-            "module unavailable {}
+            "module unavailable
              type A: {} a: A
              imported = unavailable.value
              declared: unavailable.A
@@ -1311,9 +2420,17 @@ mod diagnostic_tests {
 impl<'a, 's> TypeChecker<'a, 's> {
     pub(super) fn type_scope(&self) -> TypeScope<'a, 's, '_> {
         TypeScope {
-            scope: self.scope,
+            scope: self.definition_scope(),
             declarations: self.declarations,
             parameters: &self.type_parameters,
+        }
+    }
+
+    fn definition_scope(&self) -> &'s ModuleScope<'a> {
+        match self.checking_definition {
+            Some(Definition::Type(id)) => self.type_scopes[id.0],
+            Some(Definition::Binding(id)) => self.value_scopes[id.0],
+            None => self.scope,
         }
     }
 }
