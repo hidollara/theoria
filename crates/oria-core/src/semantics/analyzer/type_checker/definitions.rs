@@ -315,10 +315,11 @@ impl<'a, 's> TypeChecker<'a, 's> {
             return false;
         }
 
+        let expected = binding.expected.clone();
         let result = self.in_binding_scope(id, |checker| {
             if matches!(work, DefinitionWork::Unprepared) {
                 *work = match checker.with_constraint_context(|context| {
-                    context.prepare_definition_constraints(expr)
+                    context.prepare_definition_constraints(expr, expected.as_ref())
                 })? {
                     Some(constraints) => DefinitionWork::Solving(Box::new(constraints)),
                     None => DefinitionWork::Diagnostic,

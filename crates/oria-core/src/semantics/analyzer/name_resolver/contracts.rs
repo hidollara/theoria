@@ -1,0 +1,190 @@
+use super::{ModuleScope, ResolvedBinding, ResolvedBindingBody, TypeScope, resolve_type};
+use crate::semantics::{
+    ContractDeclaration, ContractImplementation, ResolveError, Type, TypeDeclaration, ValueId,
+};
+use crate::syntax::{ContractRef, Module, ModuleItem, TypeArgument};
+use std::collections::HashSet;
+
+pub(super) fn resolve_contracts<'a>(
+    root: &'a Module,
+    scope: &ModuleScope<'a>,
+    types: &[TypeDeclaration],
+    count: usize,
+    bindings: &mut Vec<ResolvedBinding<'a>>,
+    errors: &mut Vec<ResolveError>,
+) -> (
+    Vec<Option<ContractDeclaration>>,
+    Vec<ResolvedImplementation<'a>>,
+) {
+    let mut contracts: Vec<_> = (0..count).map(|_| None).collect();
+    let mut implementations = Vec::new();
+    visit_modules(root, scope, &mut Vec::new(), &mut |module, scope, path| {
+        let mut seen = HashSet::new();
+        for item in &module.items {
+            match &item.item {
+                ModuleItem::Contract {
+                    name,
+                    parameters,
+                    result,
+                } if seen.insert(name.as_str()) => {
+                    let parameters = parameters.as_deref().unwrap_or_default();
+                    if parameters
+                        .iter()
+                        .any(|parameter| !parameter.bounds.is_empty())
+                    {
+                        errors.push(ResolveError::Unsupported {
+                            construct: "bounds on contract parameters",
+                            cursor: name.cursor,
+                        });
+                        continue;
+                    }
+                    match resolve_type(result, parameters, scope, types) {
+                        Ok(result) => {
+                            contracts[scope.contracts[name.as_str()].0] =
+                                Some(ContractDeclaration {
+                                    name: name.as_str().into(),
+                                    parameter_count: parameters.len(),
+                                    result,
+                                });
+                        }
+                        Err(error) => errors.push(error),
+                    }
+                }
+                ModuleItem::Impl {
+                    parameters,
+                    target,
+                    contract,
+                    body,
+                } => {
+                    implementations.push((
+                        scope,
+                        path.to_vec(),
+                        parameters.as_deref(),
+                        target,
+                        contract,
+                        body.as_ref(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let first_implementation = bindings.len();
+    let implementations = implementations
+        .into_iter()
+        .filter_map(|(scope, path, parameters, target, reference, body)| {
+            let name = reference
+                .name
+                .as_slice()
+                .last()
+                .expect("a contract reference has a name");
+            let resolved = (|| {
+                if parameters.is_some_and(|parameters| !parameters.is_empty()) {
+                    return Err(ResolveError::Unsupported {
+                        construct: "generic contract implementations",
+                        cursor: name.cursor,
+                    });
+                }
+                let contract = scope.contract_id(reference)?;
+                let Some(declaration) = &contracts[contract.0] else {
+                    return Ok(None);
+                };
+                let receiver = resolve_type(target, &[], scope, types)?;
+                if matches!(receiver, Type::Union(_)) {
+                    return Err(ResolveError::UnionImplementation {
+                        cursor: name.cursor,
+                    });
+                }
+                let arguments =
+                    resolve_arguments(reference, scope, types, declaration.parameter_count)?;
+                Ok(Some(ContractImplementation {
+                    contract,
+                    arguments,
+                    receiver,
+                    function: ValueId(bindings.len()),
+                }))
+            })();
+            match resolved {
+                Ok(Some(implementation)) => {
+                    bindings.push(ResolvedBinding {
+                        name,
+                        parameters: &[],
+                        body: ResolvedBindingBody::Implementation {
+                            index: implementation.function.0 - first_implementation,
+                            body,
+                        },
+                    });
+                    Some(ResolvedImplementation {
+                        implementation,
+                        path,
+                        reference,
+                    })
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    errors.push(error);
+                    None
+                }
+            }
+        })
+        .collect();
+    (contracts, implementations)
+}
+
+pub(crate) struct ResolvedImplementation<'a> {
+    pub(crate) implementation: ContractImplementation,
+    pub(crate) path: Vec<&'a str>,
+    pub(crate) reference: &'a ContractRef,
+}
+
+fn resolve_arguments(
+    reference: &ContractRef,
+    scope: &ModuleScope<'_>,
+    types: &[TypeDeclaration],
+    count: usize,
+) -> Result<Vec<Type>, ResolveError> {
+    let name = reference
+        .name
+        .as_slice()
+        .last()
+        .expect("a contract reference has a name");
+    let arguments = reference.arguments.as_deref().unwrap_or_default();
+    let type_scope = TypeScope {
+        scope,
+        declarations: types,
+        parameters: &[],
+    };
+    type_scope
+        .explicit_type_arguments(name, Some(arguments), count, name.cursor)?
+        .expect("arguments were supplied")
+        .into_iter()
+        .zip(arguments)
+        .map(|(resolved, argument)| match argument {
+            TypeArgument::Infer(cursor) => {
+                Err(ResolveError::UnresolvedTypeArgument { cursor: *cursor })
+            }
+            _ => Ok(resolved.expect("the argument is an explicit type")),
+        })
+        .collect()
+}
+
+fn visit_modules<'a, 's>(
+    module: &'a Module,
+    scope: &'s ModuleScope<'a>,
+    path: &mut Vec<&'a str>,
+    visit: &mut impl FnMut(&'a Module, &'s ModuleScope<'a>, &[&'a str]),
+) {
+    visit(module, scope, path);
+    let mut seen = HashSet::new();
+    for item in &module.items {
+        if let ModuleItem::Module { name, body } = &item.item
+            && let Some(child) = scope.modules.get(name.as_str())
+            && seen.insert(name.as_str())
+        {
+            path.push(name.as_str());
+            visit_modules(body, child, path, visit);
+            path.pop();
+        }
+    }
+}

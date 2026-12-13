@@ -18,15 +18,16 @@ impl<'a, 's> TypeChecker<'a, 's> {
         };
         let cursor = binding.name.cursor;
         let name = binding.name.as_str();
+        let expected = binding.expected.clone();
         self.bindings[id.0].state = State::Inferring;
         let result = self.in_binding_scope(id, |checker| match result {
             DefinitionResult::Solved(solution) => {
-                checker.materialize_solution(expr, None, cursor, solution)
+                checker.materialize_solution(expr, expected.as_ref(), cursor, solution)
             }
             DefinitionResult::Unresolved(applications) => {
                 let previous =
                     std::mem::replace(&mut checker.diagnostic_applications, applications);
-                let result = checker.check_expr(expr, None, cursor);
+                let result = checker.check_expr(expr, expected.as_ref(), cursor);
                 checker.diagnostic_applications = previous;
                 result.and(Err(CheckError::CannotInferDefinition {
                     name: name.into(),
@@ -85,6 +86,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .collect();
                 let definition_cursor = binding.name.cursor;
                 let definition_name = binding.name.as_str();
+                let expected = binding.expected.clone();
                 binding.state = State::Inferring;
 
                 let previous_parameters =
@@ -98,16 +100,19 @@ impl<'a, 's> TypeChecker<'a, 's> {
 
                 let previous_failure = self.propagated_failure.take();
                 let result = match self.local_solutions.get(&id).cloned() {
-                    Some(solution) => {
-                        self.materialize_solution(expr, None, definition_cursor, solution)
-                    }
+                    Some(solution) => self.materialize_solution(
+                        expr,
+                        expected.as_ref(),
+                        definition_cursor,
+                        solution,
+                    ),
                     None if is_module_binding => self
-                        .check_expr(expr, None, definition_cursor)
+                        .check_expr(expr, expected.as_ref(), definition_cursor)
                         .and(Err(CheckError::CannotInferDefinition {
                             name: definition_name.into(),
                             cursor: definition_cursor,
                         })),
-                    None => self.check_expr(expr, None, definition_cursor),
+                    None => self.check_expr(expr, expected.as_ref(), definition_cursor),
                 };
                 self.checking_definition = previous_definition;
 
@@ -572,6 +577,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     enclosing_type_parameters: self.type_parameters.clone(),
 
                     state: State::Pending(&binding.expr),
+                    expected: None,
                 },
             );
             ids.push(id);

@@ -1,15 +1,19 @@
 mod annotations;
+mod contracts;
 mod scope;
 mod values;
 
 pub(super) use self::annotations::TypeScope;
 pub use self::annotations::resolve_binding_types;
+pub(super) use self::contracts::ResolvedImplementation;
 pub(super) use self::scope::ModuleScope;
 pub use self::values::resolve_values;
 
 use self::annotations::{resolve_type, resolve_type_with};
 use self::values::{resolve_definition, resolve_type_body};
-use crate::semantics::{MemberDeclaration, ResolveError, Type, TypeDeclaration, TypeId, ValueId};
+use crate::semantics::{
+    ContractDeclaration, MemberDeclaration, ResolveError, Type, TypeDeclaration, TypeId, ValueId,
+};
 use crate::syntax;
 use std::{
     collections::{HashMap, HashSet},
@@ -19,8 +23,15 @@ use std::{
 pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
     let mut declarations = Vec::new();
     let mut next_id = 0;
+    let mut contract_count = 0;
     let mut errors = Vec::new();
-    let scope = ModuleScope::collect_names(root, &mut declarations, &mut next_id, &mut errors);
+    let scope = ModuleScope::collect_names(
+        root,
+        &mut declarations,
+        &mut next_id,
+        &mut contract_count,
+        &mut errors,
+    );
 
     let mut bindings = Vec::new();
     let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
@@ -32,9 +43,27 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         &mut members,
         &mut errors,
     );
+    // Implementations are checked as ordinary functions with a required type.
+    // Their bindings have IDs, but no name in the module's value namespace.
+    let named_bindings = bindings.len();
+    let (contracts, implementations) = contracts::resolve_contracts(
+        root,
+        &scope,
+        &declarations,
+        contract_count,
+        &mut bindings,
+        &mut errors,
+    );
+    next_id = bindings.len();
     let mut value_targets = ValueTargets::default();
     let binding_count = bindings.len();
-    let (type_scopes, value_scopes) = scope.definition_scopes(declarations.len(), binding_count);
+    let (type_scopes, mut value_scopes) =
+        scope.definition_scopes(declarations.len(), named_bindings);
+    value_scopes.extend(
+        implementations
+            .iter()
+            .map(|implementation| scope.descendant(&implementation.path)),
+    );
     for (member, &scope) in members.iter_mut().zip(&type_scopes) {
         let Some(member) = member else {
             continue;
@@ -58,14 +87,20 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         .zip(&mut dependencies)
         .zip(&value_scopes)
     {
-        let ResolvedBindingBody::Definition(expr) = binding.body else {
-            continue;
+        let (expr, tagged_lambda) = match binding.body {
+            ResolvedBindingBody::Definition(expr) => {
+                let tagged_lambda = scope
+                    .tags
+                    .get(binding.name.as_str())
+                    .and_then(|signature| signature.as_ref().ok())
+                    .and_then(|signature| signature.lambda);
+                (expr, tagged_lambda)
+            }
+            ResolvedBindingBody::Implementation {
+                body: Some(expr), ..
+            } => (expr, None),
+            _ => continue,
         };
-        let tagged_lambda = scope
-            .tags
-            .get(binding.name.as_str())
-            .and_then(|signature| signature.as_ref().ok())
-            .and_then(|signature| signature.lambda);
         match resolve_definition(expr, tagged_lambda, scope, &mut next_id, &mut value_targets) {
             Ok(references) => {
                 for reference in references {
@@ -85,6 +120,9 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         declarations,
         scope,
         bindings,
+        named_bindings,
+        contracts,
+        implementations,
         members,
         targets: value_targets,
         dependencies,
@@ -102,6 +140,10 @@ pub(crate) struct ResolvedBinding<'a> {
 pub(crate) enum ResolvedBindingBody<'a> {
     Declaration(Type),
     Definition(&'a syntax::Expr),
+    Implementation {
+        index: usize,
+        body: Option<&'a syntax::Expr>,
+    },
     Failed(usize),
 }
 
@@ -126,6 +168,9 @@ pub(crate) struct ResolvedModule<'a> {
     pub(crate) declarations: Vec<TypeDeclaration>,
     pub(crate) scope: ModuleScope<'a>,
     pub(crate) bindings: Vec<ResolvedBinding<'a>>,
+    pub(crate) named_bindings: usize,
+    pub(crate) contracts: Vec<Option<ContractDeclaration>>,
+    pub(crate) implementations: Vec<ResolvedImplementation<'a>>,
     pub(crate) members: Vec<Option<ResolvedType<'a>>>,
     pub(crate) targets: ValueTargets<'a>,
     pub(crate) dependencies: Vec<Vec<ValueId>>,

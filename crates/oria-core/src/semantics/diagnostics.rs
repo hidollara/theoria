@@ -53,6 +53,11 @@ pub enum CheckError {
         actual: String,
         cursor: Option<Cursor>,
     },
+    DuplicateImplementation {
+        contract: Box<str>,
+        receiver: String,
+        cursor: Option<Cursor>,
+    },
     CannotInferArrayElement {
         cursor: Option<Cursor>,
     },
@@ -135,6 +140,11 @@ impl fmt::Display for CheckError {
             } => {
                 write!(f, "expected {expected}, got {actual}")
             }
+            Self::DuplicateImplementation {
+                contract, receiver, ..
+            } => {
+                write!(f, "duplicate implementation of {contract} for {receiver}")
+            }
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")
             }
@@ -194,6 +204,17 @@ impl From<ResolveError> for CheckError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    DuplicateContract {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnknownContract {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnionImplementation {
+        cursor: Option<Cursor>,
+    },
     InvalidExport {
         message: &'static str,
         cursor: Option<Cursor>,
@@ -255,6 +276,13 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateContract { name, .. } => {
+                write!(f, "contract {name:?} is already declared")
+            }
+            Self::UnknownContract { name, .. } => write!(f, "unknown contract {name:?}"),
+            Self::UnionImplementation { .. } => {
+                f.write_str("a contract cannot be implemented directly for a union")
+            }
             Self::InvalidExport { message, .. } => f.write_str(message),
             Self::PrivateName { name, .. } => write!(f, "name {name:?} is private"),
             Self::InvalidParse { message, .. } => f.write_str(message),

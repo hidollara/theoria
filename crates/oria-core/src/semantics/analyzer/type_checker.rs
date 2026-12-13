@@ -34,6 +34,9 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         declarations,
         scope,
         bindings,
+        named_bindings,
+        contracts,
+        implementations,
         members,
         targets: value_targets,
         dependencies,
@@ -42,7 +45,12 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     } = module;
     let binding_count = bindings.len();
     let type_count = declarations.len();
-    let (type_scopes, value_scopes) = scope.definition_scopes(type_count, binding_count);
+    let (type_scopes, mut value_scopes) = scope.definition_scopes(type_count, named_bindings);
+    value_scopes.extend(
+        implementations
+            .iter()
+            .map(|implementation| scope.descendant(&implementation.path)),
+    );
     // Reserve identities before checking any expressions so defaults may call each other.
     let mut default_parameters: Vec<_> = value_targets.parameters_with_defaults().collect();
     default_parameters.sort_unstable_by_key(|id| id.0);
@@ -89,15 +97,36 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
                      name,
                      parameters,
                      body,
-                 }| BindingEntry {
-                    name,
-                    parameters,
-                    enclosing_type_parameters: Vec::new(),
-                    state: match body {
-                        ResolvedBindingBody::Declaration(ty) => State::Declared(ty),
-                        ResolvedBindingBody::Definition(expr) => State::Pending(expr),
-                        ResolvedBindingBody::Failed(error) => State::Failed(error),
-                    },
+                 }| {
+                    let (state, expected) = match body {
+                        ResolvedBindingBody::Declaration(ty) => (State::Declared(ty), None),
+                        ResolvedBindingBody::Definition(expr) => (State::Pending(expr), None),
+                        ResolvedBindingBody::Failed(error) => (State::Failed(error), None),
+                        ResolvedBindingBody::Implementation { index, body } => {
+                            let implementation = &implementations[index].implementation;
+                            let declaration = contracts[implementation.contract.0]
+                                .as_ref()
+                                .expect("the contract of an implementation was resolved");
+                            let ty = Type::Function {
+                                parameters: vec![implementation.receiver.clone()],
+                                result: Box::new(generic::substitute(
+                                    &declaration.result,
+                                    &implementation.arguments,
+                                )),
+                            };
+                            match body {
+                                Some(body) => (State::Pending(body), Some(ty)),
+                                None => (State::Declared(ty), None),
+                            }
+                        }
+                    };
+                    BindingEntry {
+                        name,
+                        parameters,
+                        enclosing_type_parameters: Vec::new(),
+                        state,
+                        expected,
+                    }
                 },
             )
             .collect(),
@@ -115,11 +144,36 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         errors: errors.into_iter().map(CheckError::Resolve).collect(),
         propagated_failure: None,
     };
+    let mut implementations_by_contract: HashMap<_, Vec<_>> = HashMap::new();
+    for resolved in &implementations {
+        let implementation = &resolved.implementation;
+        let others = implementations_by_contract
+            .entry(implementation.contract)
+            .or_default();
+        if others
+            .iter()
+            .any(|other: &&crate::semantics::ContractImplementation| {
+                same_type(&other.receiver, &implementation.receiver)
+                    && same_types(&other.arguments, &implementation.arguments)
+            })
+        {
+            let name = resolved.reference.name.as_slice().last().unwrap();
+            let error = CheckError::DuplicateImplementation {
+                contract: name.as_str().into(),
+                receiver: checker.describe(&implementation.receiver),
+                cursor: name.cursor,
+            };
+            checker.propagated_failure = None;
+            checker.fail_module_binding(implementation.function, &error);
+        } else {
+            others.push(implementation);
+        }
+    }
     checker.check_definitions(&dependencies);
     if !checker.errors.is_empty() {
         return Err(checker.errors);
     }
-    let bindings = checker
+    let mut bindings: Vec<_> = checker
         .bindings
         .into_iter()
         .map(|binding| Binding {
@@ -140,6 +194,12 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         })
         .collect();
     let mut generated_bindings: Vec<_> = checker.generated_defaults.into_iter().collect();
+    generated_bindings.extend(
+        bindings
+            .drain(named_bindings..)
+            .enumerate()
+            .map(|(index, binding)| (ValueId(named_bindings + index), binding)),
+    );
     generated_bindings.sort_unstable_by_key(|(id, _)| id.0);
     Ok(Library::new(
         declarations,
@@ -147,6 +207,14 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         bindings,
         generated_bindings,
         scope.exports(),
+        contracts
+            .into_iter()
+            .map(|contract| contract.expect("each contract was resolved"))
+            .collect(),
+        implementations
+            .into_iter()
+            .map(|resolved| resolved.implementation)
+            .collect(),
     ))
 }
 
@@ -155,6 +223,7 @@ struct BindingEntry<'a> {
     parameters: &'a [syntax::TypeParameter],
     enclosing_type_parameters: Vec<&'a syntax::TypeParameter>,
     state: State<'a>,
+    expected: Option<Type>,
 }
 
 #[derive(Clone, Copy)]
@@ -675,11 +744,118 @@ mod tests {
     }
 
     #[test]
+    fn a_contract_supplies_the_receiver_and_result_types_of_its_implementation() {
+        let module = parse_from_str(
+            "module ui { @export contract draw: Canvas type Canvas: [] {} @export canvas = Canvas() }
+             type Panel: {}
+             impl Panel: ui.draw = [panel] ui.canvas",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let contract = library.implementations()[0].contract;
+        assert_eq!(library.exports().module("ui"), None);
+        assert_eq!(library.contract(contract).unwrap().name.as_ref(), "draw");
+        let implementation = &library.implementations()[0];
+        let binding = library.binding(implementation.function).unwrap();
+        let result = library.contract(contract).unwrap().result.clone();
+        assert_eq!(
+            binding.ty(),
+            &Type::Function {
+                parameters: vec![implementation.receiver.clone()],
+                result: Box::new(result),
+            }
+        );
+        assert!(matches!(
+            &binding.body,
+            BindingBody::Definition(TypedExpr {
+                kind: ExprKind::Lambda { .. },
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn instantiated_contract_arguments_distinguish_native_implementations() {
+        let module = parse_from_str(
+            "type Panel: {} type Point: {} type Color: {} type Bool: {}
+             @export contract eq<Rhs>: [Rhs] Bool
+             impl Panel: eq<Point>
+             impl Panel: eq<Color>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let implementations = library.implementations();
+        assert_eq!(implementations.len(), 2);
+        assert_eq!(implementations[0].contract, implementations[1].contract);
+        assert_ne!(implementations[0].arguments, implementations[1].arguments);
+        assert_eq!(
+            Some(implementations[0].contract),
+            library.exports().contract("eq")
+        );
+        let binding = library.binding(implementations[0].function).unwrap();
+        let Type::Function { parameters, result } = binding.ty() else {
+            panic!("expected a function implementation");
+        };
+        assert_eq!(
+            parameters,
+            std::slice::from_ref(&implementations[0].receiver)
+        );
+        let Type::Function { parameters, .. } = result.as_ref() else {
+            panic!("expected the contract result to be a function");
+        };
+        assert_eq!(parameters, &implementations[0].arguments);
+        assert!(matches!(binding.body, BindingBody::Declaration(_)));
+    }
+
+    #[test]
+    fn a_contract_implementation_must_match_its_declared_result_type() {
+        let module = parse_from_str(
+            "type Panel: {} type Canvas: {} contract draw: Canvas
+             impl Panel: draw = [panel] panel",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::TypeMismatch { expected, actual, .. })
+                if expected == "Canvas" && actual == "Panel"
+        ));
+    }
+
+    #[test]
+    fn duplicate_implementations_are_checked_using_type_identity() {
+        let module = parse_from_str(
+            "type Panel: {} type A: {} type B: {}
+             contract draw<T>: T
+             impl Panel: draw<A | B>
+             impl (Panel): draw<B | A>",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::DuplicateImplementation { contract, receiver, .. })
+                if contract.as_ref() == "draw" && receiver == "Panel"
+        ));
+    }
+
+    #[test]
+    fn a_union_cannot_have_a_direct_implementation() {
+        let module = parse_from_str(
+            "type Panel: {} type Label: {} type Canvas: {} contract draw: Canvas
+             impl Panel | Label: draw",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::Resolve(
+                ResolveError::UnionImplementation { .. }
+            ))
+        ));
+    }
+
+    #[test]
     fn deferred_declarations_are_reported_without_checking_their_contents() {
         for (source, expected) in [
             ("module ui", "module declarations"),
-            ("contract drawing: Canvas", "contracts"),
-            ("impl Panel: drawing = missing", "contract implementations"),
             ("alias Card = Panel", "aliases"),
         ] {
             let module = parse_from_str(source).unwrap();

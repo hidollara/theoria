@@ -404,13 +404,32 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
     pub(super) fn prepare_definition_constraints(
         &mut self,
         expr: &'a Expr,
+        expected: Option<&Type>,
     ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
         let mut constraints = Constraints::default();
-        let root = constraints.expression(self, expr, ExprUse::Value);
+        let usage = if expected.is_some() {
+            ExprUse::Expected
+        } else {
+            ExprUse::Value
+        };
+        let root = constraints.expression(self, expr, usage);
         if let Some(error) = constraints.dependency_error {
             return Err(error);
         }
-        Ok(root.map(|root| ConstraintWork { constraints, root }))
+        let Some(root) = root else {
+            return Ok(None);
+        };
+        if let Some(expected) = expected {
+            let expected = constraints
+                .type_term(expected, None)
+                .expect("a resolved expected type is representable");
+            constraints.requirements.push(Requirement {
+                actual: root,
+                expected,
+                expression: Some(ptr::from_ref(expr)),
+            });
+        }
+        Ok(Some(ConstraintWork { constraints, root }))
     }
 }
 

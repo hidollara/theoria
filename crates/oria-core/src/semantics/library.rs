@@ -1,4 +1,7 @@
-use super::{CheckWarning, Type, TypeDeclaration, TypeId, ValueId};
+use super::{
+    CheckWarning, ContractDeclaration, ContractId, ContractImplementation, Type, TypeDeclaration,
+    TypeId, ValueId,
+};
 use crate::{Cursor, syntax};
 use std::collections::HashMap;
 
@@ -9,6 +12,8 @@ pub struct Library {
     pub bindings: Vec<Binding>,
     generated_bindings: Vec<(ValueId, Binding)>,
     exports: Exports,
+    contracts: Vec<ContractDeclaration>,
+    implementations: Vec<ContractImplementation>,
     pub warnings: Vec<CheckWarning>,
 }
 
@@ -19,6 +24,8 @@ impl Library {
         bindings: Vec<Binding>,
         generated_bindings: Vec<(ValueId, Binding)>,
         exports: Exports,
+        contracts: Vec<ContractDeclaration>,
+        implementations: Vec<ContractImplementation>,
     ) -> Self {
         let mut warnings = Vec::new();
         for binding in bindings
@@ -42,6 +49,8 @@ impl Library {
             bindings,
             generated_bindings,
             exports,
+            contracts,
+            implementations,
             warnings,
         }
     }
@@ -64,6 +73,14 @@ impl Library {
         &self.exports
     }
 
+    pub fn contract(&self, id: ContractId) -> Option<&ContractDeclaration> {
+        self.contracts.get(id.0)
+    }
+
+    pub fn implementations(&self) -> &[ContractImplementation] {
+        &self.implementations
+    }
+
     pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
         self.members
             .get(id.owner.0)?
@@ -79,12 +96,16 @@ impl Library {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Exports {
+    pub(crate) contracts: HashMap<Box<str>, ContractId>,
     pub(crate) types: HashMap<Box<str>, TypeId>,
     pub(crate) values: HashMap<Box<str>, ExportedValue>,
     pub(crate) modules: HashMap<Box<str>, Exports>,
 }
 
 impl Exports {
+    pub fn contract(&self, name: &str) -> Option<ContractId> {
+        self.contracts.get(name).copied()
+    }
     pub fn type_id(&self, name: &str) -> Option<TypeId> {
         self.types.get(name).copied()
     }

@@ -1,5 +1,5 @@
 use super::{ResolveError, ValueTarget};
-use crate::semantics::{ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
+use crate::semantics::{ContractId, ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
 use std::collections::{HashMap, HashSet};
 
@@ -162,6 +162,7 @@ impl<'a> TaggedCallable<'a> {
 
 #[derive(Default)]
 pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
+    pub(super) contracts: HashMap<&'a str, ContractId>,
     pub(super) types: HashMap<&'a str, TypeId>,
     pub(super) values: HashMap<&'a str, ValueTarget<'a>>,
     pub(super) type_errors: HashMap<&'a str, ResolveError>,
@@ -172,11 +173,17 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     exported_types: HashSet<&'a str>,
     exported_values: HashSet<&'a str>,
     exported_modules: HashSet<&'a str>,
+    exported_contracts: HashSet<&'a str>,
 }
 
 impl<'a> ModuleScope<'a> {
     pub(in crate::semantics::analyzer) fn exports(&self) -> Exports {
         Exports {
+            contracts: self
+                .exported_contracts
+                .iter()
+                .map(|&name| (name.into(), self.contracts[name]))
+                .collect(),
             types: self
                 .exported_types
                 .iter()
@@ -205,6 +212,7 @@ impl<'a> ModuleScope<'a> {
         module: &'a syntax::Module,
         declarations: &mut Vec<TypeDeclaration>,
         next_id: &mut usize,
+        next_contract: &mut usize,
         errors: &mut Vec<ResolveError>,
     ) -> Self {
         let mut scope = Self::collect_type_names(module, declarations, errors);
@@ -214,9 +222,23 @@ impl<'a> ModuleScope<'a> {
                 syntax::ModuleItem::Binding { name, .. }
                 | syntax::ModuleItem::TypeDeclaration { name, .. }
                 | syntax::ModuleItem::TypeDefinition { name, .. }
+                | syntax::ModuleItem::Contract { name, .. }
                 | syntax::ModuleItem::Module { name, .. } => name,
                 _ => continue,
             };
+            if matches!(item.item, syntax::ModuleItem::Contract { .. }) {
+                let std::collections::hash_map::Entry::Vacant(entry) =
+                    scope.contracts.entry(name.as_str())
+                else {
+                    errors.push(ResolveError::DuplicateContract {
+                        name: name.as_str().into(),
+                        cursor: name.cursor,
+                    });
+                    continue;
+                };
+                entry.insert(ContractId(*next_contract));
+                *next_contract += 1;
+            }
             let mut attributes = item
                 .attributes
                 .iter()
@@ -240,6 +262,9 @@ impl<'a> ModuleScope<'a> {
                     }
                     syntax::ModuleItem::Module { .. } => {
                         scope.exported_modules.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::Contract { .. } => {
+                        scope.exported_contracts.insert(name.as_str());
                     }
                     syntax::ModuleItem::TypeDefinition { .. }
                     | syntax::ModuleItem::TypeDeclaration {
@@ -268,11 +293,42 @@ impl<'a> ModuleScope<'a> {
                     });
                     continue;
                 }
-                let child = Self::collect_names(body, declarations, next_id, errors);
+                let child = Self::collect_names(body, declarations, next_id, next_contract, errors);
                 scope.modules.insert(name.as_str(), child);
             }
         }
         scope
+    }
+
+    pub(in crate::semantics::analyzer) fn descendant(&self, path: &[&str]) -> &Self {
+        path.iter().fold(self, |scope, &name| {
+            scope
+                .modules
+                .get(name)
+                .expect("the module path was collected")
+        })
+    }
+
+    pub(super) fn contract_id(
+        &self,
+        reference: &syntax::ContractRef,
+    ) -> Result<ContractId, ResolveError> {
+        let (name, path) = reference
+            .name
+            .as_slice()
+            .split_last()
+            .expect("a contract reference has a name");
+        let scope = self.module_path(path)?;
+        let id = scope.contracts.get(name.as_str()).copied().ok_or_else(|| {
+            ResolveError::UnknownContract {
+                name: name.as_str().into(),
+                cursor: name.cursor,
+            }
+        })?;
+        if !path.is_empty() {
+            require_export(&scope.exported_contracts, name)?;
+        }
+        Ok(id)
     }
 
     pub(in crate::semantics::analyzer) fn definition_scopes(
@@ -529,15 +585,7 @@ impl<'a> ModuleScope<'a> {
                     errors.push(error);
                     continue;
                 }
-                syntax::ModuleItem::Contract { name, .. } => ("contracts", name.cursor),
-                syntax::ModuleItem::Impl { contract, .. } => (
-                    "contract implementations",
-                    contract
-                        .name
-                        .as_slice()
-                        .first()
-                        .and_then(|name| name.cursor),
-                ),
+                syntax::ModuleItem::Contract { .. } | syntax::ModuleItem::Impl { .. } => continue,
                 syntax::ModuleItem::Alias { name, .. } => ("aliases", name.cursor),
                 syntax::ModuleItem::Binding { .. } => continue,
             };
