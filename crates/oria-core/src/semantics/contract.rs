@@ -1,4 +1,12 @@
 use super::{Type, ValueId};
+use std::collections::HashMap;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Contracts {
+    pub(super) declarations: Vec<ContractDeclaration>,
+    pub(super) implementations: Vec<ContractImplementation>,
+    pub(super) bounds: HashMap<ValueId, Vec<ContractBound>>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ContractId(pub(super) usize);
@@ -21,10 +29,25 @@ pub struct ContractImplementation {
     pub function: ValueId,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContractBound {
     /// Position of the constrained parameter in the implementation.
     pub parameter: usize,
     pub contract: ContractId,
     pub arguments: Vec<Type>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ContractEvidence {
+    Implementation {
+        function: ValueId,
+        type_arguments: Vec<Type>,
+        bounds: Vec<Self>,
+    },
+    Parameter {
+        parameter: usize,
+        contract: ContractId,
+        arguments: Vec<Type>,
+    },
+    Union(Vec<(Type, Self)>),
 }

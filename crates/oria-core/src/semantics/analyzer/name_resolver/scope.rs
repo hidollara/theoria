@@ -196,6 +196,7 @@ impl<'a> ModuleScope<'a> {
                     let value = match self.values[name] {
                         ValueTarget::Binding(id) => ExportedValue::Binding(id),
                         ValueTarget::Constructor(id, _) => ExportedValue::Constructor(id),
+                        ValueTarget::Contract(_) => unreachable!("contracts have separate exports"),
                     };
                     (name.into(), value)
                 })
@@ -392,6 +393,26 @@ impl<'a> ModuleScope<'a> {
         name: &syntax::Identifier,
     ) -> Result<(), ResolveError> {
         require_export(&self.exported_values, name)
+    }
+
+    pub(super) fn value_target(
+        &self,
+        name: &syntax::Identifier,
+        qualified: bool,
+    ) -> Result<Option<ValueTarget<'a>>, ResolveError> {
+        if let Some(&target) = self.values.get(name.as_str()) {
+            if qualified {
+                self.require_value_export(name)?;
+            }
+            return Ok(Some(target));
+        }
+        if let Some(&contract) = self.contracts.get(name.as_str()) {
+            if qualified {
+                require_export(&self.exported_contracts, name)?;
+            }
+            return Ok(Some(ValueTarget::Contract(contract)));
+        }
+        Ok(None)
     }
 
     pub(super) fn require_type_export(

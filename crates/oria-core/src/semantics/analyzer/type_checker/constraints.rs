@@ -44,6 +44,38 @@ pub(super) fn implementations_overlap(
     constraints.may_unify(left.into_iter().zip(right).collect())
 }
 
+pub(super) fn implementation_arguments(
+    implementation: &ContractImplementation,
+    receiver: &Type,
+    arguments: &[Type],
+) -> Option<Vec<Type>> {
+    let mut constraints = Constraints::default();
+    let variables: Vec<_> = (0..implementation.parameter_count)
+        .map(|_| constraints.term(Term::Variable))
+        .collect();
+    let root = constraints.type_term(receiver, None)?;
+    for (pattern, actual) in std::iter::once(&implementation.receiver)
+        .chain(&implementation.arguments)
+        .zip(std::iter::once(receiver).chain(arguments))
+    {
+        let pattern = constraints.type_term(pattern, Some(&variables))?;
+        let actual = constraints.type_term(actual, None)?;
+        constraints.equalities.push((pattern, actual));
+    }
+    loop {
+        match constraints.solve_pending(root) {
+            SolveStep::Solved(_) => {
+                return variables
+                    .into_iter()
+                    .map(|term| constraints.concrete_type(term))
+                    .collect();
+            }
+            SolveStep::Pending { changed: true } => {}
+            _ => return None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ExprUse {
     Value,
@@ -510,6 +542,28 @@ impl<'expr> Constraints<'expr> {
                 Some(self.term(Term::Function(parameters, result)))
             }
             Expr::Call { callee, arguments } => {
+                if let Some(reference) = super::contracts::contract_callee(callee)
+                    && let Some(ValueTarget::Contract(id)) =
+                        context.value_targets.get(&reference.name)
+                {
+                    let [receiver] = arguments.as_slice() else {
+                        return None;
+                    };
+                    self.expression(context, receiver, ExprUse::Value)?;
+                    let declaration = context.contracts[id.0].as_ref()?;
+                    let explicit = self.call_type_arguments(
+                        context,
+                        reference.into(),
+                        declaration.parameter_count,
+                        true,
+                    )?;
+                    return self.instantiate(
+                        ptr::from_ref(&reference.name),
+                        &declaration.result,
+                        vec![],
+                        &explicit,
+                    );
+                }
                 let callee = self.expression(context, callee, ExprUse::Callee)?;
                 self.call(context, callee, CallArguments::positional(arguments))
             }
@@ -1139,12 +1193,6 @@ impl<'expr> Constraints<'expr> {
     ) -> Option<()> {
         let id = context.value_targets.local_id(&definition.name);
         let parameters = definition.parameters.as_deref().unwrap_or_default();
-        if parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
-        {
-            return None;
-        }
         let start = ScopeStart {
             terms: self.terms.len(),
             equalities: self.equalities.len(),
@@ -1298,6 +1346,7 @@ impl<'expr> Constraints<'expr> {
             ValueTarget::Constructor(owner, parameters) => {
                 return self.constructor_reference(context, owner, parameters, reference, called);
             }
+            ValueTarget::Contract(_) => return None,
         };
         if let Some(scheme) = self.local_schemes.get(&id).cloned() {
             self.call_type_arguments(context, reference, scheme.parameters, called)?;
@@ -1323,13 +1372,6 @@ impl<'expr> Constraints<'expr> {
             return Some(ty);
         }
         let binding = context.bindings.get(id.0)?;
-        if binding
-            .parameters
-            .iter()
-            .any(|parameter| !parameter.bounds.is_empty())
-        {
-            return None;
-        }
         if let State::Failed(failure) = binding.state {
             self.dependency_error = Some(context.propagate_failure(failure));
             return None;

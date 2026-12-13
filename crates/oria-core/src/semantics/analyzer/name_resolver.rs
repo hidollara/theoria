@@ -6,13 +6,15 @@ mod values;
 pub(super) use self::annotations::TypeScope;
 pub use self::annotations::resolve_binding_types;
 pub(super) use self::contracts::ResolvedImplementation;
+pub(super) use self::contracts::resolve_bounds;
 pub(super) use self::scope::ModuleScope;
 pub use self::values::resolve_values;
 
 use self::annotations::{resolve_type, resolve_type_with};
 use self::values::{resolve_definition, resolve_type_body};
 use crate::semantics::{
-    ContractDeclaration, MemberDeclaration, ResolveError, Type, TypeDeclaration, TypeId, ValueId,
+    ContractDeclaration, ContractId, MemberDeclaration, ResolveError, Type, TypeDeclaration,
+    TypeId, ValueId,
 };
 use crate::syntax;
 use std::{
@@ -428,4 +430,5 @@ fn resolve_member_declarations(
 pub(super) enum ValueTarget<'a> {
     Binding(ValueId),
     Constructor(TypeId, &'a [syntax::TypeParameter]),
+    Contract(ContractId),
 }

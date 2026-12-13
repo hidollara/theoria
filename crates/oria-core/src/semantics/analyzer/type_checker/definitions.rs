@@ -303,11 +303,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let State::Pending(expr) = binding.state else {
             unreachable!("only pending module bindings can be advanced");
         };
-        if let Err(error) = binding.check_bounds(binding.name.cursor) {
-            self.propagated_failure = None;
-            self.fail_module_binding(id, &error);
-            return true;
-        }
         if matches!(
             work,
             DefinitionWork::Solved(_) | DefinitionWork::Stopped(_) | DefinitionWork::Diagnostic

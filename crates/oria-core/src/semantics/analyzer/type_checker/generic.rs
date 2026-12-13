@@ -144,6 +144,12 @@ impl<'a> TypeChecker<'a, '_> {
             ValueTarget::Constructor(id, parameters) => {
                 (self.constructor(id, parameters, cursor)?, parameters, 0)
             }
+            ValueTarget::Contract(_) => {
+                return Err(CheckError::Unsupported {
+                    construct: "contract references outside a call",
+                    cursor,
+                });
+            }
         };
         let enclosing = enclosing_arguments(enclosing);
         let type_arguments = self.specialize_type_arguments(
@@ -160,8 +166,10 @@ impl<'a> TypeChecker<'a, '_> {
             .into_iter()
             .chain(type_arguments.iter().cloned())
             .collect::<Vec<_>>();
+        let ty = substitute(&target.ty, &substitutions);
+        let target = self.with_contracts(target, &substitutions, cursor)?;
         Ok(TypedExpr {
-            ty: substitute(&target.ty, &substitutions),
+            ty,
             kind: ExprKind::Specialized {
                 target: Box::new(target),
                 type_arguments,
@@ -253,7 +261,7 @@ impl<'a> TypeChecker<'a, '_> {
         }
     }
 
-    fn solved_type_arguments(&self, name: &syntax::Identifier) -> Option<&[Type]> {
+    pub(super) fn solved_type_arguments(&self, name: &syntax::Identifier) -> Option<&[Type]> {
         let site = ptr::from_ref(name);
         self.binding_solution
             .as_ref()
@@ -418,6 +426,7 @@ impl<'a> TypeChecker<'a, '_> {
                 checker.check_call_argument(argument, Some(&parameters[index]), cursor)
             })?;
         let result = substitute(result, &substitutions);
+        let callee = self.with_contracts(callee, &substitutions, cursor)?;
         let callee = Box::new(TypedExpr {
             ty: Type::Function {
                 parameters,

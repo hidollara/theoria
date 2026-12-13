@@ -100,7 +100,6 @@ pub(super) fn resolve_contracts<'a>(
                     declaration.parameter_count,
                 )?;
                 let mut seen = HashSet::new();
-                let mut bounds = Vec::new();
                 for (index, parameter) in parameters.iter().enumerate() {
                     let name = &parameter.name;
                     if !seen.insert(name.as_str()) {
@@ -120,25 +119,16 @@ pub(super) fn resolve_contracts<'a>(
                             cursor: name.cursor,
                         });
                     }
-                    for reference in &parameter.bounds {
-                        let contract = scope.contract_id(reference)?;
-                        let Some(declaration) = &contracts[contract.0] else {
-                            return Ok(None);
-                        };
-                        let arguments = resolve_arguments(
-                            reference,
-                            scope,
-                            types,
-                            parameters,
-                            declaration.parameter_count,
-                        )?;
-                        bounds.push(ContractBound {
-                            parameter: index,
-                            contract,
-                            arguments,
-                        });
-                    }
                 }
+                let bounds = resolve_bounds(
+                    &TypeScope {
+                        scope,
+                        declarations: types,
+                        parameters: &parameters.iter().collect::<Vec<_>>(),
+                    },
+                    &contracts,
+                    0,
+                )?;
                 Ok(Some(ContractImplementation {
                     parameter_count: parameters.len(),
                     bounds,
@@ -188,19 +178,51 @@ fn resolve_arguments(
     parameters: &[TypeParameter],
     count: usize,
 ) -> Result<Vec<Type>, ResolveError> {
-    let name = reference
-        .name
-        .as_slice()
-        .last()
-        .expect("a contract reference has a name");
-    let arguments = reference.arguments.as_deref().unwrap_or_default();
     let parameters: Vec<_> = parameters.iter().collect();
     let type_scope = TypeScope {
         scope,
         declarations: types,
         parameters: &parameters,
     };
-    type_scope
+    resolve_contract_arguments(reference, &type_scope, count)
+}
+
+pub(in crate::semantics::analyzer) fn resolve_bounds(
+    scope: &TypeScope<'_, '_, '_>,
+    contracts: &[Option<ContractDeclaration>],
+    first: usize,
+) -> Result<Vec<ContractBound>, ResolveError> {
+    let mut bounds = Vec::new();
+    for (parameter, source) in scope.parameters.iter().enumerate().skip(first) {
+        for reference in &source.bounds {
+            let contract = scope.scope.contract_id(reference)?;
+            let Some(declaration) = &contracts[contract.0] else {
+                continue;
+            };
+            let arguments =
+                resolve_contract_arguments(reference, scope, declaration.parameter_count)?;
+            bounds.push(ContractBound {
+                parameter,
+                contract,
+                arguments,
+            });
+        }
+    }
+    Ok(bounds)
+}
+
+fn resolve_contract_arguments(
+    reference: &ContractRef,
+    scope: &TypeScope<'_, '_, '_>,
+    count: usize,
+) -> Result<Vec<Type>, ResolveError> {
+    let name = reference
+        .name
+        .as_slice()
+        .last()
+        .expect("a contract reference has a name");
+    let arguments = reference.arguments.as_deref().unwrap_or_default();
+    scope
         .explicit_type_arguments(name, Some(arguments), count, name.cursor)?
         .expect("arguments were supplied")
         .into_iter()

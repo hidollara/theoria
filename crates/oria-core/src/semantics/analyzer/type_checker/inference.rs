@@ -99,7 +99,9 @@ impl<'a> TypeChecker<'a, '_> {
             ExprKind::Ascribed(inner) | ExprKind::Lambda { body: inner, .. } => {
                 self.depends_on_parameter_requirements(inner)
             }
-            ExprKind::Specialized { target, .. } => self.depends_on_parameter_requirements(target),
+            ExprKind::Specialized { target, .. }
+            | ExprKind::ContractCall { receiver: target, .. }
+            | ExprKind::WithContracts { target, .. } => self.depends_on_parameter_requirements(target),
             ExprKind::Array(items) => items
                 .iter()
                 .any(|item| self.depends_on_parameter_requirements(item)),

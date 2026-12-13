@@ -272,8 +272,14 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 .parameter_default(*id)
                 .expect("a checked default was resolved")
                 .dependencies;
+            let helper = self.default_functions[id];
+            if let Some(Definition::Binding(owner)) = self.checking_definition
+                && let Some(bounds) = self.checked_bounds.get(&owner).cloned()
+            {
+                self.checked_bounds.insert(helper, bounds);
+            }
             self.generated_defaults.insert(
-                self.default_functions[id],
+                helper,
                 Binding {
                     name: format!("<default {} argument {}>", name, index + 1).into(),
                     body: BindingBody::Definition(TypedExpr {

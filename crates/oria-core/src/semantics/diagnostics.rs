@@ -58,6 +58,20 @@ pub enum CheckError {
         receiver: String,
         cursor: Option<Cursor>,
     },
+    MissingImplementation {
+        contract: String,
+        receiver: String,
+        cursor: Option<Cursor>,
+    },
+    CyclicImplementation {
+        contract: String,
+        receiver: String,
+        cursor: Option<Cursor>,
+    },
+    CannotInferContractArguments {
+        contract: Box<str>,
+        cursor: Option<Cursor>,
+    },
     CannotInferArrayElement {
         cursor: Option<Cursor>,
     },
@@ -99,6 +113,7 @@ impl CheckError {
             self,
             Self::CannotInferArrayElement { .. }
                 | Self::CannotInferLiteralType { .. }
+                | Self::CannotInferContractArguments { .. }
                 | Self::CannotInferParameter { .. }
                 | Self::CannotInferTypeArgument { .. }
         )
@@ -144,6 +159,22 @@ impl fmt::Display for CheckError {
                 contract, receiver, ..
             } => {
                 write!(f, "duplicate implementation of {contract} for {receiver}")
+            }
+            Self::MissingImplementation {
+                contract, receiver, ..
+            } => {
+                write!(f, "{receiver} does not implement {contract}")
+            }
+            Self::CyclicImplementation {
+                contract, receiver, ..
+            } => {
+                write!(
+                    f,
+                    "cyclic implementation requirements for {receiver}: {contract}"
+                )
+            }
+            Self::CannotInferContractArguments { contract, .. } => {
+                write!(f, "cannot infer the type arguments of contract {contract}")
             }
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")

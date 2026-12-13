@@ -152,8 +152,8 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     if let Some(error) = scope.value_errors.get(name.as_str()) {
                         return Err(error.clone());
                     }
-                    match scope.values.get(name.as_str()) {
-                        Some(target) => *target,
+                    match scope.value_target(name, false)? {
+                        Some(target) => target,
                         None => {
                             return Err(scope
                                 .module_errors
@@ -177,11 +177,8 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                         return Err(error.clone());
                     }
                     let target = module
-                        .values
-                        .get(name.as_str())
-                        .copied()
+                        .value_target(name, true)?
                         .ok_or_else(|| unknown_value(name))?;
-                    module.require_value_export(name)?;
                     self.reference(name, target, references);
                 } else {
                     self.resolve(base, references)?;

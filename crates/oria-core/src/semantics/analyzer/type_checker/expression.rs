@@ -59,12 +59,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         if let State::Failed(failure) = binding.state {
             return Err(self.propagate_failure(failure));
         }
-        if let Err(error) = binding.check_bounds(cursor) {
-            if is_module_binding {
-                self.fail_module_binding(id, &error);
-            }
-            return Err(error);
-        }
         match &binding.state {
             State::Declared(ty) => Ok(ty.clone()),
             State::Checked(expr) => Ok(expr.ty.clone()),
@@ -194,6 +188,12 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .expect("the value name was resolved")
                 {
                     ValueTarget::Binding(id) => id,
+                    ValueTarget::Contract(_) => {
+                        return Err(CheckError::Unsupported {
+                            construct: "contract references outside a call",
+                            cursor,
+                        });
+                    }
                     ValueTarget::Constructor(id, parameters) => {
                         if !parameters.is_empty() {
                             return Err(CheckError::Unsupported {
@@ -265,6 +265,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     && let Some(target) = self.value_targets.get(&name.name)
                 {
                     let actual = match target {
+                        ValueTarget::Contract(id) => {
+                            Some(self.infer_contract_call(id, name, arguments, cursor)?)
+                        }
                         ValueTarget::Binding(id)
                             if self
                                 .binding(id)
@@ -369,6 +372,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 let (callee, parameters, _) = self.generic_reference(id, cursor)?;
                 (callee, parameters)
             }
+            ValueTarget::Contract(_) => unreachable!("tags resolve to constructors or functions"),
         };
         let call = self.instantiate_call(
             target,
@@ -433,19 +437,29 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .expect("an omitted argument has a default")
                     .dependencies;
                 let ty = parameter_types[index].clone();
+                let mut default = TypedExpr {
+                    ty: Type::Function {
+                        parameters: dependencies
+                            .iter()
+                            .map(|&position| parameter_types[position].clone())
+                            .collect(),
+                        result: Box::new(ty.clone()),
+                    },
+                    kind: ExprKind::Reference(helper),
+                };
+                if let ExprKind::WithContracts { evidence, .. } = &callee.kind {
+                    default = TypedExpr {
+                        ty: default.ty.clone(),
+                        kind: ExprKind::WithContracts {
+                            target: Box::new(default),
+                            evidence: evidence.clone(),
+                        },
+                    };
+                }
                 TypedExpr {
-                    ty: ty.clone(),
+                    ty,
                     kind: ExprKind::Call {
-                        callee: Box::new(TypedExpr {
-                            ty: Type::Function {
-                                parameters: dependencies
-                                    .iter()
-                                    .map(|&position| parameter_types[position].clone())
-                                    .collect(),
-                                result: Box::new(ty),
-                            },
-                            kind: ExprKind::Reference(helper),
-                        }),
+                        callee: Box::new(default),
                         type_arguments: type_arguments.clone(),
                         arguments: dependencies
                             .iter()
@@ -578,13 +592,16 @@ impl<'a, 's> TypeChecker<'a, 's> {
 
                     state: State::Pending(&binding.expr),
                     expected: None,
-                    contract_implementation: false,
                 },
             );
             ids.push(id);
         }
 
-        let result = check(self);
+        let result = ids
+            .iter()
+            .try_for_each(|&id| self.record_binding_bounds(id))
+            .map_err(CheckError::from)
+            .and_then(|()| check(self));
         let result = match result {
             Err(error)
                 if self.parameter_requirements.is_empty() || !error.needs_expected_type() =>

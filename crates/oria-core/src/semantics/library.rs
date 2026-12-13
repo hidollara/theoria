@@ -1,3 +1,4 @@
+use super::contract::Contracts;
 use super::{
     CheckWarning, ContractDeclaration, ContractId, ContractImplementation, Type, TypeDeclaration,
     TypeId, ValueId,
@@ -12,8 +13,7 @@ pub struct Library {
     pub bindings: Vec<Binding>,
     generated_bindings: Vec<(ValueId, Binding)>,
     exports: Exports,
-    contracts: Vec<ContractDeclaration>,
-    implementations: Vec<ContractImplementation>,
+    contracts: Contracts,
     pub warnings: Vec<CheckWarning>,
 }
 
@@ -24,8 +24,7 @@ impl Library {
         bindings: Vec<Binding>,
         generated_bindings: Vec<(ValueId, Binding)>,
         exports: Exports,
-        contracts: Vec<ContractDeclaration>,
-        implementations: Vec<ContractImplementation>,
+        contracts: Contracts,
     ) -> Self {
         let mut warnings = Vec::new();
         for binding in bindings
@@ -50,7 +49,6 @@ impl Library {
             generated_bindings,
             exports,
             contracts,
-            implementations,
             warnings,
         }
     }
@@ -74,11 +72,18 @@ impl Library {
     }
 
     pub fn contract(&self, id: ContractId) -> Option<&ContractDeclaration> {
-        self.contracts.get(id.0)
+        self.contracts.declarations.get(id.0)
     }
 
     pub fn implementations(&self) -> &[ContractImplementation] {
-        &self.implementations
+        &self.contracts.implementations
+    }
+
+    pub fn contract_bounds(&self, binding: ValueId) -> &[super::ContractBound] {
+        self.contracts
+            .bounds
+            .get(&binding)
+            .map_or(&[], Vec::as_slice)
     }
 
     pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
@@ -157,6 +162,10 @@ impl TypedExpr {
         let children = match &self.kind {
             ExprKind::Reference(_) | ExprKind::Constructor(_) | ExprKind::ParseLiteral(_) => return,
             ExprKind::Member { base: inner, .. }
+            | ExprKind::ContractCall {
+                receiver: inner, ..
+            }
+            | ExprKind::WithContracts { target: inner, .. }
             | ExprKind::Ascribed(inner)
             | ExprKind::Specialized { target: inner, .. }
             | ExprKind::Lambda { body: inner, .. } => {
@@ -207,6 +216,14 @@ pub struct LocalBinding {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExprKind {
+    ContractCall {
+        receiver: Box<TypedExpr>,
+        evidence: super::ContractEvidence,
+    },
+    WithContracts {
+        target: Box<TypedExpr>,
+        evidence: Vec<super::ContractEvidence>,
+    },
     Reference(ValueId),
     Constructor(TypeId),
     /// Decoded text to pass to the parser for the expression's type.
