@@ -217,6 +217,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     if !checker.errors.is_empty() {
         return Err(checker.errors);
     }
+    checker.close_default_functions(named_bindings);
     let mut bindings: Vec<_> = checker
         .bindings
         .into_iter()
@@ -647,7 +648,8 @@ mod tests {
                             bindings: vec![LocalBinding {
                                 id: ValueId(3),
                                 expr: reference(1, height),
-                            }],
+                            }]
+                            .into(),
                         },
                     }),
                     type_arguments: vec![],
@@ -2021,6 +2023,48 @@ mod tests {
     }
 
     #[test]
+    fn tag_default_closes_over_its_defining_body() {
+        let module = parse_from_str(
+            "type A: {} type B: {} a: A b: B
+             @tag label = ([@default(= local) x: A] x) { local = a }
+             value = (<label/>) { local = b }",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let body = |id| {
+            let BindingBody::Definition(expr) = &library.binding(id).unwrap().body else {
+                panic!()
+            };
+            let ExprKind::Body { result, bindings } = &expr.kind else {
+                panic!()
+            };
+            (result, bindings)
+        };
+        let (_, defining_scope) = body(ValueId(2));
+        let (tag_call, caller_scope) = body(ValueId(3));
+        let ExprKind::Body { bindings, .. } = &tag_call.kind else {
+            panic!()
+        };
+        let ExprKind::Call {
+            callee, arguments, ..
+        } = &bindings[0].expr.kind
+        else {
+            panic!()
+        };
+        assert!(arguments.is_empty());
+        let ExprKind::Reference(helper) = callee.kind else {
+            panic!()
+        };
+        let (lambda, captured_scope) = body(helper);
+        assert!(std::sync::Arc::ptr_eq(captured_scope, defining_scope));
+        assert_ne!(captured_scope[0].id, caller_scope[0].id);
+        let ExprKind::Lambda { body, .. } = &lambda.kind else {
+            panic!()
+        };
+        assert_eq!(body.kind, ExprKind::Reference(defining_scope[0].id));
+    }
+
+    #[test]
     fn declared_tag_default_uses_a_later_named_parameter() {
         let module = parse_from_str(
             "type A: {} a: A
@@ -2429,7 +2473,8 @@ mod tests {
                             id: ValueId(3),
                             expr: reference(0)
                         },
-                    ],
+                    ]
+                    .into(),
                 },
             })
         );

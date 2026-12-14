@@ -493,6 +493,13 @@ impl<'a> ModuleScope<'a> {
         }
     }
 
+    pub(in crate::semantics::analyzer) fn tagged_lambda(
+        &self,
+        name: &str,
+    ) -> Option<&'a syntax::Lambda> {
+        self.tags.get(name)?.as_ref().ok()?.lambda
+    }
+
     fn register_tag(
         &mut self,
         item: &'a syntax::Attributed<syntax::ModuleItem>,

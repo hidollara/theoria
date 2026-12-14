@@ -145,10 +145,14 @@ pub(super) fn resolve_declared_defaults<'a>(
             .iter()
             .map(|&position| (ids[position], types[position].clone()))
             .collect();
-        resolver
-            .targets
-            .defaults
-            .insert(ids[index], ResolvedDefault { expr, dependencies });
+        resolver.targets.defaults.insert(
+            ids[index],
+            ResolvedDefault {
+                expr,
+                dependencies,
+                captures: Vec::new(),
+            },
+        );
         resolver
             .targets
             .declared_default_functions
@@ -396,15 +400,6 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                 };
                 let mut references = Vec::new();
                 self.resolve(default, &mut references)?;
-                if references
-                    .iter()
-                    .any(|reference| enclosing.contains(&reference.target))
-                {
-                    return Err(ResolveError::Unsupported {
-                        construct: "tag function defaults that capture enclosing local bindings",
-                        cursor: attribute.name.cursor,
-                    });
-                }
                 let referenced: HashSet<_> = references
                     .iter()
                     .map(|reference| reference.target)
@@ -419,6 +414,7 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     id,
                     ResolvedDefault {
                         expr: default,
+                        captures: referenced.intersection(&enclosing).copied().collect(),
                         dependencies,
                     },
                 );

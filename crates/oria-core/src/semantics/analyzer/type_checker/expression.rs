@@ -475,7 +475,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     }
                     .into_expr(),
                 ),
-                bindings,
+                bindings: bindings.into(),
             },
         })
     }
@@ -557,7 +557,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             ty: result.ty.clone(),
             kind: ExprKind::Body {
                 result: Box::new(result),
-                bindings,
+                bindings: bindings.into(),
             },
         })
     }

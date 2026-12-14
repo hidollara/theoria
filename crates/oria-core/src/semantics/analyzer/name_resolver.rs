@@ -148,11 +148,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
     {
         let (expr, tagged_lambda) = match binding.body {
             ResolvedBindingBody::Definition(expr) => {
-                let tagged_lambda = scope
-                    .tags
-                    .get(binding.name.as_str())
-                    .and_then(|signature| signature.as_ref().ok())
-                    .and_then(|signature| signature.lambda);
+                let tagged_lambda = scope.tagged_lambda(binding.name.as_str());
                 (expr, tagged_lambda)
             }
             ResolvedBindingBody::Implementation {
@@ -254,7 +250,8 @@ pub(crate) struct ValueTargets<'a> {
 
 pub(super) struct ResolvedDefault<'a> {
     pub(super) expr: &'a syntax::Expr,
-    /// The referenced constructor parameter positions, in declaration order.
+    pub(super) captures: Vec<ValueId>,
+    /// The referenced parameter positions, in declaration order.
     pub(super) dependencies: Vec<usize>,
 }
 
