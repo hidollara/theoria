@@ -141,8 +141,7 @@ impl<'a> TaggedCallable<'a> {
                 label
             } else {
                 name.ok_or_else(|| ResolveError::InvalidTag {
-                    message: "an unnamed tag function parameter requires @attr(name) or @children"
-                        .into(),
+                    message: "an unnamed tag parameter requires @attr(name) or @children".into(),
                     cursor: None,
                 })?
             };
@@ -541,11 +540,10 @@ impl<'a> ModuleScope<'a> {
                 syntax::ModuleItem::TypeDeclaration {
                     constructor: Some(parameters),
                     ..
-                } if parameters.is_empty() => TaggedCallable::named(&[]),
+                } => TaggedCallable::anonymous(parameters),
                 syntax::ModuleItem::Binding { body, .. } => tagged_function(body, name),
                 _ => Err(ResolveError::InvalidTag {
-                    message: "@tag requires a constructor with named parameters or no parameters"
-                        .into(),
+                    message: "@tag requires a constructor".into(),
                     cursor: attr.name.cursor,
                 }),
             }

@@ -11,6 +11,7 @@ mod members;
 use self::constraints::{ApplicationTypes, BindingSolution, Signature};
 use self::inference::ParameterRequirements;
 use self::members::{MemberState, TypeCandidates};
+use super::Definition;
 use super::name_resolver::{
     CallArgument, ModuleScope, ResolvedBinding, ResolvedBindingBody, ResolvedModule, ResolvedType,
     TypeScope, ValueTargets,
@@ -54,7 +55,10 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             .map(|implementation| scope.descendant(&implementation.path)),
     );
     for owner in default_owners {
-        value_scopes.push(value_scopes[owner.0]);
+        value_scopes.push(match owner {
+            Definition::Binding(id) => value_scopes[id.0],
+            Definition::Type(id) => type_scopes[id.0],
+        });
     }
     let default_inputs: HashMap<_, _> = bindings
         .iter_mut()
@@ -96,6 +100,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
                     ResolvedType::Declaration {
                         constructor,
                         members,
+                        ..
                     } => MemberState::Checked(CheckedMembers {
                         native_constructor: constructor,
                         members,
@@ -333,12 +338,6 @@ enum State<'a> {
     Declared(Type),
     Checked(TypedExpr),
     Failed(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Definition {
-    Binding(ValueId),
-    Type(TypeId),
 }
 
 struct TypeChecker<'a, 's> {
@@ -1701,7 +1700,7 @@ mod tests {
             ),
             (
                 "type Leaf: {} @tag leaf: [Leaf] Leaf",
-                "an unnamed tag function parameter requires @attr(name) or @children",
+                "an unnamed tag parameter requires @attr(name) or @children",
             ),
             (
                 "type Leaf: {} leaf = [x: Leaf] x result = <leaf x=(value)/>",
@@ -2065,6 +2064,77 @@ mod tests {
     }
 
     #[test]
+    fn declared_constructor_tag_lowers_attributes_children_and_defaults() {
+        let module = parse_from_str(
+            "type A: {} a: A
+             module ui {
+                @export @tag type Row<T>: [
+                    @attr(first) @default(= second) T, @attr(second) T, @children *T
+                ] {}
+             }
+             row = <ui.Row second=(a)>(a)(a)</ui.Row>
+             explicit = <ui.Row second=(a) first=(a)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(row) = &library.bindings[1].body else {
+            panic!()
+        };
+        let ExprKind::Body { bindings, result } = &row.kind else {
+            panic!()
+        };
+        let ExprKind::Call {
+            callee,
+            arguments,
+            type_arguments,
+        } = &result.kind
+        else {
+            panic!()
+        };
+        assert_eq!(callee.kind, ExprKind::Constructor(TypeId(1)));
+        assert_eq!(
+            type_arguments,
+            std::slice::from_ref(library.bindings[0].ty())
+        );
+        assert_eq!(arguments.len(), 3);
+        for (argument, binding) in arguments.iter().zip(bindings.iter()) {
+            assert_eq!(argument.kind, ExprKind::Reference(binding.id));
+        }
+        let ExprKind::Call {
+            callee, arguments, ..
+        } = &bindings[0].expr.kind
+        else {
+            panic!()
+        };
+        assert_eq!(arguments[0].kind, ExprKind::Reference(bindings[1].id));
+        let ExprKind::Reference(helper) = callee.kind else {
+            panic!()
+        };
+        assert!(
+            matches!(&library.binding(helper).unwrap().body, BindingBody::Definition(TypedExpr {kind: ExprKind::Lambda { parameters, body }, ..}) if body.kind == ExprKind::Reference(parameters[0]))
+        );
+        assert!(matches!(&bindings[2].expr.kind, ExprKind::Array(children) if children.len() == 2));
+        assert!(
+            matches!(&library.bindings[2].body, BindingBody::Definition(TypedExpr { kind: ExprKind::Call { arguments, .. }, .. }) if matches!(&arguments[2].kind, ExprKind::Array(children) if children.is_empty()))
+        );
+    }
+
+    #[test]
+    fn declared_constructor_defaults_are_checked_in_the_type_module() {
+        let module = parse_from_str(
+            "module ui {
+                type A: {} type B: {} outer: B
+                @tag type Panel: [@attr(x) @default(= outer) A] {}
+             }",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::TypeMismatch { .. })
+        ));
+    }
+
+    #[test]
     fn declared_tag_default_uses_a_later_named_parameter() {
         let module = parse_from_str(
             "type A: {} a: A
@@ -2411,10 +2481,7 @@ mod tests {
                 "@tag does not take an argument",
             ),
             ("@tag @tag type Panel = [] {}", "duplicate @tag attribute"),
-            (
-                "@tag type Panel: {}",
-                "@tag requires a constructor with named parameters or no parameters",
-            ),
+            ("@tag type Panel: {}", "@tag requires a constructor"),
             (
                 "type A: {} @tag type Panel = [width: A] {} panel = <Panel/>",
                 "missing tag argument \"width\"",
