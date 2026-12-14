@@ -91,6 +91,88 @@ struct Resolver<'a, 'callback> {
     first_id: usize,
 }
 
+pub(super) fn resolve_declared_defaults<'a>(
+    tag: &super::scope::TaggedCallable<'a>,
+    types: &[crate::semantics::Type],
+    scope: &ModuleScope<'a>,
+    next_id: &mut usize,
+    targets: &mut ValueTargets<'a>,
+    first_helper: usize,
+    errors: &mut Vec<ResolveError>,
+) -> Vec<(super::ResolvedBindingBody<'a>, Vec<ValueId>)> {
+    let mut resolver = Resolver {
+        declarations: vec![],
+        scopes: vec![HashMap::new()],
+        targets,
+        module: Some(scope),
+        tagged_lambda: None,
+        first_id: *next_id,
+    };
+    let mut ids = Vec::new();
+    for slot in &tag.parameters {
+        let name = slot.name.expect("a declared parameter has an attribute");
+        let id = ValueId(resolver.first_id + resolver.declarations.len());
+        resolver.declarations.push(ValueDeclaration {
+            name: name.as_str().into(),
+            cursor: name.cursor,
+        });
+        resolver
+            .targets
+            .names
+            .insert(ptr::from_ref(name), ValueTarget::Binding(id));
+        if let Some(label) = slot.label {
+            resolver.scopes[0].insert(label, id);
+        }
+        ids.push(id);
+    }
+    let mut helpers = Vec::new();
+    for (index, slot) in tag.parameters.iter().enumerate() {
+        let Some(expr) = slot.default else {
+            continue;
+        };
+        let mut references = Vec::new();
+        let resolved = resolver.resolve(expr, &mut references);
+        let references: HashSet<_> = references
+            .into_iter()
+            .map(|reference| reference.target)
+            .collect();
+        let dependencies: Vec<_> = ids
+            .iter()
+            .enumerate()
+            .filter_map(|(index, id)| references.contains(id).then_some(index))
+            .collect();
+        let inputs = dependencies
+            .iter()
+            .map(|&position| (ids[position], types[position].clone()))
+            .collect();
+        resolver.targets.defaults.insert(
+            ids[index],
+            ResolvedDefault {
+                expr,
+                dependencies,
+                captures: Vec::new(),
+            },
+        );
+        resolver
+            .targets
+            .declared_default_functions
+            .insert(ids[index], ValueId(first_helper + helpers.len()));
+        let body = match resolved {
+            Ok(()) => super::ResolvedBindingBody::Default {
+                expr,
+                inputs,
+                result: types[index].clone(),
+            },
+            Err(error) => {
+                super::ResolvedBindingBody::Failed(super::record_resolve_failure(errors, error))
+            }
+        };
+        helpers.push((body, references.into_iter().collect()));
+    }
+    *next_id += resolver.declarations.len();
+    helpers
+}
+
 impl<'a, 'callback> Resolver<'a, 'callback> {
     fn declare(&mut self, name: &'a syntax::Identifier) -> Result<ValueId, ResolveError> {
         let scope = self
@@ -318,15 +400,6 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                 };
                 let mut references = Vec::new();
                 self.resolve(default, &mut references)?;
-                if references
-                    .iter()
-                    .any(|reference| enclosing.contains(&reference.target))
-                {
-                    return Err(ResolveError::Unsupported {
-                        construct: "tag function defaults that capture enclosing local bindings",
-                        cursor: attribute.name.cursor,
-                    });
-                }
                 let referenced: HashSet<_> = references
                     .iter()
                     .map(|reference| reference.target)
@@ -341,6 +414,7 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     id,
                     ResolvedDefault {
                         expr: default,
+                        captures: referenced.intersection(&enclosing).copied().collect(),
                         dependencies,
                     },
                 );
@@ -404,7 +478,7 @@ fn resolve_tag<'a>(
         arguments[index] = match (shape, children) {
             (ChildShape::Array, _) => Some(CallArgument::Array(children)),
             (ChildShape::Single, [child]) => Some(CallArgument::Expr(child)),
-            (ChildShape::Single, []) if parameters[index].has_default => None,
+            (ChildShape::Single, []) if parameters[index].default.is_some() => None,
             (ChildShape::Single, _) => {
                 return Err(invalid(
                     format!(
@@ -446,7 +520,7 @@ fn resolve_tag<'a>(
     for (argument, parameter) in arguments.iter().zip(parameters) {
         if let Some(label) = parameter.label
             && argument.is_none()
-            && !parameter.has_default
+            && parameter.default.is_none()
         {
             return Err(invalid(
                 format!("missing tag argument {label:?}"),

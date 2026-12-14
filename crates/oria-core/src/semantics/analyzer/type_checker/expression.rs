@@ -177,27 +177,28 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 self.infer_member(base, name, expected, cursor)?
             }
             syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } => {
-                if name.type_arguments.is_some() {
+                let target = self
+                    .value_targets
+                    .get(&name.name)
+                    .expect("the value name was resolved");
+                let generic = match target {
+                    ValueTarget::Binding(id) => self
+                        .binding(id)
+                        .is_some_and(|binding| !binding.parameters.is_empty()),
+                    ValueTarget::Constructor(_, parameters) => !parameters.is_empty(),
+                    ValueTarget::Contract(_) => false,
+                };
+                if generic || name.type_arguments.is_some() {
                     let actual = self.infer_specialized_reference(name, expected, cursor)?;
                     self.check_expected(&actual.ty, expected, cursor)?;
                     return Ok(actual);
                 }
-                let id = match self
-                    .value_targets
-                    .get(&name.name)
-                    .expect("the value name was resolved")
-                {
+                let id = match target {
                     ValueTarget::Binding(id) => id,
                     ValueTarget::Contract(contract) => {
                         return self.contract_reference(contract, name, expected, cursor);
                     }
                     ValueTarget::Constructor(id, parameters) => {
-                        if !parameters.is_empty() {
-                            return Err(CheckError::Unsupported {
-                                construct: "generic constructor references outside a call",
-                                cursor,
-                            });
-                        }
                         let constructor = self.constructor(id, parameters, cursor)?;
                         self.check_expected(&constructor.ty, expected, cursor)?;
                         return Ok(constructor);
@@ -209,15 +210,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
                         if let Some(requirements) = self.parameter_requirements.get_mut(&id) {
                             requirements.use_type(expected, &name.name, cursor)?
                         } else {
-                            if self
-                                .binding(id)
-                                .is_some_and(|binding| !binding.parameters.is_empty())
-                            {
-                                return Err(CheckError::Unsupported {
-                                    construct: "generic value references without type arguments",
-                                    cursor,
-                                });
-                            }
                             self.reference_binding(id, cursor)?
                         }
                     }
@@ -483,7 +475,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     }
                     .into_expr(),
                 ),
-                bindings,
+                bindings: bindings.into(),
             },
         })
     }
@@ -565,7 +557,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             ty: result.ty.clone(),
             kind: ExprKind::Body {
                 result: Box::new(result),
-                bindings,
+                bindings: bindings.into(),
             },
         })
     }

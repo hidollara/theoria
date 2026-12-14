@@ -253,6 +253,64 @@ impl<'a, 's> TypeChecker<'a, 's> {
         })
     }
 
+    pub(super) fn close_default_functions(&mut self, named_bindings: usize) {
+        for (index, binding) in self.bindings.iter().take(named_bindings).enumerate() {
+            let Some(lambda) = self.value_scopes[index].tagged_lambda(binding.name.as_str()) else {
+                continue;
+            };
+            let super::State::Checked(value) = &binding.state else {
+                continue;
+            };
+            for parameter in &lambda.parameters {
+                let id = self.value_targets.local_id(&parameter.item.name);
+                let Some(default) = self.value_targets.parameter_default(id) else {
+                    continue;
+                };
+                if default.captures.is_empty() {
+                    continue;
+                }
+                let mut scopes = Vec::new();
+                let mut captured_depth = 0;
+                let mut current = value;
+                loop {
+                    match &current.kind {
+                        ExprKind::Ascribed(inner) => current = inner,
+                        ExprKind::Body { result, bindings } => {
+                            scopes.push(bindings);
+                            if bindings
+                                .iter()
+                                .any(|binding| default.captures.contains(&binding.id))
+                            {
+                                captured_depth = scopes.len();
+                            }
+                            current = result;
+                        }
+                        _ => break,
+                    }
+                }
+                let helper = self.default_functions[&id];
+                let mut binding = self
+                    .generated_defaults
+                    .remove(&helper)
+                    .expect("checked default function");
+                let BindingBody::Definition(mut function) = binding.body else {
+                    unreachable!()
+                };
+                for scope in scopes[..captured_depth].iter().rev() {
+                    function = TypedExpr {
+                        ty: function.ty.clone(),
+                        kind: ExprKind::Body {
+                            result: Box::new(function),
+                            bindings: std::sync::Arc::clone(scope),
+                        },
+                    };
+                }
+                binding.body = BindingBody::Definition(function);
+                self.generated_defaults.insert(helper, binding);
+            }
+        }
+    }
+
     pub(super) fn save_default_functions(
         &mut self,
         name: &str,

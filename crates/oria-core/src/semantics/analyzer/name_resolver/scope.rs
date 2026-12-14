@@ -12,7 +12,7 @@ pub(super) struct TaggedCallable<'a> {
 pub(super) struct TagParameter<'a> {
     pub(super) name: Option<&'a syntax::Identifier>,
     pub(super) label: Option<&'a str>,
-    pub(super) has_default: bool,
+    pub(super) default: Option<&'a syntax::Expr>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,9 +67,19 @@ impl<'a> TaggedCallable<'a> {
         let mut slots = Vec::new();
         let mut children = None;
         for (index, (name, ty, attributes)) in parameters.enumerate() {
-            let has_default = attributes
+            let mut defaults = attributes
                 .iter()
-                .any(|attr| attr.name.as_str() == "default");
+                .filter(|attr| attr.name.as_str() == "default");
+            let default = defaults.next().map(|attr| match &attr.argument {
+                Some(syntax::AttributeArg::Expr(expr)) => Ok(expr.as_ref()),
+                _ => Err(ResolveError::InvalidDefault { message: "@default requires an expression written as @default(= expression)", cursor: attr.name.cursor }),
+            }).transpose()?;
+            if let Some(attr) = defaults.next() {
+                return Err(ResolveError::InvalidDefault {
+                    message: "duplicate @default attribute",
+                    cursor: attr.name.cursor,
+                });
+            }
             let mut children_attributes = attributes
                 .iter()
                 .filter(|attr| attr.name.as_str() == "children");
@@ -106,9 +116,9 @@ impl<'a> TaggedCallable<'a> {
                 };
                 children = Some((index, ChildShape::declared(ty)));
                 slots.push(TagParameter {
-                    name,
+                    name: name.or(Some(&attr.name)),
                     label: None,
-                    has_default,
+                    default,
                 });
                 continue;
             }
@@ -131,8 +141,7 @@ impl<'a> TaggedCallable<'a> {
                 label
             } else {
                 name.ok_or_else(|| ResolveError::InvalidTag {
-                    message: "an unnamed tag function parameter requires @attr(name) or @children"
-                        .into(),
+                    message: "an unnamed tag parameter requires @attr(name) or @children".into(),
                     cursor: None,
                 })?
             };
@@ -147,9 +156,9 @@ impl<'a> TaggedCallable<'a> {
                 });
             }
             slots.push(TagParameter {
-                name,
+                name: name.or(Some(label)),
                 label: Some(label.as_str()),
-                has_default,
+                default,
             });
         }
         Ok(Self {
@@ -483,6 +492,13 @@ impl<'a> ModuleScope<'a> {
         }
     }
 
+    pub(in crate::semantics::analyzer) fn tagged_lambda(
+        &self,
+        name: &str,
+    ) -> Option<&'a syntax::Lambda> {
+        self.tags.get(name)?.as_ref().ok()?.lambda
+    }
+
     fn register_tag(
         &mut self,
         item: &'a syntax::Attributed<syntax::ModuleItem>,
@@ -524,11 +540,10 @@ impl<'a> ModuleScope<'a> {
                 syntax::ModuleItem::TypeDeclaration {
                     constructor: Some(parameters),
                     ..
-                } if parameters.is_empty() => TaggedCallable::named(&[]),
+                } => TaggedCallable::anonymous(parameters),
                 syntax::ModuleItem::Binding { body, .. } => tagged_function(body, name),
                 _ => Err(ResolveError::InvalidTag {
-                    message: "@tag requires a constructor with named parameters or no parameters"
-                        .into(),
+                    message: "@tag requires a constructor".into(),
                     cursor: attr.name.cursor,
                 }),
             }
@@ -674,29 +689,14 @@ fn tagged_function<'a>(
         message: "@tag requires a function type declaration or a lambda definition".into(),
         cursor: name.cursor,
     })?;
-    result
-        .and_then(|signature| {
-            if signature.lambda.is_none()
-                && signature
-                    .parameters
-                    .iter()
-                    .any(|parameter| parameter.has_default)
-            {
-                return Err(ResolveError::Unsupported {
-                    construct: "defaults on type-only tag function declarations",
-                    cursor: name.cursor,
-                });
-            }
-            Ok(signature)
-        })
-        .map_err(|error| match error {
-            ResolveError::InvalidTag {
-                message,
-                cursor: None,
-            } => ResolveError::InvalidTag {
-                message,
-                cursor: name.cursor,
-            },
-            error => error,
-        })
+    result.map_err(|error| match error {
+        ResolveError::InvalidTag {
+            message,
+            cursor: None,
+        } => ResolveError::InvalidTag {
+            message,
+            cursor: name.cursor,
+        },
+        error => error,
+    })
 }

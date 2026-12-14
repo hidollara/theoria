@@ -4,7 +4,8 @@ use super::{
     TypeId, ValueId,
 };
 use crate::{Cursor, syntax};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Library {
@@ -27,18 +28,19 @@ impl Library {
         contracts: Contracts,
     ) -> Self {
         let mut warnings = Vec::new();
+        let mut visited = HashSet::new();
         for binding in bindings
             .iter()
             .chain(generated_bindings.iter().map(|(_, binding)| binding))
         {
             if let BindingBody::Definition(expr) = &binding.body {
-                expr.collect_warnings(&mut warnings);
+                expr.collect_warnings(&mut warnings, &mut visited);
             }
         }
         for members in members.iter().flatten() {
             if let Some(definition) = &members.definition {
                 for binding in &definition.bindings {
-                    binding.expr.collect_warnings(&mut warnings);
+                    binding.expr.collect_warnings(&mut warnings, &mut visited);
                 }
             }
         }
@@ -158,7 +160,7 @@ pub struct TypedExpr {
 }
 
 impl TypedExpr {
-    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
+    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>, visited: &mut HashSet<ValueId>) {
         let children = match &self.kind {
             ExprKind::Reference(_)
             | ExprKind::Constructor(_)
@@ -172,20 +174,22 @@ impl TypedExpr {
             | ExprKind::Ascribed(inner)
             | ExprKind::Specialized { target: inner, .. }
             | ExprKind::Lambda { body: inner, .. } => {
-                inner.collect_warnings(warnings);
+                inner.collect_warnings(warnings, visited);
                 return;
             }
             ExprKind::Body { result, bindings } => {
-                result.collect_warnings(warnings);
-                for binding in bindings {
-                    binding.expr.collect_warnings(warnings);
+                result.collect_warnings(warnings, visited);
+                for binding in bindings.iter() {
+                    if visited.insert(binding.id) {
+                        binding.expr.collect_warnings(warnings, visited);
+                    }
                 }
                 return;
             }
             ExprKind::Call {
                 callee, arguments, ..
             } => {
-                callee.collect_warnings(warnings);
+                callee.collect_warnings(warnings, visited);
                 arguments
             }
             ExprKind::Match {
@@ -194,7 +198,7 @@ impl TypedExpr {
                 unreachable_branches,
             } => {
                 for argument in arguments {
-                    argument.collect_warnings(warnings);
+                    argument.collect_warnings(warnings, visited);
                 }
                 warnings.extend(
                     unreachable_branches
@@ -206,7 +210,7 @@ impl TypedExpr {
             ExprKind::Array(items) => items,
         };
         for child in children {
-            child.collect_warnings(warnings);
+            child.collect_warnings(warnings, visited);
         }
     }
 }
@@ -245,7 +249,7 @@ pub enum ExprKind {
     Array(Vec<TypedExpr>),
     Body {
         result: Box<TypedExpr>,
-        bindings: Vec<LocalBinding>,
+        bindings: Arc<[LocalBinding]>,
     },
     Lambda {
         parameters: Vec<ValueId>,
