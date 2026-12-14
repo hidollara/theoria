@@ -1362,17 +1362,98 @@ mod tests {
     }
 
     #[test]
-    fn deferred_declarations_are_reported_without_checking_their_contents() {
-        for (source, expected) in [
-            ("module ui", "module declarations"),
-            ("alias Card = Panel", "aliases"),
+    fn unloaded_module_declarations_are_reported() {
+        let module = parse_from_str("module ui").unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::Resolve(ResolveError::Unsupported {
+                construct: "module declarations",
+                cursor: Some(_)
+            }))
+        ));
+    }
+
+    #[test]
+    fn aliases_share_the_original_type_constructor_tag_and_exports() {
+        let module = parse_from_str(
+            "@export alias Card = widgets.View
+             @export alias widgets = controls
+             module controls {
+                 @export alias View = Panel
+                 @tag type Panel<T> = [@attr(content) value: T] {}
+             }
+             type A: [] {}
+             create = Card<A>
+             original = widgets.View<A>
+             rendered = <Card content=(A())/>
+             accept: [Card<A>] A",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let exports = library.exports();
+        let widgets = exports.module("widgets").unwrap();
+        assert_eq!(
+            exports.type_id("Card").unwrap(),
+            widgets.type_id("View").unwrap()
+        );
+        assert_eq!(
+            exports.value("Card").unwrap(),
+            widgets.value("View").unwrap()
+        );
+        assert_eq!(library.bindings[0].body, library.bindings[1].body);
+        let Type::Function { parameters, .. } = library.bindings[3].ty() else {
+            panic!()
+        };
+        assert_eq!(
+            parameters.as_slice(),
+            std::slice::from_ref(library.bindings[2].ty())
+        );
+    }
+
+    #[test]
+    fn contract_and_value_aliases_keep_implementation_and_binding_identity() {
+        let module = parse_from_str(
+            "type A: [] {}
+             @export contract result: A
+             @export alias projected = result
+             impl A: projected
+             @export id<T> = [x: T] x
+             @export alias identity = id
+             value = projected(identity(A()))",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let exports = library.exports();
+        assert_eq!(
+            exports.contract("projected").unwrap(),
+            exports.contract("result").unwrap()
+        );
+        assert_eq!(
+            exports.value("identity").unwrap(),
+            exports.value("id").unwrap()
+        );
+        assert_eq!(library.implementations().len(), 1);
+    }
+
+    #[test]
+    fn invalid_alias_targets_and_cycles_are_diagnosed_without_a_use() {
+        for (source, message) in [
+            ("alias a = b alias b = a", "cyclic alias"),
+            ("alias a = missing", "unknown alias target"),
+            (
+                "alias a = ui.secret module ui { type secret: {} }",
+                "is private",
+            ),
+            ("type A: {} alias A = A", "already declared"),
         ] {
             let module = parse_from_str(source).unwrap();
-            assert!(matches!(
-                check_bindings(&module),
-                Err(CheckError::Resolve(ResolveError::Unsupported { construct, cursor: Some(_) }))
-                    if construct == expected
-            ));
+            assert!(
+                check_bindings(&module)
+                    .unwrap_err()
+                    .to_string()
+                    .contains(message),
+                "{source}"
+            );
         }
     }
 

@@ -1,14 +1,19 @@
+mod aliases;
+
 use super::{ResolveError, ValueTarget};
 use crate::semantics::{ContractId, ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
 use std::collections::{HashMap, HashSet};
+use std::{rc::Rc, sync::Arc};
 
+#[derive(Clone)]
 pub(super) struct TaggedCallable<'a> {
     pub(super) parameters: Vec<TagParameter<'a>>,
     pub(super) children: Option<(usize, ChildShape)>,
     pub(super) lambda: Option<&'a syntax::Lambda>,
 }
 
+#[derive(Clone)]
 pub(super) struct TagParameter<'a> {
     pub(super) name: Option<&'a syntax::Identifier>,
     pub(super) label: Option<&'a str>,
@@ -180,7 +185,8 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) value_errors: HashMap<&'a str, ResolveError>,
     pub(super) module_errors: HashMap<&'a str, ResolveError>,
     pub(super) tags: HashMap<&'a str, Result<TaggedCallable<'a>, ResolveError>>,
-    pub(super) modules: HashMap<&'a str, ModuleScope<'a>>,
+    pub(super) modules: HashMap<&'a str, Rc<ModuleScope<'a>>>,
+    aliases: HashSet<&'a str>,
     exported_types: HashSet<&'a str>,
     exported_values: HashSet<&'a str>,
     exported_modules: HashSet<&'a str>,
@@ -189,6 +195,10 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
 
 impl<'a> ModuleScope<'a> {
     pub(in crate::semantics::analyzer) fn exports(&self) -> Exports {
+        self.collect_exports(&mut HashMap::new())
+    }
+
+    fn collect_exports(&self, modules: &mut HashMap<*const Self, Arc<Exports>>) -> Exports {
         Exports {
             contracts: self
                 .exported_contracts
@@ -215,7 +225,18 @@ impl<'a> ModuleScope<'a> {
             modules: self
                 .exported_modules
                 .iter()
-                .map(|&name| (name.into(), self.modules[name].exports()))
+                .map(|&name| {
+                    let module = &self.modules[name];
+                    let key = Rc::as_ptr(module);
+                    let exports = if let Some(exports) = modules.get(&key) {
+                        Arc::clone(exports)
+                    } else {
+                        let exports = Arc::new(module.collect_exports(modules));
+                        modules.insert(key, Arc::clone(&exports));
+                        exports
+                    };
+                    (name.into(), exports)
+                })
                 .collect(),
         }
     }
@@ -306,9 +327,10 @@ impl<'a> ModuleScope<'a> {
                     continue;
                 }
                 let child = Self::collect_names(body, declarations, next_id, next_contract, errors);
-                scope.modules.insert(name.as_str(), child);
+                scope.modules.insert(name.as_str(), Rc::new(child));
             }
         }
+        scope.resolve_aliases(module, errors);
         scope
     }
 
@@ -359,15 +381,24 @@ impl<'a> ModuleScope<'a> {
         type_scopes: &mut [&'s Self],
         value_scopes: &mut [&'s Self],
     ) {
-        for id in self.types.values() {
+        for (name, id) in &self.types {
+            if self.aliases.contains(name) {
+                continue;
+            }
             type_scopes[id.0] = self;
         }
-        for target in self.values.values() {
+        for (name, target) in &self.values {
+            if self.aliases.contains(name) {
+                continue;
+            }
             if let ValueTarget::Binding(id) = target {
                 value_scopes[id.0] = self;
             }
         }
-        for module in self.modules.values() {
+        for (name, module) in &self.modules {
+            if self.aliases.contains(name) {
+                continue;
+            }
             module.assign_definition_scopes(type_scopes, value_scopes);
         }
     }
@@ -561,7 +592,7 @@ impl<'a> ModuleScope<'a> {
     ) -> Self {
         let mut scope = Self::default();
         for item in &module.items {
-            let (construct, cursor) = match &item.item {
+            match &item.item {
                 syntax::ModuleItem::TypeDeclaration {
                     name, parameters, ..
                 }
@@ -629,10 +660,9 @@ impl<'a> ModuleScope<'a> {
                     continue;
                 }
                 syntax::ModuleItem::Contract { .. } | syntax::ModuleItem::Impl { .. } => continue,
-                syntax::ModuleItem::Alias { name, .. } => ("aliases", name.cursor),
+                syntax::ModuleItem::Alias { .. } => continue,
                 syntax::ModuleItem::Binding { .. } => continue,
             };
-            errors.push(ResolveError::Unsupported { construct, cursor });
         }
         scope
     }

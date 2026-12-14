@@ -106,7 +106,7 @@ pub struct Exports {
     pub(crate) contracts: HashMap<Box<str>, ContractId>,
     pub(crate) types: HashMap<Box<str>, TypeId>,
     pub(crate) values: HashMap<Box<str>, ExportedValue>,
-    pub(crate) modules: HashMap<Box<str>, Exports>,
+    pub(crate) modules: HashMap<Box<str>, Arc<Exports>>,
 }
 
 impl Exports {
@@ -122,7 +122,7 @@ impl Exports {
     }
 
     pub fn module(&self, name: &str) -> Option<&Self> {
-        self.modules.get(name)
+        self.modules.get(name).map(AsRef::as_ref)
     }
 }
 

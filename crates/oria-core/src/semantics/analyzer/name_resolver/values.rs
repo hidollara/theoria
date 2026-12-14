@@ -345,15 +345,18 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                 if reference.type_arguments.is_none()
                     && self.local_value(reference.name.as_str()).is_none() =>
             {
-                Ok(self
-                    .module
-                    .and_then(|scope| scope.modules.get(reference.name.as_str())))
+                Ok(self.module.and_then(|scope| {
+                    scope
+                        .modules
+                        .get(reference.name.as_str())
+                        .map(AsRef::as_ref)
+                }))
             }
             syntax::Expr::Member { base, name } if name.type_arguments.is_none() => {
                 let Some(parent) = self.module_prefix(base)? else {
                     return Ok(None);
                 };
-                let child = parent.modules.get(name.name.as_str());
+                let child = parent.modules.get(name.name.as_str()).map(AsRef::as_ref);
                 if child.is_some() {
                     parent.require_module_export(&name.name)?;
                 }

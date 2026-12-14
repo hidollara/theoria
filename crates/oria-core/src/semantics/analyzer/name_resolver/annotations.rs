@@ -6,7 +6,7 @@ use crate::{Cursor, syntax};
 pub fn resolve_binding_types(module: &syntax::Module) -> Result<BindingTypes, ResolveError> {
     let mut declarations = Vec::new();
     let mut errors = Vec::new();
-    let scope = ModuleScope::collect_type_names(module, &mut declarations, &mut errors);
+    let scope = ModuleScope::collect_names(module, &mut declarations, &mut 0, &mut 0, &mut errors);
     if let Some(error) = errors.into_iter().next() {
         return Err(error);
     }
