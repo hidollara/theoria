@@ -1,5 +1,5 @@
 use super::{ResolveError, ValueTarget};
-use crate::semantics::{ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
+use crate::semantics::{ContractId, ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
 use crate::syntax;
 use std::collections::{HashMap, HashSet};
 
@@ -12,7 +12,7 @@ pub(super) struct TaggedCallable<'a> {
 pub(super) struct TagParameter<'a> {
     pub(super) name: Option<&'a syntax::Identifier>,
     pub(super) label: Option<&'a str>,
-    pub(super) has_default: bool,
+    pub(super) default: Option<&'a syntax::Expr>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,9 +67,19 @@ impl<'a> TaggedCallable<'a> {
         let mut slots = Vec::new();
         let mut children = None;
         for (index, (name, ty, attributes)) in parameters.enumerate() {
-            let has_default = attributes
+            let mut defaults = attributes
                 .iter()
-                .any(|attr| attr.name.as_str() == "default");
+                .filter(|attr| attr.name.as_str() == "default");
+            let default = defaults.next().map(|attr| match &attr.argument {
+                Some(syntax::AttributeArg::Expr(expr)) => Ok(expr.as_ref()),
+                _ => Err(ResolveError::InvalidDefault { message: "@default requires an expression written as @default(= expression)", cursor: attr.name.cursor }),
+            }).transpose()?;
+            if let Some(attr) = defaults.next() {
+                return Err(ResolveError::InvalidDefault {
+                    message: "duplicate @default attribute",
+                    cursor: attr.name.cursor,
+                });
+            }
             let mut children_attributes = attributes
                 .iter()
                 .filter(|attr| attr.name.as_str() == "children");
@@ -106,9 +116,9 @@ impl<'a> TaggedCallable<'a> {
                 };
                 children = Some((index, ChildShape::declared(ty)));
                 slots.push(TagParameter {
-                    name,
+                    name: name.or(Some(&attr.name)),
                     label: None,
-                    has_default,
+                    default,
                 });
                 continue;
             }
@@ -131,8 +141,7 @@ impl<'a> TaggedCallable<'a> {
                 label
             } else {
                 name.ok_or_else(|| ResolveError::InvalidTag {
-                    message: "an unnamed tag function parameter requires @attr(name) or @children"
-                        .into(),
+                    message: "an unnamed tag parameter requires @attr(name) or @children".into(),
                     cursor: None,
                 })?
             };
@@ -147,9 +156,9 @@ impl<'a> TaggedCallable<'a> {
                 });
             }
             slots.push(TagParameter {
-                name,
+                name: name.or(Some(label)),
                 label: Some(label.as_str()),
-                has_default,
+                default,
             });
         }
         Ok(Self {
@@ -162,6 +171,9 @@ impl<'a> TaggedCallable<'a> {
 
 #[derive(Default)]
 pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
+    pub(in crate::semantics::analyzer) type_parameters:
+        HashMap<TypeId, &'a [syntax::TypeParameter]>,
+    pub(super) contracts: HashMap<&'a str, ContractId>,
     pub(super) types: HashMap<&'a str, TypeId>,
     pub(super) values: HashMap<&'a str, ValueTarget<'a>>,
     pub(super) type_errors: HashMap<&'a str, ResolveError>,
@@ -172,11 +184,17 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     exported_types: HashSet<&'a str>,
     exported_values: HashSet<&'a str>,
     exported_modules: HashSet<&'a str>,
+    exported_contracts: HashSet<&'a str>,
 }
 
 impl<'a> ModuleScope<'a> {
     pub(in crate::semantics::analyzer) fn exports(&self) -> Exports {
         Exports {
+            contracts: self
+                .exported_contracts
+                .iter()
+                .map(|&name| (name.into(), self.contracts[name]))
+                .collect(),
             types: self
                 .exported_types
                 .iter()
@@ -189,6 +207,7 @@ impl<'a> ModuleScope<'a> {
                     let value = match self.values[name] {
                         ValueTarget::Binding(id) => ExportedValue::Binding(id),
                         ValueTarget::Constructor(id, _) => ExportedValue::Constructor(id),
+                        ValueTarget::Contract(_) => unreachable!("contracts have separate exports"),
                     };
                     (name.into(), value)
                 })
@@ -205,6 +224,7 @@ impl<'a> ModuleScope<'a> {
         module: &'a syntax::Module,
         declarations: &mut Vec<TypeDeclaration>,
         next_id: &mut usize,
+        next_contract: &mut usize,
         errors: &mut Vec<ResolveError>,
     ) -> Self {
         let mut scope = Self::collect_type_names(module, declarations, errors);
@@ -214,9 +234,23 @@ impl<'a> ModuleScope<'a> {
                 syntax::ModuleItem::Binding { name, .. }
                 | syntax::ModuleItem::TypeDeclaration { name, .. }
                 | syntax::ModuleItem::TypeDefinition { name, .. }
+                | syntax::ModuleItem::Contract { name, .. }
                 | syntax::ModuleItem::Module { name, .. } => name,
                 _ => continue,
             };
+            if matches!(item.item, syntax::ModuleItem::Contract { .. }) {
+                let std::collections::hash_map::Entry::Vacant(entry) =
+                    scope.contracts.entry(name.as_str())
+                else {
+                    errors.push(ResolveError::DuplicateContract {
+                        name: name.as_str().into(),
+                        cursor: name.cursor,
+                    });
+                    continue;
+                };
+                entry.insert(ContractId(*next_contract));
+                *next_contract += 1;
+            }
             let mut attributes = item
                 .attributes
                 .iter()
@@ -240,6 +274,9 @@ impl<'a> ModuleScope<'a> {
                     }
                     syntax::ModuleItem::Module { .. } => {
                         scope.exported_modules.insert(name.as_str());
+                    }
+                    syntax::ModuleItem::Contract { .. } => {
+                        scope.exported_contracts.insert(name.as_str());
                     }
                     syntax::ModuleItem::TypeDefinition { .. }
                     | syntax::ModuleItem::TypeDeclaration {
@@ -268,11 +305,42 @@ impl<'a> ModuleScope<'a> {
                     });
                     continue;
                 }
-                let child = Self::collect_names(body, declarations, next_id, errors);
+                let child = Self::collect_names(body, declarations, next_id, next_contract, errors);
                 scope.modules.insert(name.as_str(), child);
             }
         }
         scope
+    }
+
+    pub(in crate::semantics::analyzer) fn descendant(&self, path: &[&str]) -> &Self {
+        path.iter().fold(self, |scope, &name| {
+            scope
+                .modules
+                .get(name)
+                .expect("the module path was collected")
+        })
+    }
+
+    pub(super) fn contract_id(
+        &self,
+        reference: &syntax::ContractRef,
+    ) -> Result<ContractId, ResolveError> {
+        let (name, path) = reference
+            .name
+            .as_slice()
+            .split_last()
+            .expect("a contract reference has a name");
+        let scope = self.module_path(path)?;
+        let id = scope.contracts.get(name.as_str()).copied().ok_or_else(|| {
+            ResolveError::UnknownContract {
+                name: name.as_str().into(),
+                cursor: name.cursor,
+            }
+        })?;
+        if !path.is_empty() {
+            require_export(&scope.exported_contracts, name)?;
+        }
+        Ok(id)
     }
 
     pub(in crate::semantics::analyzer) fn definition_scopes(
@@ -336,6 +404,26 @@ impl<'a> ModuleScope<'a> {
         name: &syntax::Identifier,
     ) -> Result<(), ResolveError> {
         require_export(&self.exported_values, name)
+    }
+
+    pub(super) fn value_target(
+        &self,
+        name: &syntax::Identifier,
+        qualified: bool,
+    ) -> Result<Option<ValueTarget<'a>>, ResolveError> {
+        if let Some(&target) = self.values.get(name.as_str()) {
+            if qualified {
+                self.require_value_export(name)?;
+            }
+            return Ok(Some(target));
+        }
+        if let Some(&contract) = self.contracts.get(name.as_str()) {
+            if qualified {
+                require_export(&self.exported_contracts, name)?;
+            }
+            return Ok(Some(ValueTarget::Contract(contract)));
+        }
+        Ok(None)
     }
 
     pub(super) fn require_type_export(
@@ -404,6 +492,13 @@ impl<'a> ModuleScope<'a> {
         }
     }
 
+    pub(in crate::semantics::analyzer) fn tagged_lambda(
+        &self,
+        name: &str,
+    ) -> Option<&'a syntax::Lambda> {
+        self.tags.get(name)?.as_ref().ok()?.lambda
+    }
+
     fn register_tag(
         &mut self,
         item: &'a syntax::Attributed<syntax::ModuleItem>,
@@ -445,11 +540,10 @@ impl<'a> ModuleScope<'a> {
                 syntax::ModuleItem::TypeDeclaration {
                     constructor: Some(parameters),
                     ..
-                } if parameters.is_empty() => TaggedCallable::named(&[]),
+                } => TaggedCallable::anonymous(parameters),
                 syntax::ModuleItem::Binding { body, .. } => tagged_function(body, name),
                 _ => Err(ResolveError::InvalidTag {
-                    message: "@tag requires a constructor with named parameters or no parameters"
-                        .into(),
+                    message: "@tag requires a constructor".into(),
                     cursor: attr.name.cursor,
                 }),
             }
@@ -489,7 +583,11 @@ impl<'a> ModuleScope<'a> {
                         }
                         continue;
                     };
-                    entry.insert(TypeId(declarations.len()));
+                    let id = TypeId(declarations.len());
+                    entry.insert(id);
+                    scope
+                        .type_parameters
+                        .insert(id, parameters.as_deref().unwrap_or_default());
                     let mut parsers = item
                         .attributes
                         .iter()
@@ -512,6 +610,7 @@ impl<'a> ModuleScope<'a> {
                     declarations.push(TypeDeclaration {
                         name: name.as_str().into(),
                         parameter_count: parameters.as_deref().unwrap_or_default().len(),
+                        bounds: vec![],
                         has_literal_parser: parser.is_some(),
                     });
                     continue;
@@ -529,15 +628,7 @@ impl<'a> ModuleScope<'a> {
                     errors.push(error);
                     continue;
                 }
-                syntax::ModuleItem::Contract { name, .. } => ("contracts", name.cursor),
-                syntax::ModuleItem::Impl { contract, .. } => (
-                    "contract implementations",
-                    contract
-                        .name
-                        .as_slice()
-                        .first()
-                        .and_then(|name| name.cursor),
-                ),
+                syntax::ModuleItem::Contract { .. } | syntax::ModuleItem::Impl { .. } => continue,
                 syntax::ModuleItem::Alias { name, .. } => ("aliases", name.cursor),
                 syntax::ModuleItem::Binding { .. } => continue,
             };
@@ -598,29 +689,14 @@ fn tagged_function<'a>(
         message: "@tag requires a function type declaration or a lambda definition".into(),
         cursor: name.cursor,
     })?;
-    result
-        .and_then(|signature| {
-            if signature.lambda.is_none()
-                && signature
-                    .parameters
-                    .iter()
-                    .any(|parameter| parameter.has_default)
-            {
-                return Err(ResolveError::Unsupported {
-                    construct: "defaults on type-only tag function declarations",
-                    cursor: name.cursor,
-                });
-            }
-            Ok(signature)
-        })
-        .map_err(|error| match error {
-            ResolveError::InvalidTag {
-                message,
-                cursor: None,
-            } => ResolveError::InvalidTag {
-                message,
-                cursor: name.cursor,
-            },
-            error => error,
-        })
+    result.map_err(|error| match error {
+        ResolveError::InvalidTag {
+            message,
+            cursor: None,
+        } => ResolveError::InvalidTag {
+            message,
+            cursor: name.cursor,
+        },
+        error => error,
+    })
 }

@@ -17,6 +17,25 @@ struct Bounds {
 }
 
 impl Constraints<'_> {
+    pub(super) fn unify_known_equalities(&mut self) -> bool {
+        let mut equalities = std::mem::take(&mut self.equalities);
+        loop {
+            let mut linked = false;
+            let Some(pending) = self.solve_equalities(equalities, |_| linked = true) else {
+                return false;
+            };
+            if !linked || pending.is_empty() {
+                // A union that still contains variables may admit a common instance.
+                let compatible = pending.iter().all(|&(left, right)| {
+                    self.fixed_union_arms_fit(left, right) && self.fixed_union_arms_fit(right, left)
+                });
+                self.equalities = pending;
+                return compatible;
+            }
+            equalities = pending;
+        }
+    }
+
     fn solve_equalities(
         &mut self,
         mut equalities: Vec<(TermId, TermId)>,

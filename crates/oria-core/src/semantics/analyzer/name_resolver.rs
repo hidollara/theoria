@@ -1,15 +1,22 @@
 mod annotations;
+mod contracts;
 mod scope;
 mod values;
 
 pub(super) use self::annotations::TypeScope;
 pub use self::annotations::resolve_binding_types;
+pub(super) use self::contracts::ResolvedImplementation;
+pub(super) use self::contracts::resolve_bounds;
 pub(super) use self::scope::ModuleScope;
 pub use self::values::resolve_values;
 
 use self::annotations::{resolve_type, resolve_type_with};
 use self::values::{resolve_definition, resolve_type_body};
-use crate::semantics::{MemberDeclaration, ResolveError, Type, TypeDeclaration, TypeId, ValueId};
+use super::Definition;
+use crate::semantics::{
+    ContractDeclaration, ContractId, MemberDeclaration, ResolveError, Type, TypeDeclaration,
+    TypeId, ValueId,
+};
 use crate::syntax;
 use std::{
     collections::{HashMap, HashSet},
@@ -19,8 +26,15 @@ use std::{
 pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
     let mut declarations = Vec::new();
     let mut next_id = 0;
+    let mut contract_count = 0;
     let mut errors = Vec::new();
-    let scope = ModuleScope::collect_names(root, &mut declarations, &mut next_id, &mut errors);
+    let scope = ModuleScope::collect_names(
+        root,
+        &mut declarations,
+        &mut next_id,
+        &mut contract_count,
+        &mut errors,
+    );
 
     let mut bindings = Vec::new();
     let mut members: Vec<_> = (0..declarations.len()).map(|_| None).collect();
@@ -32,9 +46,112 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         &mut members,
         &mut errors,
     );
+    // Implementations are checked as ordinary functions with a required type.
+    // Their bindings have IDs, but no name in the module's value namespace.
+    let named_bindings = bindings.len();
+    let (contracts, implementations) = contracts::resolve_contracts(
+        root,
+        &scope,
+        &mut declarations,
+        contract_count,
+        &mut bindings,
+        &mut errors,
+    );
     let mut value_targets = ValueTargets::default();
+    let (type_scopes, mut value_scopes) =
+        scope.definition_scopes(declarations.len(), named_bindings);
+    value_scopes.extend(
+        implementations
+            .iter()
+            .map(|implementation| scope.descendant(&implementation.path)),
+    );
+    // Reserve module-level helper IDs before assigning IDs to their local parameters.
+    let functions =
+        bindings
+            .iter()
+            .zip(&value_scopes)
+            .enumerate()
+            .filter_map(|(index, (binding, &scope))| {
+                let ResolvedBindingBody::Declaration(Type::Function { parameters, .. }) =
+                    &binding.body
+                else {
+                    return None;
+                };
+                Some((
+                    Definition::Binding(ValueId(index)),
+                    binding.name,
+                    binding.parameters,
+                    parameters,
+                    scope,
+                ))
+            });
+    let constructors =
+        members
+            .iter()
+            .zip(&type_scopes)
+            .enumerate()
+            .filter_map(|(index, (member, &scope))| {
+                let Some(ResolvedType::Declaration {
+                    name,
+                    constructor: Some(parameters),
+                    ..
+                }) = member
+                else {
+                    return None;
+                };
+                let id = TypeId(index);
+                Some((
+                    Definition::Type(id),
+                    *name,
+                    scope.type_parameters[&id],
+                    parameters,
+                    scope,
+                ))
+            });
+    let declared_defaults: Vec<_> = functions
+        .chain(constructors)
+        .filter_map(|(owner, name, generics, types, scope)| {
+            let tag = scope.tags.get(name.as_str())?.as_ref().ok()?;
+            tag.parameters
+                .iter()
+                .any(|slot| slot.default.is_some())
+                .then(|| (owner, name, generics, types.clone(), tag, scope))
+        })
+        .collect();
+    next_id = bindings.len()
+        + declared_defaults
+            .iter()
+            .map(|(_, _, _, _, tag, _)| {
+                tag.parameters
+                    .iter()
+                    .filter(|slot| slot.default.is_some())
+                    .count()
+            })
+            .sum::<usize>();
+    let mut helper_dependencies = Vec::new();
+    let mut default_owners = Vec::new();
+    let first_helper = bindings.len();
+    for (owner, name, generics, types, tag, scope) in declared_defaults {
+        for (body, references) in values::resolve_declared_defaults(
+            tag,
+            &types,
+            scope,
+            &mut next_id,
+            &mut value_targets,
+            bindings.len(),
+            &mut errors,
+        ) {
+            default_owners.push(owner);
+            bindings.push(ResolvedBinding {
+                name,
+                parameters: generics,
+                body,
+            });
+            value_scopes.push(scope);
+            helper_dependencies.push(references);
+        }
+    }
     let binding_count = bindings.len();
-    let (type_scopes, value_scopes) = scope.definition_scopes(declarations.len(), binding_count);
     for (member, &scope) in members.iter_mut().zip(&type_scopes) {
         let Some(member) = member else {
             continue;
@@ -53,19 +170,27 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         }
     }
     let mut dependencies = vec![Vec::new(); binding_count];
+    for (index, references) in helper_dependencies.into_iter().enumerate() {
+        dependencies[first_helper + index] = references
+            .into_iter()
+            .filter(|id| id.0 < binding_count)
+            .collect();
+    }
     for ((binding, dependencies), &scope) in bindings
         .iter_mut()
         .zip(&mut dependencies)
         .zip(&value_scopes)
     {
-        let ResolvedBindingBody::Definition(expr) = binding.body else {
-            continue;
+        let (expr, tagged_lambda) = match binding.body {
+            ResolvedBindingBody::Definition(expr) => {
+                let tagged_lambda = scope.tagged_lambda(binding.name.as_str());
+                (expr, tagged_lambda)
+            }
+            ResolvedBindingBody::Implementation {
+                body: Some(expr), ..
+            } => (expr, None),
+            _ => continue,
         };
-        let tagged_lambda = scope
-            .tags
-            .get(binding.name.as_str())
-            .and_then(|signature| signature.as_ref().ok())
-            .and_then(|signature| signature.lambda);
         match resolve_definition(expr, tagged_lambda, scope, &mut next_id, &mut value_targets) {
             Ok(references) => {
                 for reference in references {
@@ -85,6 +210,10 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         declarations,
         scope,
         bindings,
+        named_bindings,
+        default_owners,
+        contracts,
+        implementations,
         members,
         targets: value_targets,
         dependencies,
@@ -100,13 +229,23 @@ pub(crate) struct ResolvedBinding<'a> {
 }
 
 pub(crate) enum ResolvedBindingBody<'a> {
+    Default {
+        expr: &'a syntax::Expr,
+        inputs: Vec<(ValueId, Type)>,
+        result: Type,
+    },
     Declaration(Type),
     Definition(&'a syntax::Expr),
+    Implementation {
+        index: usize,
+        body: Option<&'a syntax::Expr>,
+    },
     Failed(usize),
 }
 
 pub(crate) enum ResolvedType<'a> {
     Declaration {
+        name: &'a syntax::Identifier,
         constructor: Option<Vec<Type>>,
         members: Vec<MemberDeclaration>,
     },
@@ -123,9 +262,13 @@ pub(crate) struct TypeBody<'a> {
 }
 
 pub(crate) struct ResolvedModule<'a> {
+    pub(super) default_owners: Vec<Definition>,
     pub(crate) declarations: Vec<TypeDeclaration>,
     pub(crate) scope: ModuleScope<'a>,
     pub(crate) bindings: Vec<ResolvedBinding<'a>>,
+    pub(crate) named_bindings: usize,
+    pub(crate) contracts: Vec<Option<ContractDeclaration>>,
+    pub(crate) implementations: Vec<ResolvedImplementation<'a>>,
     pub(crate) members: Vec<Option<ResolvedType<'a>>>,
     pub(crate) targets: ValueTargets<'a>,
     pub(crate) dependencies: Vec<Vec<ValueId>>,
@@ -135,6 +278,7 @@ pub(crate) struct ResolvedModule<'a> {
 
 #[derive(Default)]
 pub(crate) struct ValueTargets<'a> {
+    pub(super) declared_default_functions: HashMap<ValueId, ValueId>,
     names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
     tags: HashMap<*const syntax::Tag, ResolvedTag<'a>>,
     defaults: HashMap<ValueId, ResolvedDefault<'a>>,
@@ -142,7 +286,8 @@ pub(crate) struct ValueTargets<'a> {
 
 pub(super) struct ResolvedDefault<'a> {
     pub(super) expr: &'a syntax::Expr,
-    /// The referenced constructor parameter positions, in declaration order.
+    pub(super) captures: Vec<ValueId>,
+    /// The referenced parameter positions, in declaration order.
     pub(super) dependencies: Vec<usize>,
 }
 
@@ -211,6 +356,7 @@ fn resolve_module_items<'a>(
                 let parameters = parameters.as_deref().unwrap_or_default();
                 let declared = (|| {
                     Ok(ResolvedType::Declaration {
+                        name,
                         constructor: constructor
                             .as_ref()
                             .map(|inputs| {
@@ -383,4 +529,5 @@ fn resolve_member_declarations(
 pub(super) enum ValueTarget<'a> {
     Binding(ValueId),
     Constructor(TypeId, &'a [syntax::TypeParameter]),
+    Contract(ContractId),
 }

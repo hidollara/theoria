@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     Cursor,
-    semantics::{ResolveError, Type, TypeTarget, ValueId},
+    semantics::{Type, TypeTarget, ValueId},
     syntax,
 };
 use std::ptr;
@@ -55,7 +55,7 @@ impl<'a> PartialSubstitutions<'a> {
     }
 
     fn resolve(&self, ty: &Type) -> Option<Type> {
-        (!references_parameter(ty, &|index| self.is_unresolved(index)))
+        (!ty.references_parameter(&|index| self.is_unresolved(index)))
             .then(|| substitute(ty, &self.arguments))
     }
 }
@@ -144,6 +144,9 @@ impl<'a> TypeChecker<'a, '_> {
             ValueTarget::Constructor(id, parameters) => {
                 (self.constructor(id, parameters, cursor)?, parameters, 0)
             }
+            ValueTarget::Contract(contract) => {
+                return self.contract_reference(contract, reference, expected, cursor);
+            }
         };
         let enclosing = enclosing_arguments(enclosing);
         let type_arguments = self.specialize_type_arguments(
@@ -160,8 +163,10 @@ impl<'a> TypeChecker<'a, '_> {
             .into_iter()
             .chain(type_arguments.iter().cloned())
             .collect::<Vec<_>>();
+        let ty = substitute(&target.ty, &substitutions);
+        let target = self.with_contracts(target, &substitutions, cursor)?;
         Ok(TypedExpr {
-            ty: substitute(&target.ty, &substitutions),
+            ty,
             kind: ExprKind::Specialized {
                 target: Box::new(target),
                 type_arguments,
@@ -201,23 +206,15 @@ impl<'a> TypeChecker<'a, '_> {
             return Ok(arguments.to_vec());
         }
         let count = parameters.inferred.len();
-        let mut resolved = match self.type_scope().explicit_type_arguments(
-            &reference.name,
-            reference.type_arguments.as_deref(),
-            count,
-            cursor,
-        )? {
-            Some(explicit) => explicit,
-            None if count == 0 => return Ok(vec![]),
-            None => {
-                return Err(CheckError::Resolve(ResolveError::TypeArgumentCount {
-                    name: reference.name.as_str().into(),
-                    expected: count,
-                    actual: 0,
-                    cursor,
-                }));
-            }
-        };
+        let mut resolved = self
+            .type_scope()
+            .explicit_type_arguments(
+                &reference.name,
+                reference.type_arguments.as_deref(),
+                count,
+                cursor,
+            )?
+            .unwrap_or_else(|| vec![None; count]);
         let Some(unresolved) =
             first_unresolved_type_argument(&resolved, parameters.inferred, cursor)
         else {
@@ -253,7 +250,7 @@ impl<'a> TypeChecker<'a, '_> {
         }
     }
 
-    fn solved_type_arguments(&self, name: &syntax::Identifier) -> Option<&[Type]> {
+    pub(super) fn solved_type_arguments(&self, name: &syntax::Identifier) -> Option<&[Type]> {
         let site = ptr::from_ref(name);
         self.binding_solution
             .as_ref()
@@ -418,6 +415,7 @@ impl<'a> TypeChecker<'a, '_> {
                 checker.check_call_argument(argument, Some(&parameters[index]), cursor)
             })?;
         let result = substitute(result, &substitutions);
+        let callee = self.with_contracts(callee, &substitutions, cursor)?;
         let callee = Box::new(TypedExpr {
             ty: Type::Function {
                 parameters,
@@ -682,22 +680,7 @@ fn match_type_parts<'a>(
 }
 
 pub(super) fn has_parameter(ty: &Type, first: usize) -> bool {
-    references_parameter(ty, &|index| index >= first)
-}
-
-pub(super) fn references_parameter(ty: &Type, matches: &impl Fn(usize) -> bool) -> bool {
-    let has_parameter = |ty| references_parameter(ty, matches);
-    match ty {
-        Type::Named { target, arguments } => {
-            matches!(target, TypeTarget::Parameter(index) if matches(*index))
-                || arguments.iter().any(has_parameter)
-        }
-        Type::Array(element) => has_parameter(element),
-        Type::Function { parameters, result } => {
-            parameters.iter().any(has_parameter) || has_parameter(result)
-        }
-        Type::Union(items) => items.iter().any(has_parameter),
-    }
+    ty.references_parameter(&|index| index >= first)
 }
 
 pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
@@ -766,6 +749,55 @@ mod tests {
         parse_from_str,
         semantics::{BindingType, TypeId},
     };
+
+    #[test]
+    fn function_arguments_specialize_generic_values_at_each_use() {
+        let module = parse_from_str(
+            "type A: {} type B: {} a: A b: B id<T> = [x: T] x
+             use: [[A] A] A apply<T>: [[T] T, T] T
+             first = use(id) second = apply(id, b)",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        for (id, input) in [(5, 0), (6, 1)] {
+            let crate::semantics::BindingBody::Definition(call) = &library.bindings[id].body else {
+                panic!("expected a definition")
+            };
+            let ExprKind::Call { arguments, .. } = &call.kind else {
+                panic!("expected a call")
+            };
+            let ExprKind::Specialized { type_arguments, .. } = &arguments[0].kind else {
+                panic!("expected a specialized function")
+            };
+            assert_eq!(
+                type_arguments.as_slice(),
+                std::slice::from_ref(library.bindings[input].ty())
+            );
+        }
+    }
+
+    #[test]
+    fn a_constructor_reference_can_be_specialized_by_its_expected_type() {
+        let module = parse_from_str(
+            "type A: {} type Box<T> = [value: T] {}
+            use: [[A] Box<A>] A result = use(Box)",
+        )
+        .unwrap();
+        assert!(check_bindings(&module).is_ok());
+    }
+
+    #[test]
+    fn a_later_use_cannot_specialize_an_unconstrained_binding() {
+        let module = parse_from_str(
+            "type A: {} id<T> = [x: T] x
+            f = id use: [[A] A] A result = use(f)",
+        )
+        .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::CannotInferTypeArgument { .. })
+        ));
+    }
 
     #[test]
     fn a_call_resolves_holes_from_arguments_and_the_expected_result() {

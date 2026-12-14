@@ -18,15 +18,16 @@ impl<'a, 's> TypeChecker<'a, 's> {
         };
         let cursor = binding.name.cursor;
         let name = binding.name.as_str();
+        let expected = binding.expected.clone();
         self.bindings[id.0].state = State::Inferring;
         let result = self.in_binding_scope(id, |checker| match result {
             DefinitionResult::Solved(solution) => {
-                checker.materialize_solution(expr, None, cursor, solution)
+                checker.materialize_solution(expr, expected.as_ref(), cursor, solution)
             }
             DefinitionResult::Unresolved(applications) => {
                 let previous =
                     std::mem::replace(&mut checker.diagnostic_applications, applications);
-                let result = checker.check_expr(expr, None, cursor);
+                let result = checker.check_expr(expr, expected.as_ref(), cursor);
                 checker.diagnostic_applications = previous;
                 result.and(Err(CheckError::CannotInferDefinition {
                     name: name.into(),
@@ -58,12 +59,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         if let State::Failed(failure) = binding.state {
             return Err(self.propagate_failure(failure));
         }
-        if let Err(error) = binding.check_bounds(cursor) {
-            if is_module_binding {
-                self.fail_module_binding(id, &error);
-            }
-            return Err(error);
-        }
         match &binding.state {
             State::Declared(ty) => Ok(ty.clone()),
             State::Checked(expr) => Ok(expr.ty.clone()),
@@ -85,6 +80,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .collect();
                 let definition_cursor = binding.name.cursor;
                 let definition_name = binding.name.as_str();
+                let expected = binding.expected.clone();
                 binding.state = State::Inferring;
 
                 let previous_parameters =
@@ -98,16 +94,19 @@ impl<'a, 's> TypeChecker<'a, 's> {
 
                 let previous_failure = self.propagated_failure.take();
                 let result = match self.local_solutions.get(&id).cloned() {
-                    Some(solution) => {
-                        self.materialize_solution(expr, None, definition_cursor, solution)
-                    }
+                    Some(solution) => self.materialize_solution(
+                        expr,
+                        expected.as_ref(),
+                        definition_cursor,
+                        solution,
+                    ),
                     None if is_module_binding => self
-                        .check_expr(expr, None, definition_cursor)
+                        .check_expr(expr, expected.as_ref(), definition_cursor)
                         .and(Err(CheckError::CannotInferDefinition {
                             name: definition_name.into(),
                             cursor: definition_cursor,
                         })),
-                    None => self.check_expr(expr, None, definition_cursor),
+                    None => self.check_expr(expr, expected.as_ref(), definition_cursor),
                 };
                 self.checking_definition = previous_definition;
 
@@ -178,24 +177,28 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 self.infer_member(base, name, expected, cursor)?
             }
             syntax::Expr::Name(name) | syntax::Expr::Member { name, .. } => {
-                if name.type_arguments.is_some() {
+                let target = self
+                    .value_targets
+                    .get(&name.name)
+                    .expect("the value name was resolved");
+                let generic = match target {
+                    ValueTarget::Binding(id) => self
+                        .binding(id)
+                        .is_some_and(|binding| !binding.parameters.is_empty()),
+                    ValueTarget::Constructor(_, parameters) => !parameters.is_empty(),
+                    ValueTarget::Contract(_) => false,
+                };
+                if generic || name.type_arguments.is_some() {
                     let actual = self.infer_specialized_reference(name, expected, cursor)?;
                     self.check_expected(&actual.ty, expected, cursor)?;
                     return Ok(actual);
                 }
-                let id = match self
-                    .value_targets
-                    .get(&name.name)
-                    .expect("the value name was resolved")
-                {
+                let id = match target {
                     ValueTarget::Binding(id) => id,
+                    ValueTarget::Contract(contract) => {
+                        return self.contract_reference(contract, name, expected, cursor);
+                    }
                     ValueTarget::Constructor(id, parameters) => {
-                        if !parameters.is_empty() {
-                            return Err(CheckError::Unsupported {
-                                construct: "generic constructor references outside a call",
-                                cursor,
-                            });
-                        }
                         let constructor = self.constructor(id, parameters, cursor)?;
                         self.check_expected(&constructor.ty, expected, cursor)?;
                         return Ok(constructor);
@@ -207,15 +210,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
                         if let Some(requirements) = self.parameter_requirements.get_mut(&id) {
                             requirements.use_type(expected, &name.name, cursor)?
                         } else {
-                            if self
-                                .binding(id)
-                                .is_some_and(|binding| !binding.parameters.is_empty())
-                            {
-                                return Err(CheckError::Unsupported {
-                                    construct: "generic value references without type arguments",
-                                    cursor,
-                                });
-                            }
                             self.reference_binding(id, cursor)?
                         }
                     }
@@ -260,6 +254,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     && let Some(target) = self.value_targets.get(&name.name)
                 {
                     let actual = match target {
+                        ValueTarget::Contract(id) => {
+                            Some(self.infer_contract_call(id, name, arguments, cursor)?)
+                        }
                         ValueTarget::Binding(id)
                             if self
                                 .binding(id)
@@ -364,6 +361,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 let (callee, parameters, _) = self.generic_reference(id, cursor)?;
                 (callee, parameters)
             }
+            ValueTarget::Contract(_) => unreachable!("tags resolve to constructors or functions"),
         };
         let call = self.instantiate_call(
             target,
@@ -428,19 +426,29 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     .expect("an omitted argument has a default")
                     .dependencies;
                 let ty = parameter_types[index].clone();
+                let mut default = TypedExpr {
+                    ty: Type::Function {
+                        parameters: dependencies
+                            .iter()
+                            .map(|&position| parameter_types[position].clone())
+                            .collect(),
+                        result: Box::new(ty.clone()),
+                    },
+                    kind: ExprKind::Reference(helper),
+                };
+                if let ExprKind::WithContracts { evidence, .. } = &callee.kind {
+                    default = TypedExpr {
+                        ty: default.ty.clone(),
+                        kind: ExprKind::WithContracts {
+                            target: Box::new(default),
+                            evidence: evidence.clone(),
+                        },
+                    };
+                }
                 TypedExpr {
-                    ty: ty.clone(),
+                    ty,
                     kind: ExprKind::Call {
-                        callee: Box::new(TypedExpr {
-                            ty: Type::Function {
-                                parameters: dependencies
-                                    .iter()
-                                    .map(|&position| parameter_types[position].clone())
-                                    .collect(),
-                                result: Box::new(ty),
-                            },
-                            kind: ExprKind::Reference(helper),
-                        }),
+                        callee: Box::new(default),
                         type_arguments: type_arguments.clone(),
                         arguments: dependencies
                             .iter()
@@ -467,17 +475,23 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     }
                     .into_expr(),
                 ),
-                bindings,
+                bindings: bindings.into(),
             },
         })
     }
 
-    fn check_expected(
+    pub(super) fn check_expected(
         &self,
         actual: &Type,
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<(), CheckError> {
+        let available =
+            super::super::name_resolver::resolve_bounds(&self.type_scope(), self.contracts, 0)?;
+        self.validate_type(actual, &available, cursor)?;
+        if let Some(expected) = expected {
+            self.validate_type(expected, &available, cursor)?;
+        }
         if let Some(expected) = expected
             && !is_assignable(actual, expected)
         {
@@ -543,7 +557,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             ty: result.ty.clone(),
             kind: ExprKind::Body {
                 result: Box::new(result),
-                bindings,
+                bindings: bindings.into(),
             },
         })
     }
@@ -572,12 +586,16 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     enclosing_type_parameters: self.type_parameters.clone(),
 
                     state: State::Pending(&binding.expr),
+                    expected: None,
                 },
             );
             ids.push(id);
         }
 
-        let result = check(self);
+        let result = ids
+            .iter()
+            .try_for_each(|&id| self.record_binding_bounds(id))
+            .and_then(|()| check(self));
         let result = match result {
             Err(error)
                 if self.parameter_requirements.is_empty() || !error.needs_expected_type() =>

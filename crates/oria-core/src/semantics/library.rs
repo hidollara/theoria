@@ -1,6 +1,11 @@
-use super::{CheckWarning, Type, TypeDeclaration, TypeId, ValueId};
+use super::contract::Contracts;
+use super::{
+    CheckWarning, ContractDeclaration, ContractId, ContractImplementation, Type, TypeDeclaration,
+    TypeId, ValueId,
+};
 use crate::{Cursor, syntax};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Library {
@@ -9,6 +14,7 @@ pub struct Library {
     pub bindings: Vec<Binding>,
     generated_bindings: Vec<(ValueId, Binding)>,
     exports: Exports,
+    contracts: Contracts,
     pub warnings: Vec<CheckWarning>,
 }
 
@@ -19,20 +25,22 @@ impl Library {
         bindings: Vec<Binding>,
         generated_bindings: Vec<(ValueId, Binding)>,
         exports: Exports,
+        contracts: Contracts,
     ) -> Self {
         let mut warnings = Vec::new();
+        let mut visited = HashSet::new();
         for binding in bindings
             .iter()
             .chain(generated_bindings.iter().map(|(_, binding)| binding))
         {
             if let BindingBody::Definition(expr) = &binding.body {
-                expr.collect_warnings(&mut warnings);
+                expr.collect_warnings(&mut warnings, &mut visited);
             }
         }
         for members in members.iter().flatten() {
             if let Some(definition) = &members.definition {
                 for binding in &definition.bindings {
-                    binding.expr.collect_warnings(&mut warnings);
+                    binding.expr.collect_warnings(&mut warnings, &mut visited);
                 }
             }
         }
@@ -42,6 +50,7 @@ impl Library {
             bindings,
             generated_bindings,
             exports,
+            contracts,
             warnings,
         }
     }
@@ -64,6 +73,21 @@ impl Library {
         &self.exports
     }
 
+    pub fn contract(&self, id: ContractId) -> Option<&ContractDeclaration> {
+        self.contracts.declarations.get(id.0)
+    }
+
+    pub fn implementations(&self) -> &[ContractImplementation] {
+        &self.contracts.implementations
+    }
+
+    pub fn contract_bounds(&self, binding: ValueId) -> &[super::ContractBound] {
+        self.contracts
+            .bounds
+            .get(&binding)
+            .map_or(&[], Vec::as_slice)
+    }
+
     pub fn member_declaration(&self, id: MemberId) -> Option<&MemberDeclaration> {
         self.members
             .get(id.owner.0)?
@@ -79,12 +103,16 @@ impl Library {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Exports {
+    pub(crate) contracts: HashMap<Box<str>, ContractId>,
     pub(crate) types: HashMap<Box<str>, TypeId>,
     pub(crate) values: HashMap<Box<str>, ExportedValue>,
     pub(crate) modules: HashMap<Box<str>, Exports>,
 }
 
 impl Exports {
+    pub fn contract(&self, name: &str) -> Option<ContractId> {
+        self.contracts.get(name).copied()
+    }
     pub fn type_id(&self, name: &str) -> Option<TypeId> {
         self.types.get(name).copied()
     }
@@ -132,27 +160,36 @@ pub struct TypedExpr {
 }
 
 impl TypedExpr {
-    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>) {
+    fn collect_warnings(&self, warnings: &mut Vec<CheckWarning>, visited: &mut HashSet<ValueId>) {
         let children = match &self.kind {
-            ExprKind::Reference(_) | ExprKind::Constructor(_) | ExprKind::ParseLiteral(_) => return,
+            ExprKind::Reference(_)
+            | ExprKind::Constructor(_)
+            | ExprKind::ParseLiteral(_)
+            | ExprKind::ContractFunction(_) => return,
             ExprKind::Member { base: inner, .. }
+            | ExprKind::ContractCall {
+                receiver: inner, ..
+            }
+            | ExprKind::WithContracts { target: inner, .. }
             | ExprKind::Ascribed(inner)
             | ExprKind::Specialized { target: inner, .. }
             | ExprKind::Lambda { body: inner, .. } => {
-                inner.collect_warnings(warnings);
+                inner.collect_warnings(warnings, visited);
                 return;
             }
             ExprKind::Body { result, bindings } => {
-                result.collect_warnings(warnings);
-                for binding in bindings {
-                    binding.expr.collect_warnings(warnings);
+                result.collect_warnings(warnings, visited);
+                for binding in bindings.iter() {
+                    if visited.insert(binding.id) {
+                        binding.expr.collect_warnings(warnings, visited);
+                    }
                 }
                 return;
             }
             ExprKind::Call {
                 callee, arguments, ..
             } => {
-                callee.collect_warnings(warnings);
+                callee.collect_warnings(warnings, visited);
                 arguments
             }
             ExprKind::Match {
@@ -161,7 +198,7 @@ impl TypedExpr {
                 unreachable_branches,
             } => {
                 for argument in arguments {
-                    argument.collect_warnings(warnings);
+                    argument.collect_warnings(warnings, visited);
                 }
                 warnings.extend(
                     unreachable_branches
@@ -173,7 +210,7 @@ impl TypedExpr {
             ExprKind::Array(items) => items,
         };
         for child in children {
-            child.collect_warnings(warnings);
+            child.collect_warnings(warnings, visited);
         }
     }
 }
@@ -186,6 +223,15 @@ pub struct LocalBinding {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ExprKind {
+    ContractFunction(super::ContractEvidence),
+    ContractCall {
+        receiver: Box<TypedExpr>,
+        evidence: super::ContractEvidence,
+    },
+    WithContracts {
+        target: Box<TypedExpr>,
+        evidence: Vec<super::ContractEvidence>,
+    },
     Reference(ValueId),
     Constructor(TypeId),
     /// Decoded text to pass to the parser for the expression's type.
@@ -203,7 +249,7 @@ pub enum ExprKind {
     Array(Vec<TypedExpr>),
     Body {
         result: Box<TypedExpr>,
-        bindings: Vec<LocalBinding>,
+        bindings: Arc<[LocalBinding]>,
     },
     Lambda {
         parameters: Vec<ValueId>,

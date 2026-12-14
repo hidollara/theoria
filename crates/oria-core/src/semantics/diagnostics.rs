@@ -53,6 +53,29 @@ pub enum CheckError {
         actual: String,
         cursor: Option<Cursor>,
     },
+    DuplicateImplementation {
+        contract: Box<str>,
+        receiver: String,
+        cursor: Option<Cursor>,
+    },
+    MissingImplementation {
+        contract: String,
+        receiver: String,
+        cursor: Option<Cursor>,
+    },
+    ImplementationSearchLimit {
+        contract: String,
+        cursor: Option<Cursor>,
+    },
+    CyclicImplementation {
+        contract: String,
+        receiver: String,
+        cursor: Option<Cursor>,
+    },
+    CannotInferContractArguments {
+        contract: Box<str>,
+        cursor: Option<Cursor>,
+    },
     CannotInferArrayElement {
         cursor: Option<Cursor>,
     },
@@ -94,6 +117,7 @@ impl CheckError {
             self,
             Self::CannotInferArrayElement { .. }
                 | Self::CannotInferLiteralType { .. }
+                | Self::CannotInferContractArguments { .. }
                 | Self::CannotInferParameter { .. }
                 | Self::CannotInferTypeArgument { .. }
         )
@@ -134,6 +158,30 @@ impl fmt::Display for CheckError {
                 expected, actual, ..
             } => {
                 write!(f, "expected {expected}, got {actual}")
+            }
+            Self::DuplicateImplementation {
+                contract, receiver, ..
+            } => {
+                write!(f, "duplicate implementation of {contract} for {receiver}")
+            }
+            Self::MissingImplementation {
+                contract, receiver, ..
+            } => {
+                write!(f, "{receiver} does not implement {contract}")
+            }
+            Self::ImplementationSearchLimit { contract, .. } => {
+                write!(f, "implementation search limit exceeded for {contract}")
+            }
+            Self::CyclicImplementation {
+                contract, receiver, ..
+            } => {
+                write!(
+                    f,
+                    "cyclic implementation requirements for {receiver}: {contract}"
+                )
+            }
+            Self::CannotInferContractArguments { contract, .. } => {
+                write!(f, "cannot infer the type arguments of contract {contract}")
             }
             Self::CannotInferArrayElement { .. } => {
                 f.write_str("cannot infer the element type of an empty array")
@@ -194,6 +242,25 @@ impl From<ResolveError> for CheckError {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResolveError {
+    DuplicateImplementationParameter {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnconstrainedImplementationParameter {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    DuplicateContract {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnknownContract {
+        name: Box<str>,
+        cursor: Option<Cursor>,
+    },
+    UnionImplementation {
+        cursor: Option<Cursor>,
+    },
     InvalidExport {
         message: &'static str,
         cursor: Option<Cursor>,
@@ -255,6 +322,22 @@ pub enum ResolveError {
 impl fmt::Display for ResolveError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::DuplicateImplementationParameter { name, .. } => {
+                write!(f, "implementation parameter {name:?} is already declared")
+            }
+            Self::UnconstrainedImplementationParameter { name, .. } => {
+                write!(
+                    f,
+                    "implementation parameter {name:?} must appear in its receiver or contract arguments"
+                )
+            }
+            Self::DuplicateContract { name, .. } => {
+                write!(f, "contract {name:?} is already declared")
+            }
+            Self::UnknownContract { name, .. } => write!(f, "unknown contract {name:?}"),
+            Self::UnionImplementation { .. } => {
+                f.write_str("a contract cannot be implemented directly for a union")
+            }
             Self::InvalidExport { message, .. } => f.write_str(message),
             Self::PrivateName { name, .. } => write!(f, "name {name:?} is private"),
             Self::InvalidParse { message, .. } => f.write_str(message),

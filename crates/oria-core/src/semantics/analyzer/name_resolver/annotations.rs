@@ -261,6 +261,7 @@ mod tests {
             Some(&TypeDeclaration {
                 name: "Box".into(),
                 parameter_count: 1,
+                bounds: vec![],
                 has_literal_parser: false,
             })
         );

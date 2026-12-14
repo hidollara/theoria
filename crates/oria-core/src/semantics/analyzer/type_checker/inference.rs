@@ -37,6 +37,13 @@ impl<'a> TypeChecker<'a, '_> {
         parameter_types: &mut [Option<Type>],
         mut check: impl FnMut(&mut Self) -> Result<T, CheckError>,
     ) -> Result<T, CheckError> {
+        let available =
+            super::super::name_resolver::resolve_bounds(&self.type_scope(), self.contracts, 0)?;
+        for (ty, parameter) in parameter_types.iter().zip(declarations) {
+            if let Some(ty) = ty {
+                self.validate_type(ty, &available, parameter.item.name.cursor)?;
+            }
+        }
         for (&id, ty) in parameters.iter().zip(parameter_types.iter()) {
             if let Some(ty) = ty {
                 self.local_types.insert(id, ty.clone());
@@ -88,7 +95,7 @@ impl<'a> TypeChecker<'a, '_> {
             return false;
         }
         match &expr.kind {
-            ExprKind::Constructor(_) | ExprKind::ParseLiteral(_) => false,
+            ExprKind::Constructor(_) | ExprKind::ParseLiteral(_) | ExprKind::ContractFunction(_) => false,
             ExprKind::Reference(id) => {
                 self.parameter_requirements.contains_key(id)
                     || self.local_bindings.get(id).is_some_and(|binding| {
@@ -99,7 +106,9 @@ impl<'a> TypeChecker<'a, '_> {
             ExprKind::Ascribed(inner) | ExprKind::Lambda { body: inner, .. } => {
                 self.depends_on_parameter_requirements(inner)
             }
-            ExprKind::Specialized { target, .. } => self.depends_on_parameter_requirements(target),
+            ExprKind::Specialized { target, .. }
+            | ExprKind::ContractCall { receiver: target, .. }
+            | ExprKind::WithContracts { target, .. } => self.depends_on_parameter_requirements(target),
             ExprKind::Array(items) => items
                 .iter()
                 .any(|item| self.depends_on_parameter_requirements(item)),

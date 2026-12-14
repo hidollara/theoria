@@ -303,11 +303,6 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let State::Pending(expr) = binding.state else {
             unreachable!("only pending module bindings can be advanced");
         };
-        if let Err(error) = binding.check_bounds(binding.name.cursor) {
-            self.propagated_failure = None;
-            self.fail_module_binding(id, &error);
-            return true;
-        }
         if matches!(
             work,
             DefinitionWork::Solved(_) | DefinitionWork::Stopped(_) | DefinitionWork::Diagnostic
@@ -315,10 +310,12 @@ impl<'a, 's> TypeChecker<'a, 's> {
             return false;
         }
 
+        let expected = binding.expected.clone();
         let result = self.in_binding_scope(id, |checker| {
             if matches!(work, DefinitionWork::Unprepared) {
+                let inputs = checker.default_inputs.get(&id).cloned().unwrap_or_default();
                 *work = match checker.with_constraint_context(|context| {
-                    context.prepare_definition_constraints(expr)
+                    context.prepare_definition_constraints(expr, expected.as_ref(), &inputs)
                 })? {
                     Some(constraints) => DefinitionWork::Solving(Box::new(constraints)),
                     None => DefinitionWork::Diagnostic,
