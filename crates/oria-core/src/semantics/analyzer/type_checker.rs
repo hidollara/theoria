@@ -34,7 +34,8 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     let ResolvedModule {
         declarations,
         scope,
-        bindings,
+        mut bindings,
+        default_owners,
         named_bindings,
         contracts,
         implementations,
@@ -52,8 +53,25 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
             .iter()
             .map(|implementation| scope.descendant(&implementation.path)),
     );
+    for owner in default_owners {
+        value_scopes.push(value_scopes[owner.0]);
+    }
+    let default_inputs: HashMap<_, _> = bindings
+        .iter_mut()
+        .enumerate()
+        .filter_map(|(index, binding)| {
+            if let ResolvedBindingBody::Default { inputs, .. } = &mut binding.body {
+                Some((ValueId(index), std::mem::take(inputs)))
+            } else {
+                None
+            }
+        })
+        .collect();
     // Reserve identities before checking any expressions so defaults may call each other.
-    let mut default_parameters: Vec<_> = value_targets.parameters_with_defaults().collect();
+    let mut default_parameters: Vec<_> = value_targets
+        .parameters_with_defaults()
+        .filter(|id| !value_targets.declared_default_functions.contains_key(id))
+        .collect();
     default_parameters.sort_unstable_by_key(|id| id.0);
     let generated_start = constructor_ids_start + type_count;
     let next_value_id = generated_start + default_parameters.len();
@@ -61,6 +79,12 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         .into_iter()
         .enumerate()
         .map(|(index, parameter)| (parameter, ValueId(generated_start + index)))
+        .chain(
+            value_targets
+                .declared_default_functions
+                .iter()
+                .map(|(&parameter, &helper)| (parameter, helper)),
+        )
         .collect();
     let mut checker = TypeChecker {
         declarations: &declarations,
@@ -86,6 +110,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         constructor_ids_start,
         next_value_id,
         default_functions,
+        default_inputs,
         generated_defaults: HashMap::new(),
         scope: &scope,
         contracts: &contracts,
@@ -106,6 +131,9 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
                      body,
                  }| {
                     let (state, expected) = match body {
+                        ResolvedBindingBody::Default { expr, result, .. } => {
+                            (State::Pending(expr), Some(result))
+                        }
                         ResolvedBindingBody::Declaration(ty) => (State::Declared(ty), None),
                         ResolvedBindingBody::Definition(expr) => (State::Pending(expr), None),
                         ResolvedBindingBody::Failed(error) => (State::Failed(error), None),
@@ -192,11 +220,27 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     let mut bindings: Vec<_> = checker
         .bindings
         .into_iter()
-        .map(|binding| Binding {
+        .enumerate()
+        .map(|(index, binding)| Binding {
             name: binding.name.as_str().into(),
             body: match binding.state {
                 State::Declared(ty) => BindingBody::Declaration(ty),
-                State::Checked(expr) => BindingBody::Definition(expr),
+                State::Checked(expr) => BindingBody::Definition(
+                    if let Some(inputs) = checker.default_inputs.remove(&ValueId(index)) {
+                        TypedExpr {
+                            ty: Type::Function {
+                                parameters: inputs.iter().map(|(_, ty)| ty.clone()).collect(),
+                                result: Box::new(expr.ty.clone()),
+                            },
+                            kind: ExprKind::Lambda {
+                                parameters: inputs.into_iter().map(|(id, _)| id).collect(),
+                                body: Box::new(expr),
+                            },
+                        }
+                    } else {
+                        expr
+                    },
+                ),
                 _ => unreachable!("each definition has been checked"),
             },
         })
@@ -297,6 +341,7 @@ enum Definition {
 }
 
 struct TypeChecker<'a, 's> {
+    default_inputs: HashMap<ValueId, Vec<(ValueId, Type)>>,
     declarations: &'s [TypeDeclaration],
     members: Vec<Option<MemberState<'a>>>,
     type_candidates: Vec<TypeCandidates>,
@@ -394,7 +439,15 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let previous_definition = self.checking_definition.replace(Definition::Binding(id));
         let parameters = binding.parameters.iter().collect();
         let previous_parameters = std::mem::replace(&mut self.type_parameters, parameters);
+        if let Some(inputs) = self.default_inputs.get(&id) {
+            self.local_types.extend(inputs.iter().cloned());
+        }
         let result = check(self);
+        if let Some(inputs) = self.default_inputs.get(&id) {
+            for (parameter, _) in inputs {
+                self.local_types.remove(parameter);
+            }
+        }
         self.checking_definition = previous_definition;
         self.type_parameters = previous_parameters;
         result
@@ -1965,6 +2018,61 @@ mod tests {
                 "{source}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn declared_tag_default_uses_a_later_named_parameter() {
+        let module = parse_from_str(
+            "type A: {} a: A
+             @tag tag<T>: [@attr(first) @default(= second) T, @attr(second) T] T
+             omitted = <tag second=(a)/>
+             supplied = <tag first=(a) second=(a)/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(omitted) = &library.bindings[2].body else {
+            panic!()
+        };
+        let ExprKind::Body { bindings, .. } = &omitted.kind else {
+            panic!()
+        };
+        let ExprKind::Call {
+            callee,
+            arguments,
+            type_arguments,
+        } = &bindings[0].expr.kind
+        else {
+            panic!()
+        };
+        assert_eq!(
+            type_arguments,
+            std::slice::from_ref(library.bindings[0].ty())
+        );
+        assert_eq!(arguments[0].kind, ExprKind::Reference(bindings[1].id));
+        let ExprKind::Reference(helper) = callee.kind else {
+            panic!()
+        };
+        let BindingBody::Definition(default) = &library.binding(helper).unwrap().body else {
+            panic!()
+        };
+        let ExprKind::Lambda { parameters, body } = &default.kind else {
+            panic!()
+        };
+        assert_eq!(body.kind, ExprKind::Reference(parameters[0]));
+        assert!(
+            matches!(&library.bindings[3].body, BindingBody::Definition(TypedExpr {kind: ExprKind::Call { arguments, .. }, ..}) if arguments.len() == 2)
+        );
+    }
+
+    #[test]
+    fn invalid_declared_tag_default_is_checked_without_a_tag_call() {
+        let module =
+            parse_from_str("type A: {} type B: {} b: B @tag tag: [@attr(x) @default(= b) A] A")
+                .unwrap();
+        assert!(matches!(
+            check_bindings(&module),
+            Err(CheckError::TypeMismatch { .. })
+        ));
     }
 
     #[test]

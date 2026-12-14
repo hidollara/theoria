@@ -466,8 +466,15 @@ impl<'a, 's> ConstraintContext<'a, 's, '_> {
         &mut self,
         expr: &'a Expr,
         expected: Option<&Type>,
+        inputs: &[(ValueId, Type)],
     ) -> Result<Option<ConstraintWork<'a>>, CheckError> {
         let mut constraints = Constraints::default();
+        for (id, ty) in inputs {
+            let term = constraints
+                .type_term(ty, None)
+                .expect("a declared parameter has a resolved type");
+            constraints.local_values.insert(*id, term);
+        }
         let usage = if expected.is_some() {
             ExprUse::Expected
         } else {

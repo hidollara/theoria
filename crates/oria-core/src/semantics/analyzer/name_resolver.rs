@@ -56,9 +56,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         &mut bindings,
         &mut errors,
     );
-    next_id = bindings.len();
     let mut value_targets = ValueTargets::default();
-    let binding_count = bindings.len();
     let (type_scopes, mut value_scopes) =
         scope.definition_scopes(declarations.len(), named_bindings);
     value_scopes.extend(
@@ -66,6 +64,59 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
             .iter()
             .map(|implementation| scope.descendant(&implementation.path)),
     );
+    // Reserve module-level helper IDs before assigning IDs to their local parameters.
+    let mut declared_defaults = Vec::new();
+    for (binding, &scope) in bindings.iter().zip(&value_scopes) {
+        if let ResolvedBindingBody::Declaration(Type::Function { parameters, .. }) = &binding.body
+            && let Some(Ok(tag)) = scope.tags.get(binding.name.as_str())
+            && tag.parameters.iter().any(|slot| slot.default.is_some())
+        {
+            declared_defaults.push((
+                binding.name,
+                binding.parameters,
+                parameters.clone(),
+                tag,
+                scope,
+            ));
+        }
+    }
+    next_id = bindings.len()
+        + declared_defaults
+            .iter()
+            .map(|(_, _, _, tag, _)| {
+                tag.parameters
+                    .iter()
+                    .filter(|slot| slot.default.is_some())
+                    .count()
+            })
+            .sum::<usize>();
+    let mut helper_dependencies = Vec::new();
+    let mut default_owners = Vec::new();
+    let first_helper = bindings.len();
+    for (name, generics, types, tag, scope) in declared_defaults {
+        for (body, references) in values::resolve_declared_defaults(
+            tag,
+            &types,
+            scope,
+            &mut next_id,
+            &mut value_targets,
+            bindings.len(),
+            &mut errors,
+        ) {
+            let ValueTarget::Binding(owner) = scope.values[name.as_str()] else {
+                unreachable!()
+            };
+            default_owners.push(owner);
+            bindings.push(ResolvedBinding {
+                name,
+                parameters: generics,
+                body,
+            });
+            value_scopes.push(scope);
+            helper_dependencies.push(references);
+        }
+    }
+    let binding_count = bindings.len();
     for (member, &scope) in members.iter_mut().zip(&type_scopes) {
         let Some(member) = member else {
             continue;
@@ -84,6 +135,12 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         }
     }
     let mut dependencies = vec![Vec::new(); binding_count];
+    for (index, references) in helper_dependencies.into_iter().enumerate() {
+        dependencies[first_helper + index] = references
+            .into_iter()
+            .filter(|id| id.0 < binding_count)
+            .collect();
+    }
     for ((binding, dependencies), &scope) in bindings
         .iter_mut()
         .zip(&mut dependencies)
@@ -123,6 +180,7 @@ pub(crate) fn resolve_module(root: &syntax::Module) -> ResolvedModule<'_> {
         scope,
         bindings,
         named_bindings,
+        default_owners,
         contracts,
         implementations,
         members,
@@ -140,6 +198,11 @@ pub(crate) struct ResolvedBinding<'a> {
 }
 
 pub(crate) enum ResolvedBindingBody<'a> {
+    Default {
+        expr: &'a syntax::Expr,
+        inputs: Vec<(ValueId, Type)>,
+        result: Type,
+    },
     Declaration(Type),
     Definition(&'a syntax::Expr),
     Implementation {
@@ -167,6 +230,7 @@ pub(crate) struct TypeBody<'a> {
 }
 
 pub(crate) struct ResolvedModule<'a> {
+    pub(crate) default_owners: Vec<ValueId>,
     pub(crate) declarations: Vec<TypeDeclaration>,
     pub(crate) scope: ModuleScope<'a>,
     pub(crate) bindings: Vec<ResolvedBinding<'a>>,
@@ -182,6 +246,7 @@ pub(crate) struct ResolvedModule<'a> {
 
 #[derive(Default)]
 pub(crate) struct ValueTargets<'a> {
+    pub(super) declared_default_functions: HashMap<ValueId, ValueId>,
     names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
     tags: HashMap<*const syntax::Tag, ResolvedTag<'a>>,
     defaults: HashMap<ValueId, ResolvedDefault<'a>>,
