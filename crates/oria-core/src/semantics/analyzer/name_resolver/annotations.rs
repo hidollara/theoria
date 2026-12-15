@@ -39,17 +39,18 @@ pub(crate) struct TypeScope<'a, 's, 'p> {
 }
 
 impl TypeScope<'_, '_, '_> {
+    pub(in crate::semantics::analyzer) fn record_alias_use(
+        &self,
+        alias: &super::AliasApplication<'_>,
+        inputs: Vec<Type>,
+        cursor: Option<Cursor>,
+    ) {
+        self.scope
+            .record_alias_use(alias, inputs, self.parameters.iter().copied(), cursor);
+    }
+
     pub(crate) fn resolve_annotation(&self, ty: &syntax::Type) -> Result<Type, ResolveError> {
-        resolve_type_with(
-            ty,
-            &|name| {
-                self.parameters
-                    .iter()
-                    .rposition(|parameter| parameter.name.as_str() == name)
-            },
-            self.scope,
-            self.declarations,
-        )
+        resolve_type_with(ty, self.parameters, self.scope, self.declarations)
     }
 
     pub(crate) fn lambda_annotations(
@@ -124,7 +125,7 @@ pub(super) fn resolve_type(
 ) -> Result<Type, ResolveError> {
     resolve_type_with(
         ty,
-        &|name| parameters.iter().position(|p| p.name.as_str() == name),
+        &parameters.iter().collect::<Vec<_>>(),
         scope,
         declarations,
     )
@@ -132,11 +133,11 @@ pub(super) fn resolve_type(
 
 pub(super) fn resolve_type_with(
     ty: &syntax::Type,
-    parameter: &impl Fn(&str) -> Option<usize>,
+    parameters: &[&syntax::TypeParameter],
     scope: &ModuleScope<'_>,
     declarations: &[TypeDeclaration],
 ) -> Result<Type, ResolveError> {
-    let resolve = |ty| resolve_type_with(ty, parameter, scope, declarations);
+    let resolve = |ty| resolve_type_with(ty, parameters, scope, declarations);
     Ok(match ty {
         syntax::Type::Named(named) => {
             let (name, path) = named
@@ -146,7 +147,9 @@ pub(super) fn resolve_type_with(
                 .expect("a name has at least one identifier");
             let target_scope = scope.module_path(path)?;
             let type_parameter = if path.is_empty() {
-                parameter(name.as_str())
+                parameters
+                    .iter()
+                    .rposition(|p| p.name.as_str() == name.as_str())
             } else {
                 None
             };
@@ -157,17 +160,6 @@ pub(super) fn resolve_type_with(
             } else if let Some(id) = target_scope.types.get(name.as_str()) {
                 if !path.is_empty() {
                     target_scope.require_type_export(name)?;
-                }
-                if let Some(fixed) = target_scope.fixed_arguments.get(name.as_str()) {
-                    return Ok(Type::Named {
-                        target: TypeTarget::Declaration(*id),
-                        arguments: super::fixed_application(
-                            name,
-                            named.arguments.as_deref(),
-                            fixed,
-                            declarations[id.0].parameter_count,
-                        )?,
-                    });
                 }
                 (
                     TypeTarget::Declaration(*id),
@@ -180,6 +172,14 @@ pub(super) fn resolve_type_with(
                 });
             };
             let arguments = named.arguments.as_deref().unwrap_or_default();
+            let alias = type_parameter
+                .is_none()
+                .then(|| target_scope.alias_applications.get(name.as_str()))
+                .flatten();
+            if let Some(alias) = alias {
+                alias.check_target_arity(name, expected)?;
+            }
+            let expected = alias.map_or(expected, |a| a.parameters.len());
             if arguments.len() != expected {
                 return Err(ResolveError::TypeArgumentCount {
                     name: name.as_str().into(),
@@ -188,19 +188,24 @@ pub(super) fn resolve_type_with(
                     cursor: name.cursor,
                 });
             }
-            Type::Named {
-                target,
-                arguments: arguments
-                    .iter()
-                    .map(|argument| match argument {
-                        syntax::TypeArgument::Type(ty) => resolve(ty),
-                        syntax::TypeArgument::Bottom => Ok(Type::Union(vec![])),
-                        syntax::TypeArgument::Infer(cursor) => {
-                            Err(ResolveError::UnresolvedTypeArgument { cursor: *cursor })
-                        }
-                    })
-                    .collect::<Result<_, _>>()?,
-            }
+            let arguments = arguments
+                .iter()
+                .map(|argument| match argument {
+                    syntax::TypeArgument::Type(ty) => resolve(ty),
+                    syntax::TypeArgument::Bottom => Ok(Type::Union(vec![])),
+                    syntax::TypeArgument::Infer(cursor) => {
+                        Err(ResolveError::UnresolvedTypeArgument { cursor: *cursor })
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let arguments = if let Some(alias) = alias {
+                let expanded = alias.expand(name, &arguments)?;
+                scope.record_alias_use(alias, arguments, parameters.iter().copied(), name.cursor);
+                expanded
+            } else {
+                arguments
+            };
+            Type::Named { target, arguments }
         }
         syntax::Type::Group(ty) => resolve(ty)?,
         syntax::Type::Array(ty) => Type::Array(Box::new(resolve(ty)?)),

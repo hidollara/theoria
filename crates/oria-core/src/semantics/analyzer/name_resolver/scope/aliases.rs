@@ -8,7 +8,8 @@ impl<'a> ModuleScope<'a> {
         &self,
         visit: &mut impl FnMut(
             &syntax::Identifier,
-            &[Type],
+            &super::super::AliasApplication<'a>,
+            &ModuleScope<'a>,
             Option<crate::semantics::TypeId>,
             Option<super::ValueTarget<'a>>,
             Option<crate::semantics::ContractId>,
@@ -18,7 +19,8 @@ impl<'a> ModuleScope<'a> {
             let key = name.as_str();
             visit(
                 name,
-                &self.fixed_arguments[key],
+                &self.alias_applications[key],
+                self,
                 self.types.get(key).copied(),
                 self.values.get(key).copied(),
                 self.contracts.get(key).copied(),
@@ -96,14 +98,19 @@ impl<'a> ModuleScope<'a> {
         else {
             unreachable!()
         };
-        if parameters
-            .as_ref()
-            .is_some_and(|parameters| !parameters.is_empty())
-        {
-            return Err(ResolveError::Unsupported {
-                construct: "aliases with their own type parameters",
-                cursor: alias.cursor,
-            });
+        let parameters = parameters.as_deref().unwrap_or_default();
+        let mut declared = HashSet::new();
+        for parameter in parameters {
+            if !declared.insert(parameter.name.as_str()) {
+                return Err(ResolveError::InvalidAlias {
+                    message: format!(
+                        "duplicate alias type parameter {:?}",
+                        parameter.name.as_str()
+                    )
+                    .into(),
+                    cursor: parameter.name.cursor,
+                });
+            }
         }
         let path = target.as_slice();
         resolving.insert(key);
@@ -112,7 +119,7 @@ impl<'a> ModuleScope<'a> {
             .and_then(|()| {
                 let mut names = Vec::new();
                 for arg in type_arguments.iter().flatten() {
-                    argument_names(arg, &mut names);
+                    argument_names(arg, &mut names, &declared);
                 }
                 for name in names {
                     self.resolve_alias(name, pending, resolving, declarations)?;
@@ -162,19 +169,21 @@ impl<'a> ModuleScope<'a> {
                 cursor: last.cursor,
             });
         }
-        let inherited = source.fixed_arguments.get(name).cloned();
-        let fixed = if let Some(args) = type_arguments {
-            if module.is_some() || inherited.is_some() {
+        let inherited = source.alias_applications.get(name).cloned();
+        let specialized = type_arguments.is_some() || !parameters.is_empty();
+        let application = if specialized {
+            if module.is_some() {
                 return Err(ResolveError::InvalidAlias {
                     message: "this alias target does not accept type arguments".into(),
                     cursor: last.cursor,
                 });
             }
-            let args = args
+            let args = type_arguments
                 .iter()
+                .flatten()
                 .map(|arg| match arg {
                     syntax::TypeArgument::Type(ty) => {
-                        super::super::resolve_type(ty, &[], self, declarations)
+                        super::super::resolve_type(ty, parameters, self, declarations)
                     }
                     syntax::TypeArgument::Bottom => Ok(Type::Union(vec![])),
                     syntax::TypeArgument::Infer(cursor) => {
@@ -182,7 +191,18 @@ impl<'a> ModuleScope<'a> {
                     }
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            Some(args.into())
+            let arguments = if let Some(parent) = inherited {
+                let expanded = parent.expand(last, &args)?;
+                self.record_alias_use(&parent, args, parameters.iter(), last.cursor);
+                expanded
+            } else {
+                args
+            };
+            Some(std::sync::Arc::new(super::super::AliasApplication {
+                name: alias,
+                parameters,
+                arguments,
+            }))
         } else {
             inherited
         };
@@ -205,9 +225,9 @@ impl<'a> ModuleScope<'a> {
                 cursor: attr.name.cursor,
             });
         }
-        if let Some(fixed) = fixed {
-            self.fixed_arguments.insert(key, fixed);
-            if type_arguments.is_some() {
+        if let Some(application) = application {
+            self.alias_applications.insert(key, application);
+            if specialized {
                 self.specializations.push(alias);
             }
         }
@@ -243,31 +263,41 @@ impl<'a> ModuleScope<'a> {
     }
 }
 
-fn argument_names<'a>(arg: &'a syntax::TypeArgument, names: &mut Vec<&'a syntax::Identifier>) {
+fn argument_names<'a>(
+    arg: &'a syntax::TypeArgument,
+    names: &mut Vec<&'a syntax::Identifier>,
+    declared: &HashSet<&str>,
+) {
     if let syntax::TypeArgument::Type(ty) = arg {
-        type_names(ty, names);
+        type_names(ty, names, declared);
     }
 }
 
-fn type_names<'a>(ty: &'a syntax::Type, names: &mut Vec<&'a syntax::Identifier>) {
+fn type_names<'a>(
+    ty: &'a syntax::Type,
+    names: &mut Vec<&'a syntax::Identifier>,
+    declared: &HashSet<&str>,
+) {
     match ty {
         syntax::Type::Named(ty) => {
-            names.push(&ty.name.as_slice()[0]);
+            if ty.name.as_slice().len() != 1 || !declared.contains(ty.name.as_slice()[0].as_str()) {
+                names.push(&ty.name.as_slice()[0]);
+            }
             for arg in ty.arguments.iter().flatten() {
-                argument_names(arg, names);
+                argument_names(arg, names, declared);
             }
         }
-        syntax::Type::Array(ty) | syntax::Type::Group(ty) => type_names(ty, names),
+        syntax::Type::Array(ty) | syntax::Type::Group(ty) => type_names(ty, names, declared),
         syntax::Type::Union(types) => {
             for ty in types {
-                type_names(ty, names);
+                type_names(ty, names, declared);
             }
         }
         syntax::Type::Function { parameters, result } => {
             for parameter in parameters {
-                type_names(&parameter.item, names);
+                type_names(&parameter.item, names, declared);
             }
-            type_names(result, names);
+            type_names(result, names, declared);
         }
     }
 }

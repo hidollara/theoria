@@ -923,27 +923,21 @@ impl<'expr> Constraints<'expr> {
             binding: id,
             term: root,
         };
-        self.project_reference(reference.name, source, fixed, &explicit)
-            .map(Some)
+        self.project_reference(source, fixed, &explicit).map(Some)
     }
 
     fn project_reference(
         &mut self,
-        name: &Identifier,
         source: DefinitionTerm,
         fixed: Vec<TermId>,
-        explicit: &[Option<Type>],
+        supplied: &[TermId],
     ) -> Option<TermId> {
-        let supplied = self.type_argument_terms(explicit)?;
         let arguments = if fixed.is_empty() && supplied.is_empty() {
             None
         } else {
             let index = self.projection_arguments.len();
             self.projection_arguments
                 .push(fixed.into_iter().chain(supplied.iter().copied()).collect());
-            if !supplied.is_empty() {
-                self.applications.insert(ptr::from_ref(name), supplied);
-            }
             Some(index)
         };
         Some(self.projection(Projection {
@@ -1345,8 +1339,7 @@ impl<'expr> Constraints<'expr> {
                 return Some(self.term(Term::Function(vec![receiver], result)));
             }
         };
-        if let Some(scheme) = self.local_schemes.get(&id).cloned() {
-            self.call_type_arguments(context, reference, scheme.parameters)?;
+        if self.local_schemes.contains_key(&id) {
             if !self
                 .local_references
                 .iter()
@@ -1376,7 +1369,12 @@ impl<'expr> Constraints<'expr> {
             _ => return None,
         };
         let count = binding.parameters.len();
-        if count == 0 {
+        if count == 0
+            && !context
+                .value_targets
+                .aliases
+                .contains_key(&ptr::from_ref(reference.name))
+        {
             return if reference.type_arguments.is_none() {
                 self.type_term(signature, None)
             } else {
@@ -1434,10 +1432,10 @@ impl<'expr> Constraints<'expr> {
         context.record_type_dependency(owner);
         let explicit = self.call_type_arguments(context, site, parameters.len())?;
         if let Some(source) = self.published_constructor(context, owner) {
-            return self.project_reference(site.name, source, vec![], &explicit);
+            return self.project_reference(source, vec![], &explicit);
         }
         let signature = context.known_constructor(owner, parameters.len())?;
-        self.instantiate(ptr::from_ref(site.name), &signature, vec![], &explicit)
+        self.instantiate(&signature, vec![], &explicit)
     }
 
     fn published_constructor(
@@ -1511,7 +1509,7 @@ impl<'expr> Constraints<'expr> {
         if let Some((source, parameters)) = Self::published_member(context, owner, name) {
             context.record_type_dependency(owner);
             let explicit = self.reference_arguments(context, name, parameters.len())?;
-            return self.project_reference(&name.name, source, fixed, &explicit);
+            return self.project_reference(source, fixed, &explicit);
         }
         context.record_type_dependency(owner);
         let declaration = context.known_member(owner, name.name.as_str())?;
@@ -1529,37 +1527,49 @@ impl<'expr> Constraints<'expr> {
         count: usize,
     ) -> Option<TermId> {
         let explicit = self.call_type_arguments(context, reference, count)?;
-        self.instantiate(ptr::from_ref(reference.name), signature, fixed, &explicit)
+        self.instantiate(signature, fixed, &explicit)
     }
 
     fn reference_arguments(
-        &self,
+        &mut self,
         context: &ConstraintContext<'expr, '_, '_>,
         reference: &NameReference,
         count: usize,
-    ) -> Option<Vec<Option<Type>>> {
+    ) -> Option<Vec<TermId>> {
         self.call_type_arguments(context, reference.into(), count)
     }
 
     fn call_type_arguments(
-        &self,
+        &mut self,
         context: &ConstraintContext<'expr, '_, '_>,
         site: CallSite<'_>,
         count: usize,
-    ) -> Option<Vec<Option<Type>>> {
-        Some(
-            context
-                .value_targets
-                .application_arguments(
-                    &context.type_scope(),
-                    site.name,
-                    site.type_arguments,
-                    count,
-                    site.name.cursor,
-                )
-                .ok()?
-                .unwrap_or_else(|| vec![None; count]),
-        )
+    ) -> Option<Vec<TermId>> {
+        let key = ptr::from_ref(site.name);
+        let alias = context.value_targets.aliases.get(&key);
+        let arity = alias.map_or(count, |a| a.parameters.len());
+        let explicit = context
+            .type_scope()
+            .explicit_type_arguments(site.name, site.type_arguments, arity, site.name.cursor)
+            .ok()?
+            .unwrap_or_else(|| vec![None; arity]);
+        let inputs = self.type_argument_terms(&explicit)?;
+        let arguments = if let Some(alias) = alias {
+            if alias.arguments.len() != count {
+                return None;
+            }
+            alias
+                .arguments
+                .iter()
+                .map(|ty| self.type_term(ty, Some(&inputs)))
+                .collect::<Option<_>>()?
+        } else {
+            inputs.clone()
+        };
+        if !inputs.is_empty() || alias.is_some() {
+            self.applications.insert(key, inputs);
+        }
+        Some(arguments)
     }
 
     fn contract_result(
@@ -1570,29 +1580,17 @@ impl<'expr> Constraints<'expr> {
     ) -> Option<TermId> {
         let contract = context.contracts[id.0].as_ref()?;
         let explicit = self.call_type_arguments(context, site, contract.parameter_count)?;
-        self.instantiate(
-            ptr::from_ref(site.name),
-            &contract.result,
-            vec![],
-            &explicit,
-        )
+        self.instantiate(&contract.result, vec![], &explicit)
     }
 
     fn instantiate(
         &mut self,
-        key: *const Identifier,
         signature: &Type,
         mut substitutions: Vec<TermId>,
-        explicit: &[Option<Type>],
+        explicit: &[TermId],
     ) -> Option<TermId> {
-        let fixed = substitutions.len();
-        substitutions.extend(self.type_argument_terms(explicit)?);
-        let arguments = substitutions[fixed..].to_vec();
-        let ty = self.type_term(signature, Some(&substitutions))?;
-        if !arguments.is_empty() {
-            self.applications.insert(key, arguments);
-        }
-        Some(ty)
+        substitutions.extend_from_slice(explicit);
+        self.type_term(signature, Some(&substitutions))
     }
 
     fn type_argument_terms(&mut self, arguments: &[Option<Type>]) -> Option<Vec<TermId>> {

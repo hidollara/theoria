@@ -188,7 +188,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     ValueTarget::Constructor(_, parameters) => !parameters.is_empty(),
                     ValueTarget::Contract(_) => false,
                 };
-                if generic || name.type_arguments.is_some() {
+                if generic
+                    || name.type_arguments.is_some()
+                    || self
+                        .value_targets
+                        .aliases
+                        .contains_key(&ptr::from_ref(&name.name))
+                {
                     let actual = self.infer_specialized_reference(name, expected, cursor)?;
                     self.check_expected(&actual.ty, expected, cursor)?;
                     return Ok(actual);

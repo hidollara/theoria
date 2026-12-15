@@ -93,25 +93,14 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     name: name.as_str().into(),
                     cursor,
                 })?;
-        let arguments = if let Some(solved) = self.solved_type_arguments(name) {
-            solved.to_vec()
-        } else {
-            let parsed = self.value_targets.application_arguments(
-                &self.type_scope(),
-                name,
-                reference.type_arguments.as_deref(),
-                declaration.parameter_count,
+        let arguments = self
+            .application_arguments(reference.into(), declaration.parameter_count, cursor)?
+            .into_iter()
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| CheckError::CannotInferContractArguments {
+                contract: name.as_str().into(),
                 cursor,
-            )?;
-            parsed
-                .unwrap_or_else(|| vec![None; declaration.parameter_count])
-                .into_iter()
-                .collect::<Option<Vec<_>>>()
-                .ok_or_else(|| CheckError::CannotInferContractArguments {
-                    contract: name.as_str().into(),
-                    cursor,
-                })?
-        };
+            })?;
         let result = substitute(&declaration.result, &arguments);
         let bounds = resolve_bounds(&self.type_scope(), self.contracts, 0)?;
         for ty in &arguments {
@@ -311,9 +300,70 @@ impl<'a, 's> TypeChecker<'a, 's> {
         Ok(())
     }
 
+    pub(super) fn validate_alias_uses(&mut self) {
+        let mut checked = std::collections::HashMap::new();
+        loop {
+            let mut changed = false;
+            self.scope.visit_scopes(&mut |scope| {
+                let offset = checked.entry(std::ptr::from_ref(scope)).or_insert(0);
+                let uses = scope.alias_uses.borrow()[*offset..].to_vec();
+                *offset += uses.len();
+                changed |= !uses.is_empty();
+                for usage in uses {
+                    let Some(required) = self.alias_bounds.get(&usage.definition) else {
+                        continue;
+                    };
+                    let parameters = usage.parameters.iter().collect::<Vec<_>>();
+                    let result = resolve_bounds(
+                        &TypeScope {
+                            scope,
+                            declarations: self.declarations,
+                            parameters: &parameters,
+                        },
+                        self.contracts,
+                        0,
+                    )
+                    .map_err(CheckError::from)
+                    .and_then(|available| {
+                        for input in &usage.inputs {
+                            self.validate_type(input, &available, usage.cursor)?;
+                        }
+                        self.bound_evidence(required, &usage.inputs, &available, usage.cursor)
+                            .map(|_| ())
+                    });
+                    if let Err(error) = result {
+                        self.record_failure(&error);
+                    }
+                }
+            });
+            if !changed {
+                break;
+            }
+        }
+    }
+
     pub(super) fn validate_signatures(&mut self) {
         self.scope
-            .visit_specializations(&mut |name, arguments, ty, value, contract| {
+            .visit_specializations(&mut |name, alias, scope, ty, value, contract| {
+                let arguments = &alias.arguments;
+                let parameters = alias.parameters.iter().collect::<Vec<_>>();
+                let available = match resolve_bounds(
+                    &TypeScope {
+                        scope,
+                        declarations: self.declarations,
+                        parameters: &parameters,
+                    },
+                    self.contracts,
+                    0,
+                ) {
+                    Ok(bounds) => bounds,
+                    Err(error) => {
+                        self.record_failure(&error.into());
+                        return;
+                    }
+                };
+                self.alias_bounds
+                    .insert(std::ptr::from_ref(name), available.clone());
                 let check = |count, bounds: &[ContractBound]| -> Result<(), CheckError> {
                     if arguments.len() != count {
                         return Err(ResolveError::TypeArgumentCount {
@@ -324,12 +374,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
                         }
                         .into());
                     }
-                    self.bound_evidence(bounds, arguments, &[], name.cursor)?;
+                    self.bound_evidence(bounds, arguments, &available, name.cursor)?;
                     Ok(())
                 };
                 let result = (|| {
+                    self.validate_bound_arguments(&available, &available, name.cursor)?;
                     for argument in arguments {
-                        self.validate_type(argument, &[], name.cursor)?;
+                        self.validate_type(argument, &available, name.cursor)?;
                     }
                     if let Some(id) = ty {
                         let declaration = &self.declarations[id.0];

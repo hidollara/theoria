@@ -130,8 +130,12 @@ impl<'a> TypeChecker<'a, '_> {
         {
             ValueTarget::Binding(id)
                 if self
-                    .binding(id)
-                    .is_some_and(|binding| !binding.parameters.is_empty()) =>
+                    .value_targets
+                    .aliases
+                    .contains_key(&ptr::from_ref(&reference.name))
+                    || self
+                        .binding(id)
+                        .is_some_and(|binding| !binding.parameters.is_empty()) =>
             {
                 self.generic_reference(id, cursor)?
             }
@@ -202,20 +206,8 @@ impl<'a> TypeChecker<'a, '_> {
         expected: Option<&Type>,
         cursor: Option<Cursor>,
     ) -> Result<Vec<Type>, CheckError> {
-        if let Some(arguments) = self.solved_type_arguments(&reference.name) {
-            return Ok(arguments.to_vec());
-        }
         let count = parameters.inferred.len();
-        let mut resolved = self
-            .value_targets
-            .application_arguments(
-                &self.type_scope(),
-                &reference.name,
-                reference.type_arguments.as_deref(),
-                count,
-                cursor,
-            )?
-            .unwrap_or_else(|| vec![None; count]);
+        let mut resolved = self.application_arguments(reference.into(), count, cursor)?;
         let Some(unresolved) =
             first_unresolved_type_argument(&resolved, parameters.inferred, cursor)
         else {
@@ -251,13 +243,38 @@ impl<'a> TypeChecker<'a, '_> {
         }
     }
 
-    pub(super) fn solved_type_arguments(&self, name: &syntax::Identifier) -> Option<&[Type]> {
-        let site = ptr::from_ref(name);
-        self.binding_solution
+    pub(super) fn application_arguments(
+        &self,
+        site: CallSite<'_>,
+        count: usize,
+        cursor: Option<Cursor>,
+    ) -> Result<Vec<Option<Type>>, CheckError> {
+        let key = ptr::from_ref(site.name);
+        let alias = self.value_targets.aliases.get(&key);
+        let arity = alias.map_or(count, |alias| alias.parameters.len());
+        let solved = self
+            .binding_solution
             .as_ref()
-            .and_then(|solution| solution.applications.get(&site))
-            .or_else(|| self.diagnostic_applications.get(&site))
-            .map(Vec::as_slice)
+            .and_then(|solution| solution.applications.get(&key))
+            .or_else(|| self.diagnostic_applications.get(&key));
+        let inputs = if let Some(solved) = solved {
+            solved.iter().cloned().map(Some).collect()
+        } else {
+            self.type_scope()
+                .explicit_type_arguments(site.name, site.type_arguments, arity, cursor)?
+                .unwrap_or_else(|| vec![None; arity])
+        };
+        let Some(alias) = alias else {
+            return Ok(inputs);
+        };
+        alias.check_target_arity(site.name, count)?;
+        if let Some(error) = first_unresolved_type_argument(&inputs, alias.parameters, cursor) {
+            return Err(error);
+        }
+        let inputs = inputs.into_iter().flatten().collect::<Vec<_>>();
+        let expanded = alias.expand(site.name, &inputs)?;
+        self.type_scope().record_alias_use(alias, inputs, cursor);
+        Ok(expanded.into_iter().map(Some).collect())
     }
 
     pub(super) fn infer_instantiated_call(
@@ -304,19 +321,7 @@ impl<'a> TypeChecker<'a, '_> {
         }
 
         let fixed = type_parameters.fixed.len();
-        let explicit = if let Some(solved) = self.solved_type_arguments(site.name) {
-            solved.iter().cloned().map(Some).collect()
-        } else {
-            self.value_targets
-                .application_arguments(
-                    &self.type_scope(),
-                    site.name,
-                    site.type_arguments,
-                    type_parameters.inferred.len(),
-                    cursor,
-                )?
-                .unwrap_or_else(|| vec![None; type_parameters.inferred.len()])
-        };
+        let explicit = self.application_arguments(site, type_parameters.inferred.len(), cursor)?;
         if let Some(unresolved) =
             first_unresolved_type_argument(&explicit, type_parameters.inferred, cursor)
         {
@@ -685,7 +690,7 @@ pub(super) fn has_parameter(ty: &Type, first: usize) -> bool {
     ty.references_parameter(&|index| index >= first)
 }
 
-pub(super) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
+pub(in crate::semantics::analyzer) fn substitute(ty: &Type, arguments: &[Type]) -> Type {
     let many = |types: &[Type]| types.iter().map(|ty| substitute(ty, arguments)).collect();
     match ty {
         Type::Named {

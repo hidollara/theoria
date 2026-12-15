@@ -186,9 +186,10 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) module_errors: HashMap<&'a str, ResolveError>,
     pub(super) tags: HashMap<&'a str, Result<TaggedCallable<'a>, ResolveError>>,
     pub(super) modules: HashMap<&'a str, Rc<ModuleScope<'a>>>,
+    pub(in crate::semantics::analyzer) alias_uses: std::cell::RefCell<Vec<super::AliasUse>>,
     aliases: HashSet<&'a str>,
-    pub(in crate::semantics::analyzer) fixed_arguments:
-        HashMap<&'a str, Arc<[crate::semantics::Type]>>,
+    pub(in crate::semantics::analyzer) alias_applications:
+        HashMap<&'a str, Arc<super::AliasApplication<'a>>>,
     pub(in crate::semantics::analyzer) specializations: Vec<&'a syntax::Identifier>,
     exported_types: HashSet<&'a str>,
     exported_values: HashSet<&'a str>,
@@ -197,21 +198,68 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
 }
 
 impl<'a> ModuleScope<'a> {
-    pub(in crate::semantics::analyzer) fn exports(&self) -> Exports {
-        self.collect_exports(&mut HashMap::new())
+    pub(super) fn record_alias_use<'p>(
+        &self,
+        alias: &super::AliasApplication<'_>,
+        inputs: Vec<crate::semantics::Type>,
+        parameters: impl Iterator<Item = &'p syntax::TypeParameter>,
+        cursor: Option<crate::Cursor>,
+    ) {
+        if inputs.is_empty() {
+            return;
+        }
+        let usage = super::AliasUse {
+            definition: std::ptr::from_ref(alias.name),
+            inputs,
+            parameters: parameters.cloned().collect(),
+            cursor,
+        };
+        let mut uses = self.alias_uses.borrow_mut();
+        if !uses.contains(&usage) {
+            uses.push(usage);
+        }
     }
 
-    fn collect_exports(&self, modules: &mut HashMap<*const Self, Arc<Exports>>) -> Exports {
+    pub(in crate::semantics::analyzer) fn visit_scopes(&self, visit: &mut impl FnMut(&Self)) {
+        visit(self);
+        for (name, module) in &self.modules {
+            if !self.aliases.contains(name) {
+                module.visit_scopes(visit);
+            }
+        }
+    }
+
+    pub(in crate::semantics::analyzer) fn exports(
+        &self,
+        bounds: &HashMap<*const syntax::Identifier, Vec<crate::semantics::ContractBound>>,
+    ) -> Exports {
+        self.collect_exports(&mut HashMap::new(), bounds)
+    }
+
+    fn collect_exports(
+        &self,
+        modules: &mut HashMap<*const Self, Arc<Exports>>,
+        bounds: &HashMap<*const syntax::Identifier, Vec<crate::semantics::ContractBound>>,
+    ) -> Exports {
         Exports {
-            fixed_arguments: self
-                .fixed_arguments
+            aliases: self
+                .alias_applications
                 .iter()
                 .filter(|(name, _)| {
                     self.exported_types.contains(*name)
                         || self.exported_values.contains(*name)
                         || self.exported_contracts.contains(*name)
                 })
-                .map(|(&name, args)| (name.into(), Arc::clone(args)))
+                .map(|(&name, args)| {
+                    (
+                        name.into(),
+                        crate::semantics::ExportedAlias {
+                            parameter_count: args.parameters.len(),
+                            arguments: args.arguments.clone(),
+                            bounds: bounds[&std::ptr::from_ref(args.name)].clone(),
+                        },
+                    )
+                })
                 .collect(),
             contracts: self
                 .exported_contracts
@@ -244,7 +292,7 @@ impl<'a> ModuleScope<'a> {
                     let exports = if let Some(exports) = modules.get(&key) {
                         Arc::clone(exports)
                     } else {
-                        let exports = Arc::new(module.collect_exports(modules));
+                        let exports = Arc::new(module.collect_exports(modules, bounds));
                         modules.insert(key, Arc::clone(&exports));
                         exports
                     };

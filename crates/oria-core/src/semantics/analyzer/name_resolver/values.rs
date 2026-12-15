@@ -234,8 +234,10 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     if let Some(error) = scope.value_errors.get(name.as_str()) {
                         return Err(error.clone());
                     }
-                    if let Some(args) = scope.fixed_arguments.get(name.as_str()) {
-                        self.targets.fixed.insert(ptr::from_ref(name), args.clone());
+                    if let Some(args) = scope.alias_applications.get(name.as_str()) {
+                        self.targets
+                            .aliases
+                            .insert(ptr::from_ref(name), args.clone());
                     }
                     match scope.value_target(name, false)? {
                         Some(target) => target,
@@ -261,8 +263,8 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     if let Some(error) = module.module_errors.get(name.as_str()) {
                         return Err(error.clone());
                     }
-                    if let Some(args) = module.fixed_arguments.get(name.as_str()).cloned() {
-                        self.targets.fixed.insert(ptr::from_ref(name), args);
+                    if let Some(args) = module.alias_applications.get(name.as_str()).cloned() {
+                        self.targets.aliases.insert(ptr::from_ref(name), args);
                     }
                     let target = module
                         .value_target(name, true)?
@@ -288,8 +290,10 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                 if let Some(scope) = self.module {
                     let (name, path) = tag.name.as_slice().split_last().unwrap();
                     let scope = scope.module_path(path)?;
-                    if let Some(args) = scope.fixed_arguments.get(name.as_str()) {
-                        self.targets.fixed.insert(ptr::from_ref(name), args.clone());
+                    if let Some(args) = scope.alias_applications.get(name.as_str()) {
+                        self.targets
+                            .aliases
+                            .insert(ptr::from_ref(name), args.clone());
                     }
                     let resolved = resolve_tag(scope, tag)?;
                     self.reference(resolved.name, resolved.target, references);

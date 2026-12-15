@@ -5,6 +5,7 @@ mod contracts;
 mod definitions;
 mod expression;
 mod generic;
+pub(super) use generic::substitute;
 mod inference;
 mod members;
 
@@ -120,6 +121,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
         scope: &scope,
         contracts: &contracts,
         checked_bounds: HashMap::new(),
+        alias_bounds: HashMap::new(),
         implementations: implementations
             .iter()
             .map(|resolved| &resolved.implementation)
@@ -219,6 +221,7 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     }
     checker.validate_signatures();
     checker.check_definitions(&dependencies);
+    checker.validate_alias_uses();
     if !checker.errors.is_empty() {
         return Err(checker.errors);
     }
@@ -268,12 +271,13 @@ pub(super) fn elaborate(module: ResolvedModule<'_>) -> Result<Library, Vec<Check
     );
     generated_bindings.sort_unstable_by_key(|(id, _)| id.0);
     let bounds = checker.checked_bounds;
+    let exports = scope.exports(&checker.alias_bounds);
     Ok(Library::new(
         declarations,
         members,
         bindings,
         generated_bindings,
-        scope.exports(),
+        exports,
         crate::semantics::contract::Contracts {
             declarations: contracts
                 .into_iter()
@@ -352,6 +356,7 @@ struct TypeChecker<'a, 's> {
     generated_defaults: HashMap<ValueId, Binding>,
     scope: &'s ModuleScope<'a>,
     contracts: &'s [Option<crate::semantics::ContractDeclaration>],
+    alias_bounds: HashMap<*const syntax::Identifier, Vec<crate::semantics::ContractBound>>,
     checked_bounds: HashMap<ValueId, Vec<crate::semantics::ContractBound>>,
     implementations: Vec<&'s crate::semantics::ContractImplementation>,
     type_scopes: Vec<&'s ModuleScope<'a>>,
@@ -1433,6 +1438,107 @@ mod tests {
             exports.value("id").unwrap()
         );
         assert_eq!(library.implementations().len(), 1);
+    }
+
+    #[test]
+    fn generic_aliases_expand_at_every_reference() {
+        let module = parse_from_str(
+            "@export module ui {
+                @export type A: [] {} @export type B: [] {}
+                @tag type Pair<X, Y> = [first: X, second: Y] {}
+                @export alias Flip<T,U> = Pair<U,T>
+                @export alias Diag<T> = Flip<T,T>
+                @export alias Both = Diag
+                pair<X,Y> = [x:X,y:Y] Pair<X,Y>(x,y)
+                @export alias same<T> = pair<T,T>
+                contract project<R>: R
+                @export alias extract<T> = project<Pair<T,T>>
+                impl A: extract<A>
+            }
+            first = <ui.Both first=(ui.A()) second=(ui.A())/>
+            second = ui.same(ui.A(),ui.A())
+            third = ui.extract<ui.A>(ui.A())
+            ordered = ui.Flip<ui.A,ui.B>(ui.B(),ui.A())
+            annot: ui.Flip<ui.A,ui.B>
+            id = ui.same<ui.B>
+            alias Concrete = ui.Diag<ui.A>
+            concrete: Concrete",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let get = |name: &str| {
+            library
+                .bindings
+                .iter()
+                .find(|b| b.name.as_ref() == name)
+                .unwrap()
+                .ty()
+        };
+        assert_eq!(get("first"), get("second"));
+        assert_eq!(get("first"), get("third"));
+        assert_eq!(get("first"), get("concrete"));
+        assert_eq!(get("ordered"), get("annot"));
+        assert_ne!(get("ordered"), get("first"));
+        let ui = library.exports().module("ui").unwrap();
+        assert_eq!(ui.alias("Both").unwrap().parameter_count, 1);
+        assert_eq!(ui.alias("Both"), ui.alias("Diag"));
+        assert_eq!(ui.fixed_type_arguments("Both"), None);
+    }
+
+    #[test]
+    fn generic_aliases_check_their_own_bounds_and_the_target_bounds() {
+        let prelude = "type A: [] {} type B: [] {} contract c: A impl A: c
+            type Box<T: c>: {} id<T> = [x:T] x contract r<T>: A
+            @export alias Wrapped<T: c> = Box<T>
+            alias allowed<T: c> = id<T> alias req<T: c> = r<T>";
+        let module = parse_from_str(&format!(
+            "{prelude} x: Wrapped<A> y = allowed(A()) impl A: req<A>"
+        ))
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.exports().alias("Wrapped").unwrap().bounds.len(), 1);
+        for suffix in [
+            "alias Missing<T> = Box<T>",
+            "alias Lost<T> = Wrapped<T>",
+            "x: Wrapped<B>",
+            "x = allowed(B())",
+            "x = allowed<B>",
+            "impl A: req<B>",
+            "x = allowed(A(), A())",
+        ] {
+            let module = parse_from_str(&format!("{prelude} {suffix}")).unwrap();
+            assert!(analyze(&module).is_err(), "{suffix}");
+        }
+    }
+
+    #[test]
+    fn generic_alias_uses_validate_arguments_even_when_erased_by_expansion() {
+        let prelude = "type A: [] {} type B: [] {} contract c: A impl A: c
+            type Box<T: c>: {} a: A alias Constant<T> = A alias constant<T: c> = a";
+        for suffix in [
+            "box: Constant<Box<B>>",
+            "bad = constant<B>",
+            "ambiguous = constant",
+        ] {
+            let module = parse_from_str(&format!("{prelude} {suffix}")).unwrap();
+            assert!(analyze(&module).is_err(), "{suffix}");
+        }
+        let module = parse_from_str(&format!("{prelude} good = constant<A>")).unwrap();
+        let library = check_bindings(&module).unwrap();
+        assert_eq!(library.bindings[0].ty(), library.bindings[1].ty());
+    }
+
+    #[test]
+    fn generic_alias_bounds_are_checked_in_the_callers_generic_scope() {
+        let prelude =
+            "type A: [] {} contract c: A impl A: c id<T> = [x:T] x alias check<T:c> = id<T>";
+        let valid = parse_from_str(&format!("{prelude} f<T:c> = [x:T] check(x)")).unwrap();
+        check_bindings(&valid).unwrap();
+        let invalid = parse_from_str(&format!("{prelude} f<T> = [x:T] check(x)")).unwrap();
+        assert!(matches!(
+            check_bindings(&invalid),
+            Err(CheckError::MissingImplementation { .. })
+        ));
     }
 
     #[test]
