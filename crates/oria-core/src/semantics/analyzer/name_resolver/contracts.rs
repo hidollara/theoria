@@ -259,8 +259,18 @@ fn resolve_contract_arguments(
         .as_slice()
         .last()
         .expect("a contract reference has a name");
+    let (_, path) = reference.name.as_slice().split_last().unwrap();
+    let alias = scope
+        .scope
+        .module_path(path)?
+        .alias_applications
+        .get(name.as_str());
+    if let Some(alias) = alias {
+        alias.check_target_arity(name, count)?;
+    }
+    let count = alias.map_or(count, |alias| alias.parameters.len());
     let arguments = reference.arguments.as_deref().unwrap_or_default();
-    scope
+    let inputs = scope
         .explicit_type_arguments(name, Some(arguments), count, name.cursor)?
         .expect("arguments were supplied")
         .into_iter()
@@ -271,7 +281,14 @@ fn resolve_contract_arguments(
             }
             _ => Ok(resolved.expect("the argument is an explicit type")),
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()?;
+    if let Some(alias) = alias {
+        let args = alias.expand(name, &inputs)?;
+        scope.record_alias_use(alias, inputs, name.cursor);
+        Ok(args)
+    } else {
+        Ok(inputs)
+    }
 }
 
 fn visit_modules<'a, 's>(

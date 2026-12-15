@@ -278,6 +278,7 @@ pub(crate) struct ResolvedModule<'a> {
 
 #[derive(Default)]
 pub(crate) struct ValueTargets<'a> {
+    pub(super) aliases: HashMap<*const syntax::Identifier, std::sync::Arc<AliasApplication<'a>>>,
     pub(super) declared_default_functions: HashMap<ValueId, ValueId>,
     names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
     tags: HashMap<*const syntax::Tag, ResolvedTag<'a>>,
@@ -505,21 +506,14 @@ fn resolve_member_declarations(
                 });
             }
             let parameters = member.item.parameters.as_deref().unwrap_or_default();
-            let lookup = |name: &str| {
-                parameters
-                    .iter()
-                    .position(|parameter| parameter.name.as_str() == name)
-                    .map(|index| owner_parameters.len() + index)
-                    .or_else(|| {
-                        owner_parameters
-                            .iter()
-                            .position(|parameter| parameter.name.as_str() == name)
-                    })
-            };
+            let visible = owner_parameters
+                .iter()
+                .chain(parameters)
+                .collect::<Vec<_>>();
             Ok(MemberDeclaration {
                 name: name.as_str().into(),
                 type_parameters: parameters.to_vec(),
-                ty: resolve_type_with(&member.item.ty, &lookup, scope, declarations)?,
+                ty: resolve_type_with(&member.item.ty, &visible, scope, declarations)?,
             })
         })
         .collect()
@@ -530,4 +524,56 @@ pub(super) enum ValueTarget<'a> {
     Binding(ValueId),
     Constructor(TypeId, &'a [syntax::TypeParameter]),
     Contract(ContractId),
+}
+
+pub(super) struct AliasApplication<'a> {
+    pub name: &'a syntax::Identifier,
+    pub parameters: &'a [syntax::TypeParameter],
+    pub arguments: Vec<Type>,
+}
+
+impl AliasApplication<'_> {
+    pub fn check_target_arity(
+        &self,
+        name: &syntax::Identifier,
+        count: usize,
+    ) -> Result<(), ResolveError> {
+        if self.arguments.len() == count {
+            Ok(())
+        } else {
+            Err(ResolveError::TypeArgumentCount {
+                name: name.as_str().into(),
+                expected: count,
+                actual: self.arguments.len(),
+                cursor: name.cursor,
+            })
+        }
+    }
+    pub fn expand(
+        &self,
+        name: &syntax::Identifier,
+        inputs: &[Type],
+    ) -> Result<Vec<Type>, ResolveError> {
+        if inputs.len() != self.parameters.len() {
+            return Err(ResolveError::TypeArgumentCount {
+                name: name.as_str().into(),
+                expected: self.parameters.len(),
+                actual: inputs.len(),
+                cursor: name.cursor,
+            });
+        }
+        Ok(self
+            .arguments
+            .iter()
+            .map(|ty| super::type_checker::substitute(ty, inputs))
+            .collect())
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct AliasUse {
+    pub definition: *const syntax::Identifier,
+    pub inputs: Vec<Type>,
+    pub parameters: Vec<syntax::TypeParameter>,
+    pub cursor: Option<crate::Cursor>,
 }

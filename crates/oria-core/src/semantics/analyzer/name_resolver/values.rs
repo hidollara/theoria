@@ -234,6 +234,11 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     if let Some(error) = scope.value_errors.get(name.as_str()) {
                         return Err(error.clone());
                     }
+                    if let Some(args) = scope.alias_applications.get(name.as_str()) {
+                        self.targets
+                            .aliases
+                            .insert(ptr::from_ref(name), args.clone());
+                    }
                     match scope.value_target(name, false)? {
                         Some(target) => target,
                         None => {
@@ -258,6 +263,9 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     if let Some(error) = module.module_errors.get(name.as_str()) {
                         return Err(error.clone());
                     }
+                    if let Some(args) = module.alias_applications.get(name.as_str()).cloned() {
+                        self.targets.aliases.insert(ptr::from_ref(name), args);
+                    }
                     let target = module
                         .value_target(name, true)?
                         .ok_or_else(|| unknown_value(name))?;
@@ -280,6 +288,13 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
             }
             syntax::Expr::Tag(tag) => {
                 if let Some(scope) = self.module {
+                    let (name, path) = tag.name.as_slice().split_last().unwrap();
+                    let scope = scope.module_path(path)?;
+                    if let Some(args) = scope.alias_applications.get(name.as_str()) {
+                        self.targets
+                            .aliases
+                            .insert(ptr::from_ref(name), args.clone());
+                    }
                     let resolved = resolve_tag(scope, tag)?;
                     self.reference(resolved.name, resolved.target, references);
                     for &(_, argument) in &resolved.arguments {
@@ -345,15 +360,18 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                 if reference.type_arguments.is_none()
                     && self.local_value(reference.name.as_str()).is_none() =>
             {
-                Ok(self
-                    .module
-                    .and_then(|scope| scope.modules.get(reference.name.as_str())))
+                Ok(self.module.and_then(|scope| {
+                    scope
+                        .modules
+                        .get(reference.name.as_str())
+                        .map(AsRef::as_ref)
+                }))
             }
             syntax::Expr::Member { base, name } if name.type_arguments.is_none() => {
                 let Some(parent) = self.module_prefix(base)? else {
                     return Ok(None);
                 };
-                let child = parent.modules.get(name.name.as_str());
+                let child = parent.modules.get(name.name.as_str()).map(AsRef::as_ref);
                 if child.is_some() {
                     parent.require_module_export(&name.name)?;
                 }
@@ -453,7 +471,6 @@ fn resolve_tag<'a>(
     tag: &'a syntax::Tag,
 ) -> Result<ResolvedTag<'a>, ResolveError> {
     let (name, qualifiers) = tag.name.as_slice().split_last().expect("a tag has a name");
-    let scope = scope.module_path(qualifiers)?;
     if let Some(error) = scope.value_errors.get(name.as_str()) {
         return Err(error.clone());
     }
