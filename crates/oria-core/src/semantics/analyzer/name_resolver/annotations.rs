@@ -158,6 +158,17 @@ pub(super) fn resolve_type_with(
                 if !path.is_empty() {
                     target_scope.require_type_export(name)?;
                 }
+                if let Some(fixed) = target_scope.fixed_arguments.get(name.as_str()) {
+                    return Ok(Type::Named {
+                        target: TypeTarget::Declaration(*id),
+                        arguments: super::fixed_application(
+                            name,
+                            named.arguments.as_deref(),
+                            fixed,
+                            declarations[id.0].parameter_count,
+                        )?,
+                    });
+                }
                 (
                     TypeTarget::Declaration(*id),
                     declarations[id.0].parameter_count,

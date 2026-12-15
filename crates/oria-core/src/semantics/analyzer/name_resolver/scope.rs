@@ -187,6 +187,9 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
     pub(super) tags: HashMap<&'a str, Result<TaggedCallable<'a>, ResolveError>>,
     pub(super) modules: HashMap<&'a str, Rc<ModuleScope<'a>>>,
     aliases: HashSet<&'a str>,
+    pub(in crate::semantics::analyzer) fixed_arguments:
+        HashMap<&'a str, Arc<[crate::semantics::Type]>>,
+    pub(in crate::semantics::analyzer) specializations: Vec<&'a syntax::Identifier>,
     exported_types: HashSet<&'a str>,
     exported_values: HashSet<&'a str>,
     exported_modules: HashSet<&'a str>,
@@ -200,6 +203,16 @@ impl<'a> ModuleScope<'a> {
 
     fn collect_exports(&self, modules: &mut HashMap<*const Self, Arc<Exports>>) -> Exports {
         Exports {
+            fixed_arguments: self
+                .fixed_arguments
+                .iter()
+                .filter(|(name, _)| {
+                    self.exported_types.contains(*name)
+                        || self.exported_values.contains(*name)
+                        || self.exported_contracts.contains(*name)
+                })
+                .map(|(&name, args)| (name.into(), Arc::clone(args)))
+                .collect(),
             contracts: self
                 .exported_contracts
                 .iter()
@@ -330,7 +343,7 @@ impl<'a> ModuleScope<'a> {
                 scope.modules.insert(name.as_str(), Rc::new(child));
             }
         }
-        scope.resolve_aliases(module, errors);
+        scope.resolve_aliases(module, declarations, errors);
         scope
     }
 

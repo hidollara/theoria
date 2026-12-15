@@ -1436,6 +1436,104 @@ mod tests {
     }
 
     #[test]
+    fn fixed_aliases_preserve_types_calls_tags_bounds_and_dispatch() {
+        let module = parse_from_str(
+            "@export module ui {
+                @export alias Cell = Box<Item>
+                @export alias echo = id<Item>
+                @export alias project = read<Item>
+                alias Item = A
+                @export type A: [] {}
+                @tag type Box<T> = [value: T] {}
+                id<T> = [x: T] x
+                contract read<R>: R
+                impl A: project
+                use<T: project> = [x: T] project(x)
+             }
+             alias Cell = ui.Cell
+             box = <Cell value=(ui.echo(ui.A()))/>
+             plain = Cell(ui.A())
+             take: [Cell] ui.A
+             viaContract = ui.project(ui.A())
+             fnValue = ui.echo",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let exported = library.exports().module("ui").unwrap();
+        let a = Type::Named {
+            target: TypeTarget::Declaration(exported.type_id("A").unwrap()),
+            arguments: vec![],
+        };
+        for alias in ["Cell", "echo", "project"] {
+            assert_eq!(
+                exported.fixed_type_arguments(alias),
+                Some(std::slice::from_ref(&a))
+            );
+        }
+        let get = |name: &str| {
+            library
+                .bindings
+                .iter()
+                .find(|binding| binding.name.as_ref() == name)
+                .unwrap()
+                .ty()
+        };
+        assert_eq!(get("box"), get("plain"));
+        assert_eq!(get("viaContract"), &a);
+        assert_eq!(
+            get("fnValue"),
+            &Type::Function {
+                parameters: vec![a.clone()],
+                result: Box::new(a)
+            }
+        );
+    }
+
+    #[test]
+    fn a_specialized_tag_function_uses_fixed_arguments_for_its_defaults() {
+        let module = parse_from_str(
+            "type Width: [] {}
+             @tag label<T>: [@attr(first) @default(= second) T, @attr(second) T] T
+             alias widthLabel = label<Width>
+             value = <widthLabel second=(Width())/>",
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let BindingBody::Definition(value) = &library.bindings[1].body else {
+            panic!()
+        };
+        let ExprKind::Body { result, bindings } = &value.kind else {
+            panic!()
+        };
+        for call in [&bindings[0].expr, result.as_ref()] {
+            let ExprKind::Call { type_arguments, .. } = &call.kind else {
+                panic!()
+            };
+            assert_eq!(type_arguments, std::slice::from_ref(&value.ty));
+        }
+    }
+
+    #[test]
+    fn fixed_aliases_check_arity_and_bounds_even_when_unused() {
+        for source in [
+            "type A: {} type Pair<X,Y>: {} alias Bad = Pair<A>",
+            "type A: {} id<T> = [x: T] x alias Bad = id<A,A>",
+            "type A: {} contract eq<R>: A alias Bad = eq<A,A>",
+            "type A: {} contract c: A type Box<T: c>: {} alias Bad = Box<A>",
+            "type A: {} contract c: A id<T: c> = [x: T] x alias Bad = id<A>",
+            "type A: {} contract c: A contract eq<T: c>: A alias Bad = eq<A>",
+            "type A: {} type Box<T>: {} alias Fixed = Box<A> bad: Fixed<A>",
+            "type A: {} id<T> = [x: T] x alias fixed = id<A> bad = fixed<A>",
+            "type A: {} type Box<T>: {} alias Bad = Box<_>",
+            "type A: {} type B: [] {} id<T> = [x: T] x alias onlyA = id<A> bad = onlyA(B())",
+            "type A: [] {} contract c<T>: A alias cA = c<A> impl A: cA impl A: c<A>",
+        ] {
+            let module = parse_from_str(source).unwrap();
+            assert!(analyze(&module).is_err(), "{source}");
+        }
+    }
+
+    #[test]
     fn invalid_alias_targets_and_cycles_are_diagnosed_without_a_use() {
         for (source, message) in [
             ("alias a = b alias b = a", "cyclic alias"),

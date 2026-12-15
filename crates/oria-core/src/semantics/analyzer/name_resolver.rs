@@ -278,6 +278,7 @@ pub(crate) struct ResolvedModule<'a> {
 
 #[derive(Default)]
 pub(crate) struct ValueTargets<'a> {
+    fixed: HashMap<*const syntax::Identifier, std::sync::Arc<[Type]>>,
     pub(super) declared_default_functions: HashMap<ValueId, ValueId>,
     names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
     tags: HashMap<*const syntax::Tag, ResolvedTag<'a>>,
@@ -305,6 +306,21 @@ pub(super) enum CallArgument<'a> {
 }
 
 impl<'a> ValueTargets<'a> {
+    pub(super) fn application_arguments(
+        &self,
+        scope: &TypeScope<'_, '_, '_>,
+        name: &syntax::Identifier,
+        explicit: Option<&[syntax::TypeArgument]>,
+        count: usize,
+        cursor: Option<crate::Cursor>,
+    ) -> Result<Option<Vec<Option<Type>>>, ResolveError> {
+        if let Some(fixed) = self.fixed.get(&ptr::from_ref(name)) {
+            return fixed_application(name, explicit, fixed, count)
+                .map(|args| Some(args.into_iter().map(Some).collect()));
+        }
+        scope.explicit_type_arguments(name, explicit, count, cursor)
+    }
+
     pub(crate) fn get(&self, name: &syntax::Identifier) -> Option<ValueTarget<'a>> {
         self.names.get(&ptr::from_ref(name)).copied()
     }
@@ -530,4 +546,29 @@ pub(super) enum ValueTarget<'a> {
     Binding(ValueId),
     Constructor(TypeId, &'a [syntax::TypeParameter]),
     Contract(ContractId),
+}
+
+fn fixed_application(
+    name: &syntax::Identifier,
+    explicit: Option<&[syntax::TypeArgument]>,
+    fixed: &[Type],
+    count: usize,
+) -> Result<Vec<Type>, ResolveError> {
+    if let Some(explicit) = explicit {
+        return Err(ResolveError::TypeArgumentCount {
+            name: name.as_str().into(),
+            expected: 0,
+            actual: explicit.len(),
+            cursor: name.cursor,
+        });
+    }
+    if fixed.len() != count {
+        return Err(ResolveError::TypeArgumentCount {
+            name: name.as_str().into(),
+            expected: count,
+            actual: fixed.len(),
+            cursor: name.cursor,
+        });
+    }
+    Ok(fixed.to_vec())
 }

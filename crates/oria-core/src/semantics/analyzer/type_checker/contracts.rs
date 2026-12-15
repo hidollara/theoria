@@ -96,7 +96,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let arguments = if let Some(solved) = self.solved_type_arguments(name) {
             solved.to_vec()
         } else {
-            let parsed = self.type_scope().explicit_type_arguments(
+            let parsed = self.value_targets.application_arguments(
+                &self.type_scope(),
                 name,
                 reference.type_arguments.as_deref(),
                 declaration.parameter_count,
@@ -311,6 +312,48 @@ impl<'a, 's> TypeChecker<'a, 's> {
     }
 
     pub(super) fn validate_signatures(&mut self) {
+        self.scope
+            .visit_specializations(&mut |name, arguments, ty, value, contract| {
+                let check = |count, bounds: &[ContractBound]| -> Result<(), CheckError> {
+                    if arguments.len() != count {
+                        return Err(ResolveError::TypeArgumentCount {
+                            name: name.as_str().into(),
+                            expected: count,
+                            actual: arguments.len(),
+                            cursor: name.cursor,
+                        }
+                        .into());
+                    }
+                    self.bound_evidence(bounds, arguments, &[], name.cursor)?;
+                    Ok(())
+                };
+                let result = (|| {
+                    for argument in arguments {
+                        self.validate_type(argument, &[], name.cursor)?;
+                    }
+                    if let Some(id) = ty {
+                        let declaration = &self.declarations[id.0];
+                        check(declaration.parameter_count, &declaration.bounds)?;
+                    }
+                    if let Some(super::super::name_resolver::ValueTarget::Binding(id)) = value {
+                        check(
+                            self.bindings[id.0].parameters.len(),
+                            self.checked_bounds
+                                .get(&id)
+                                .map(Vec::as_slice)
+                                .unwrap_or_default(),
+                        )?;
+                    }
+                    if let Some(declaration) = contract.and_then(|id| self.contracts[id.0].as_ref())
+                    {
+                        check(declaration.parameter_count, &declaration.bounds)?;
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = result {
+                    self.record_failure(&error);
+                }
+            });
         for declaration in self.contracts.iter().flatten() {
             if let Err(error) = self
                 .validate_bound_arguments(&declaration.bounds, &declaration.bounds, None)

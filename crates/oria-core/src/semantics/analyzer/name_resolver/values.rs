@@ -234,6 +234,9 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     if let Some(error) = scope.value_errors.get(name.as_str()) {
                         return Err(error.clone());
                     }
+                    if let Some(args) = scope.fixed_arguments.get(name.as_str()) {
+                        self.targets.fixed.insert(ptr::from_ref(name), args.clone());
+                    }
                     match scope.value_target(name, false)? {
                         Some(target) => target,
                         None => {
@@ -258,6 +261,9 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     if let Some(error) = module.module_errors.get(name.as_str()) {
                         return Err(error.clone());
                     }
+                    if let Some(args) = module.fixed_arguments.get(name.as_str()).cloned() {
+                        self.targets.fixed.insert(ptr::from_ref(name), args);
+                    }
                     let target = module
                         .value_target(name, true)?
                         .ok_or_else(|| unknown_value(name))?;
@@ -280,6 +286,11 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
             }
             syntax::Expr::Tag(tag) => {
                 if let Some(scope) = self.module {
+                    let (name, path) = tag.name.as_slice().split_last().unwrap();
+                    let scope = scope.module_path(path)?;
+                    if let Some(args) = scope.fixed_arguments.get(name.as_str()) {
+                        self.targets.fixed.insert(ptr::from_ref(name), args.clone());
+                    }
                     let resolved = resolve_tag(scope, tag)?;
                     self.reference(resolved.name, resolved.target, references);
                     for &(_, argument) in &resolved.arguments {
@@ -456,7 +467,6 @@ fn resolve_tag<'a>(
     tag: &'a syntax::Tag,
 ) -> Result<ResolvedTag<'a>, ResolveError> {
     let (name, qualifiers) = tag.name.as_slice().split_last().expect("a tag has a name");
-    let scope = scope.module_path(qualifiers)?;
     if let Some(error) = scope.value_errors.get(name.as_str()) {
         return Err(error.clone());
     }

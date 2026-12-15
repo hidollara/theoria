@@ -103,6 +103,7 @@ impl Library {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Exports {
+    pub(crate) fixed_arguments: HashMap<Box<str>, Arc<[Type]>>,
     pub(crate) contracts: HashMap<Box<str>, ContractId>,
     pub(crate) types: HashMap<Box<str>, TypeId>,
     pub(crate) values: HashMap<Box<str>, ExportedValue>,
@@ -110,6 +111,11 @@ pub struct Exports {
 }
 
 impl Exports {
+    /// Type arguments already applied to this exported name.
+    pub fn fixed_type_arguments(&self, name: &str) -> Option<&[Type]> {
+        self.fixed_arguments.get(name).map(AsRef::as_ref)
+    }
+
     pub fn contract(&self, name: &str) -> Option<ContractId> {
         self.contracts.get(name).copied()
     }

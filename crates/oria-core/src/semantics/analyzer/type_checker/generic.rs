@@ -207,8 +207,9 @@ impl<'a> TypeChecker<'a, '_> {
         }
         let count = parameters.inferred.len();
         let mut resolved = self
-            .type_scope()
-            .explicit_type_arguments(
+            .value_targets
+            .application_arguments(
+                &self.type_scope(),
                 &reference.name,
                 reference.type_arguments.as_deref(),
                 count,
@@ -306,8 +307,9 @@ impl<'a> TypeChecker<'a, '_> {
         let explicit = if let Some(solved) = self.solved_type_arguments(site.name) {
             solved.iter().cloned().map(Some).collect()
         } else {
-            self.type_scope()
-                .explicit_type_arguments(
+            self.value_targets
+                .application_arguments(
+                    &self.type_scope(),
                     site.name,
                     site.type_arguments,
                     type_parameters.inferred.len(),

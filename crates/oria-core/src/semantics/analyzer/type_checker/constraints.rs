@@ -1549,8 +1549,14 @@ impl<'expr> Constraints<'expr> {
     ) -> Option<Vec<Option<Type>>> {
         Some(
             context
-                .type_scope()
-                .explicit_type_arguments(site.name, site.type_arguments, count, site.name.cursor)
+                .value_targets
+                .application_arguments(
+                    &context.type_scope(),
+                    site.name,
+                    site.type_arguments,
+                    count,
+                    site.name.cursor,
+                )
                 .ok()?
                 .unwrap_or_else(|| vec![None; count]),
         )
