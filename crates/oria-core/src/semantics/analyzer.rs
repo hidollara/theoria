@@ -2,7 +2,7 @@ mod imports;
 mod name_resolver;
 mod type_checker;
 
-pub use self::imports::{FileAnalysisError, analyze_from_path};
+pub use self::imports::{FileAnalysisError, analyze_from_path, analyze_from_path_with_sources};
 pub use self::name_resolver::{resolve_binding_types, resolve_values};
 use super::{CheckError, Library, TypeId, ValueId};
 

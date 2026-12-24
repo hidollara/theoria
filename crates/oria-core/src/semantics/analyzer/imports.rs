@@ -13,7 +13,17 @@ use std::{
 /// Relative import paths are resolved from the containing file's directory.
 /// Each external module declaration defines its own module.
 pub fn analyze_from_path(path: impl AsRef<Path>) -> Result<Library, FileAnalysisError> {
-    let root = load_module(path.as_ref(), None, &mut Vec::new())?;
+    analyze_from_path_with_sources(path, |_| {})
+}
+
+/// Analyze a library, reporting the root and transitive imports as they are opened.
+/// Each requested path is reported before access, followed by its canonical target
+/// if different. Repeated imports may report the same path more than once.
+pub fn analyze_from_path_with_sources(
+    path: impl AsRef<Path>,
+    mut on_source: impl FnMut(&Path),
+) -> Result<Library, FileAnalysisError> {
+    let root = load_module(path.as_ref(), None, &mut Vec::new(), &mut on_source)?;
     analyze(&root).map_err(FileAnalysisError::Check)
 }
 
@@ -92,14 +102,19 @@ impl Error for FileAnalysisError {
 }
 
 fn load_module(
-    path: &Path,
+    requested: &Path,
     import_cursor: Option<Cursor>,
     active: &mut Vec<PathBuf>,
+    on_source: &mut impl FnMut(&Path),
 ) -> Result<Module, FileAnalysisError> {
-    let path = fs::canonicalize(path).map_err(|source| FileAnalysisError::Read {
-        path: path.to_owned(),
+    on_source(requested);
+    let path = fs::canonicalize(requested).map_err(|source| FileAnalysisError::Read {
+        path: requested.to_owned(),
         source,
     })?;
+    if requested != path {
+        on_source(&path);
+    }
     if let Some(start) = active.iter().position(|file| file == &path) {
         let mut chain = active[start..].to_vec();
         chain.push(path);
@@ -117,7 +132,7 @@ fn load_module(
         source,
     })?;
     active.push(path.clone());
-    let result = expand_imports(&mut module, &path, active);
+    let result = expand_imports(&mut module, &path, active, on_source);
     active.pop();
     result?;
     Ok(module)
@@ -127,6 +142,7 @@ fn expand_imports(
     module: &mut Module,
     source_file: &Path,
     active: &mut Vec<PathBuf>,
+    on_source: &mut impl FnMut(&Path),
 ) -> Result<(), FileAnalysisError> {
     let directory = source_file
         .parent()
@@ -167,7 +183,12 @@ fn expand_imports(
                     "@import requires a nonempty path",
                 ));
             }
-            let body = load_module(&directory.join(path.as_ref()), import.name.cursor, active)?;
+            let body = load_module(
+                &directory.join(path.as_ref()),
+                import.name.cursor,
+                active,
+                on_source,
+            )?;
             declaration.item = ModuleItem::Module {
                 name: name.clone(),
                 body,
@@ -180,7 +201,7 @@ fn expand_imports(
                 ));
             }
             if let ModuleItem::Module { body, .. } = &mut declaration.item {
-                expand_imports(body, source_file, active)?;
+                expand_imports(body, source_file, active, on_source)?;
             }
         }
     }
@@ -249,6 +270,29 @@ mod tests {
         let ui = library.exports().module("ui").unwrap();
         let widget = ui.module("parts").unwrap().module("widget").unwrap();
         assert!(widget.type_id("Panel").is_some());
+    }
+
+    #[test]
+    fn tracks_sources_through_nested_modules_including_a_missing_import() {
+        let files = Sources::new(&[
+            ("main.ito", r#"@import("ui/main.ito") module ui"#),
+            (
+                "ui/main.ito",
+                r#"module controls { @import("button.ito") module button }"#,
+            ),
+        ]);
+        let root = fs::canonicalize(&files.0).unwrap();
+        let mut paths = Vec::new();
+        let result = analyze_from_path_with_sources(root.join("main.ito"), |path| {
+            paths.push(path.to_owned());
+        });
+        assert!(
+            matches!(result, Err(FileAnalysisError::Read { path, .. }) if path == root.join("ui/button.ito"))
+        );
+        assert_eq!(
+            paths,
+            ["main.ito", "ui/main.ito", "ui/button.ito"].map(|path| root.join(path))
+        );
     }
 
     #[test]

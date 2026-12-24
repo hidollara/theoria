@@ -8,7 +8,8 @@ mod types;
 mod values;
 
 pub use self::analyzer::{
-    FileAnalysisError, analyze, analyze_from_path, resolve_binding_types, resolve_values,
+    FileAnalysisError, analyze, analyze_from_path, analyze_from_path_with_sources,
+    resolve_binding_types, resolve_values,
 };
 pub use self::contract::{
     ContractBound, ContractDeclaration, ContractEvidence, ContractId, ContractImplementation,
