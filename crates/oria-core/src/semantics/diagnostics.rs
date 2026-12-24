@@ -261,6 +261,10 @@ pub enum ResolveError {
     UnionImplementation {
         cursor: Option<Cursor>,
     },
+    InvalidAlias {
+        message: Box<str>,
+        cursor: Option<Cursor>,
+    },
     InvalidExport {
         message: &'static str,
         cursor: Option<Cursor>,
@@ -338,6 +342,7 @@ impl fmt::Display for ResolveError {
             Self::UnionImplementation { .. } => {
                 f.write_str("a contract cannot be implemented directly for a union")
             }
+            Self::InvalidAlias { message, .. } => f.write_str(message),
             Self::InvalidExport { message, .. } => f.write_str(message),
             Self::PrivateName { name, .. } => write!(f, "name {name:?} is private"),
             Self::InvalidParse { message, .. } => f.write_str(message),

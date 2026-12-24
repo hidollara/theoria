@@ -103,13 +103,33 @@ impl Library {
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Exports {
+    pub(crate) aliases: HashMap<Box<str>, ExportedAlias>,
     pub(crate) contracts: HashMap<Box<str>, ContractId>,
     pub(crate) types: HashMap<Box<str>, TypeId>,
     pub(crate) values: HashMap<Box<str>, ExportedValue>,
-    pub(crate) modules: HashMap<Box<str>, Exports>,
+    pub(crate) modules: HashMap<Box<str>, Arc<Exports>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ExportedAlias {
+    pub parameter_count: usize,
+    pub bounds: Vec<super::ContractBound>,
+    /// Arguments of the original declaration, expressed in terms of the alias parameters.
+    pub arguments: Vec<Type>,
 }
 
 impl Exports {
+    pub fn alias(&self, name: &str) -> Option<&ExportedAlias> {
+        self.aliases.get(name)
+    }
+
+    /// Type arguments already applied to this exported name.
+    pub fn fixed_type_arguments(&self, name: &str) -> Option<&[Type]> {
+        self.alias(name)
+            .filter(|alias| alias.parameter_count == 0)
+            .map(|alias| alias.arguments.as_slice())
+    }
+
     pub fn contract(&self, name: &str) -> Option<ContractId> {
         self.contracts.get(name).copied()
     }
@@ -122,7 +142,7 @@ impl Exports {
     }
 
     pub fn module(&self, name: &str) -> Option<&Self> {
-        self.modules.get(name)
+        self.modules.get(name).map(AsRef::as_ref)
     }
 }
 
