@@ -184,7 +184,7 @@ impl TypedExpr {
         let children = match &self.kind {
             ExprKind::Reference(_)
             | ExprKind::Constructor(_)
-            | ExprKind::ParseLiteral(_)
+            | ExprKind::ParseLiteral { .. }
             | ExprKind::ContractFunction(_) => return,
             ExprKind::Member { base: inner, .. }
             | ExprKind::ContractCall {
@@ -255,7 +255,10 @@ pub enum ExprKind {
     Reference(ValueId),
     Constructor(TypeId),
     /// Decoded text to pass to the parser for the expression's type.
-    ParseLiteral(Box<str>),
+    ParseLiteral {
+        text: Box<str>,
+        scope: super::LiteralScope,
+    },
     Specialized {
         target: Box<TypedExpr>,
         type_arguments: Vec<Type>,

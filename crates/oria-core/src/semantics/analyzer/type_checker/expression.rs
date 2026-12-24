@@ -337,7 +337,10 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 }
                 TypedExpr {
                     ty: ty.clone(),
-                    kind: ExprKind::ParseLiteral(text.clone()),
+                    kind: ExprKind::ParseLiteral {
+                        text: text.clone(),
+                        scope: self.value_targets.literal_scopes[&ptr::from_ref(expr)].clone(),
+                    },
                 }
             }
         };

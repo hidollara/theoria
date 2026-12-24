@@ -19,4 +19,6 @@ pub use self::library::{
     ExprKind, Library, LocalBinding, MemberDeclaration, MemberId, TypeDefinition, TypedExpr,
 };
 pub use self::types::{Type, TypeDeclaration, TypeId, TypeTarget};
-pub use self::values::{ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values};
+pub use self::values::{
+    LiteralScope, ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values,
+};

@@ -1674,6 +1674,18 @@ mod tests {
         );
     }
 
+    fn literal_scope<'a>(
+        expr: &'a TypedExpr,
+        ty: &Type,
+        expected_text: &str,
+    ) -> &'a crate::semantics::LiteralScope {
+        let ExprKind::ParseLiteral { text, scope } = &expr.kind else {
+            panic!("expected a typed literal");
+        };
+        assert_eq!((&expr.ty, text.as_ref()), (ty, expected_text));
+        scope
+    }
+
     #[test]
     fn typed_literals_use_the_same_parser_in_tags_calls_and_ascriptions() {
         let module = parse_from_str(
@@ -1694,10 +1706,6 @@ mod tests {
         let Type::Function { parameters, .. } = library.bindings[0].ty() else {
             panic!("expected a function declaration");
         };
-        let literal = TypedExpr {
-            ty: parameters[0].clone(),
-            kind: ExprKind::ParseLiteral("12\npx".into()),
-        };
         for binding in &library.bindings[1..3] {
             let BindingBody::Definition(TypedExpr {
                 kind: ExprKind::Call { arguments, .. },
@@ -1706,15 +1714,20 @@ mod tests {
             else {
                 panic!("expected a function call");
             };
-            assert_eq!(arguments, std::slice::from_ref(&literal));
+            let [literal] = arguments.as_slice() else {
+                panic!("expected one argument");
+            };
+            literal_scope(literal, &parameters[0], "12\npx");
         }
-        assert_eq!(
-            library.bindings[3].body,
-            BindingBody::Definition(TypedExpr {
-                ty: literal.ty.clone(),
-                kind: ExprKind::Ascribed(Box::new(literal)),
-            })
-        );
+        let BindingBody::Definition(TypedExpr {
+            ty,
+            kind: ExprKind::Ascribed(literal),
+        }) = &library.bindings[3].body
+        else {
+            panic!("expected a type ascription");
+        };
+        assert_eq!(ty, &parameters[0]);
+        literal_scope(literal, ty, "12\npx");
     }
 
     #[test]
@@ -1734,13 +1747,7 @@ mod tests {
         else {
             panic!("expected a constructor call");
         };
-        assert_eq!(
-            arguments[0],
-            TypedExpr {
-                ty: library.bindings[0].ty().clone(),
-                kind: ExprKind::ParseLiteral("12px".into()),
-            }
-        );
+        literal_scope(&arguments[0], library.bindings[0].ty(), "12px");
     }
 
     #[test]
@@ -1768,13 +1775,55 @@ mod tests {
             panic!("expected a tag function call");
         };
         assert_eq!(type_arguments, std::slice::from_ref(ty));
-        assert_eq!(
-            arguments,
-            &[TypedExpr {
-                ty: ty.clone(),
-                kind: ExprKind::ParseLiteral("12px".into()),
-            }]
-        );
+        let [literal] = arguments.as_slice() else {
+            panic!("expected one argument");
+        };
+        literal_scope(literal, ty, "12px");
+    }
+
+    #[test]
+    fn literal_scopes_preserve_shadowing_aliases_and_forward_bindings() {
+        let module = parse_from_str(
+            r#"@parse type Width: {}
+               w: Width
+               alias other = w
+               root = "{w}": Width
+               nested = [w: Width] (read) {
+                   read = "{later}": Width
+                   later = w
+               }"#,
+        )
+        .unwrap();
+        let library = check_bindings(&module).unwrap();
+        let width = library.bindings[0].ty();
+        let BindingBody::Definition(TypedExpr {
+            kind: ExprKind::Ascribed(literal),
+            ..
+        }) = &library.bindings[1].body
+        else {
+            panic!("expected a module-level literal");
+        };
+        let root = literal_scope(literal, width, "{w}");
+        assert_eq!(root.binding("w"), Some(ValueId(0)));
+        assert_eq!(root.binding("later"), None);
+
+        let BindingBody::Definition(TypedExpr {
+            kind: ExprKind::Lambda { parameters, body },
+            ..
+        }) = &library.bindings[2].body
+        else {
+            panic!("expected a lambda");
+        };
+        let ExprKind::Body { bindings, .. } = &body.kind else {
+            panic!("expected auxiliary bindings");
+        };
+        let ExprKind::Ascribed(literal) = &bindings[0].expr.kind else {
+            panic!("expected a literal in the first auxiliary binding");
+        };
+        let local = literal_scope(literal, width, "{later}");
+        assert_eq!(local.binding("later"), Some(bindings[1].id));
+        assert_eq!(local.binding("w"), Some(parameters[0]));
+        assert_eq!(local.binding("other"), Some(ValueId(0)));
     }
 
     #[test]

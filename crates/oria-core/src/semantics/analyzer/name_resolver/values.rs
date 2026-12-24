@@ -1,10 +1,10 @@
 use super::scope::ChildShape;
 use super::{CallArgument, ModuleScope, ResolvedDefault, ResolvedTag, ValueTarget, ValueTargets};
 use crate::semantics::{
-    ResolveError, ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values,
+    LiteralScope, ResolveError, ValueDeclaration, ValueDefinition, ValueId, ValueReference, Values,
 };
 use crate::syntax;
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{HashSet, hash_map::Entry};
 use std::ptr;
 
 /// Resolve unqualified value names in one module's binding definitions.
@@ -12,7 +12,7 @@ use std::ptr;
 pub fn resolve_values(module: &syntax::Module) -> Result<Values, ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
-        scopes: vec![HashMap::new()],
+        scopes: vec![LiteralScope::default()],
         targets: &mut ValueTargets::default(),
         module: None,
         tagged_lambda: None,
@@ -68,7 +68,7 @@ pub(super) fn resolve_type_body<'a>(
 ) -> Result<(), ResolveError> {
     let mut resolver = Resolver {
         declarations: Vec::new(),
-        scopes: vec![HashMap::new()],
+        scopes: vec![scope.literal_scope().child()],
         targets,
         module: Some(scope),
         tagged_lambda: None,
@@ -84,7 +84,7 @@ pub(super) fn resolve_type_body<'a>(
 
 struct Resolver<'a, 'callback> {
     declarations: Vec<ValueDeclaration>,
-    scopes: Vec<HashMap<&'a str, ValueId>>,
+    scopes: Vec<LiteralScope>,
     targets: &'callback mut ValueTargets<'a>,
     module: Option<&'callback ModuleScope<'a>>,
     tagged_lambda: Option<&'a syntax::Lambda>,
@@ -102,7 +102,7 @@ pub(super) fn resolve_declared_defaults<'a>(
 ) -> Vec<(super::ResolvedBindingBody<'a>, Vec<ValueId>)> {
     let mut resolver = Resolver {
         declarations: vec![],
-        scopes: vec![HashMap::new()],
+        scopes: vec![scope.literal_scope().child()],
         targets,
         module: Some(scope),
         tagged_lambda: None,
@@ -121,7 +121,7 @@ pub(super) fn resolve_declared_defaults<'a>(
             .names
             .insert(ptr::from_ref(name), ValueTarget::Binding(id));
         if let Some(label) = slot.label {
-            resolver.scopes[0].insert(label, id);
+            resolver.scopes[0].bindings_mut().insert(label.into(), id);
         }
         ids.push(id);
     }
@@ -174,12 +174,20 @@ pub(super) fn resolve_declared_defaults<'a>(
 }
 
 impl<'a, 'callback> Resolver<'a, 'callback> {
+    fn current_scope(&self) -> &LiteralScope {
+        self.scopes.last().unwrap_or_else(|| {
+            self.module
+                .expect("a definition belongs to a module")
+                .literal_scope()
+        })
+    }
+
     fn declare(&mut self, name: &'a syntax::Identifier) -> Result<ValueId, ResolveError> {
         let scope = self
             .scopes
             .last_mut()
             .expect("a resolver has a module scope");
-        let Entry::Vacant(entry) = scope.entry(name.as_str()) else {
+        let Entry::Vacant(entry) = scope.bindings_mut().entry(name.as_str().into()) else {
             return Err(ResolveError::DuplicateValue {
                 name: name.as_str().into(),
                 cursor: name.cursor,
@@ -201,7 +209,7 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
         self.scopes
             .iter()
             .rev()
-            .find_map(|scope| scope.get(name))
+            .find_map(|scope| scope.bindings().get(name))
             .copied()
     }
 
@@ -312,7 +320,7 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
             }
             syntax::Expr::Body(body) => {
                 if let Some(bindings) = &body.bindings {
-                    self.scopes.push(HashMap::new());
+                    self.scopes.push(self.current_scope().child());
                     self.resolve_local_bindings(bindings, references)?;
                     self.resolve(&body.result, references)?;
                     self.scopes.pop();
@@ -332,7 +340,12 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
                     self.resolve_lambda(branch, references)?;
                 }
             }
-            syntax::Expr::Literal(_) => {}
+            syntax::Expr::Literal(_) => {
+                let scope = self.current_scope().clone();
+                self.targets
+                    .literal_scopes
+                    .insert(ptr::from_ref(expr), scope);
+            }
         }
         Ok(())
     }
@@ -399,7 +412,7 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
             .iter()
             .rev()
             .skip(1)
-            .flat_map(|scope| scope.values().copied())
+            .flat_map(|scope| scope.bindings().values().copied())
             .collect();
         for (parameter, &id) in parameters.iter().zip(&ids) {
             let mut attributes = default_attributes(parameter);
@@ -446,7 +459,7 @@ impl<'a, 'callback> Resolver<'a, 'callback> {
         lambda: &'a syntax::Lambda,
         references: &mut Vec<ValueReference>,
     ) -> Result<(), ResolveError> {
-        self.scopes.push(HashMap::new());
+        self.scopes.push(self.current_scope().child());
         let resolve_defaults = self
             .tagged_lambda
             .is_some_and(|tagged| ptr::eq(tagged, lambda));

@@ -1,7 +1,9 @@
 mod aliases;
 
 use super::{ResolveError, ValueTarget};
-use crate::semantics::{ContractId, ExportedValue, Exports, TypeDeclaration, TypeId, ValueId};
+use crate::semantics::{
+    ContractId, ExportedValue, Exports, LiteralScope, TypeDeclaration, TypeId, ValueId,
+};
 use crate::syntax;
 use std::collections::{HashMap, HashSet};
 use std::{rc::Rc, sync::Arc};
@@ -176,6 +178,7 @@ impl<'a> TaggedCallable<'a> {
 
 #[derive(Default)]
 pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
+    literal_scope: std::cell::OnceCell<LiteralScope>,
     pub(in crate::semantics::analyzer) type_parameters:
         HashMap<TypeId, &'a [syntax::TypeParameter]>,
     pub(super) contracts: HashMap<&'a str, ContractId>,
@@ -198,6 +201,18 @@ pub(in crate::semantics::analyzer) struct ModuleScope<'a> {
 }
 
 impl<'a> ModuleScope<'a> {
+    pub(super) fn literal_scope(&self) -> &LiteralScope {
+        self.literal_scope.get_or_init(|| {
+            let mut scope = LiteralScope::default();
+            for (&name, target) in &self.values {
+                if let ValueTarget::Binding(id) = target {
+                    scope.bindings_mut().insert(name.into(), *id);
+                }
+            }
+            scope
+        })
+    }
+
     pub(super) fn record_alias_use<'p>(
         &self,
         alias: &super::AliasApplication<'_>,

@@ -278,6 +278,7 @@ pub(crate) struct ResolvedModule<'a> {
 
 #[derive(Default)]
 pub(crate) struct ValueTargets<'a> {
+    pub(super) literal_scopes: HashMap<*const syntax::Expr, crate::semantics::LiteralScope>,
     pub(super) aliases: HashMap<*const syntax::Identifier, std::sync::Arc<AliasApplication<'a>>>,
     pub(super) declared_default_functions: HashMap<ValueId, ValueId>,
     names: HashMap<*const syntax::Identifier, ValueTarget<'a>>,
